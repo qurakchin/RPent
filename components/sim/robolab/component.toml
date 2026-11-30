@@ -1,0 +1,8 @@
+schema = 2
+name = "sim-robolab"
+probe = "components.sim.robolab"
+# RoboLab's simulator server runs inside an externally managed Isaac Sim 5.0 /
+# Isaac Lab 2.2 Python 3.11 environment (--sim-python); keep this manifest
+# lightweight so robot-robolab can require it without pulling Isaac Sim here.
+python = ">=3.11,<3.12"
+dependencies = []

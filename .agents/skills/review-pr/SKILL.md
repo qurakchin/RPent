@@ -73,7 +73,7 @@ Work through [reference.md](reference.md) against [code/patterns.md](../code/pat
 | `correctness` | bugs, edge cases, concurrency, cancellation, daemon/RPC lifecycle, refactor regressions |
 | `design` | extension points, containment, lazy imports, abstractions, test-driven guards, prompt/tool contracts, scope creep |
 | `reuse` | duplicated logic and the existing RPent or RLinf helper to reuse |
-| `tests` | unit/e2e coverage and layout, mocks, install extras, `pyproject.toml` conflicts, CI checks |
+| `tests` | unit/e2e coverage and layout, mocks, `component.toml` manifests/conflicts, CI checks |
 | `docs` | docs-to-code accuracy, EN/ZH parity, README highlights, media/asset URLs, workflow usability |
 | `docs-style` | readability, conciseness, build/markup, prose/structure rules for page type and language |
 | `style` | Ruff lint/format, docstrings, type hints, logging, headers, commits, PR title/description |
