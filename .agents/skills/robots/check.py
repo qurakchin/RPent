@@ -229,64 +229,116 @@ def check_lazy_imports(rel: str, root: Path | None = None) -> list[route.Finding
 
 
 def check_packaging(root: Path | None = None) -> list[route.Finding]:
-    """Validate pyproject.toml extras, conflicts, git pins, and package discovery."""
+    """Validate pyproject.toml and component.toml manifests for git pins and refs."""
     if tomllib is None:
-        print("skipped: pyproject.toml check needs tomllib (Python 3.11+) or tomli")
+        print("skipped: packaging check needs tomllib (Python 3.11+) or tomli")
         return []
     base = root or route.REPO_ROOT
-    pyproject_path = base / PYPROJECT
-    if not pyproject_path.is_file():
-        return []
-    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     findings: list[route.Finding] = []
 
-    extras = data.get("project", {}).get("optional-dependencies", {})
-    for extra_name, deps in extras.items():
-        for dep in deps:
+    pyproject_path = base / PYPROJECT
+    if pyproject_path.is_file():
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+
+        extras = data.get("project", {}).get("optional-dependencies", {})
+        for extra_name, deps in extras.items():
+            for dep in deps:
+                match = GIT_URL.search(dep)
+                if match and not GIT_PIN.search(match.group(0)):
+                    findings.append(
+                        route.Finding(
+                            "major",
+                            PYPROJECT,
+                            None,
+                            "robots/packaging",
+                            f"extra {extra_name!r} has unpinned git dependency {dep!r}; "
+                            "pin to @<commit|tag|branch>",
+                        )
+                    )
+
+        conflicts = data.get("tool", {}).get("uv", {}).get("conflicts", [])
+        for group in conflicts:
+            for item in group:
+                extra_name = item.get("extra") if isinstance(item, dict) else None
+                if extra_name and extra_name not in extras:
+                    findings.append(
+                        route.Finding(
+                            "major",
+                            PYPROJECT,
+                            None,
+                            "robots/packaging",
+                            f"[tool.uv] conflicts references unknown extra {extra_name!r}",
+                        )
+                    )
+
+        find_section = (
+            data.get("tool", {}).get("setuptools", {}).get("packages", {}).get("find")
+        )
+        if find_section is not None or not (base / "setup.py").is_file():
+            includes = set((find_section or {}).get("include", []))
+            for required in ("rpent*", "robots", "robots.*"):
+                if required not in includes:
+                    findings.append(
+                        route.Finding(
+                            "major",
+                            PYPROJECT,
+                            None,
+                            "robots/packaging",
+                            f"[tool.setuptools.packages.find] include is missing {required!r}",
+                        )
+                    )
+
+    manifest_paths = sorted(
+        [
+            *base.glob("robots/*/component.toml"),
+            *base.glob("components/*/*/component.toml"),
+        ]
+    )
+    manifests: list[tuple[str, dict]] = []
+    known_names: set[str] = set()
+    for manifest_path in manifest_paths:
+        rel = manifest_path.relative_to(base).as_posix()
+        try:
+            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            findings.append(
+                route.Finding(
+                    "major", rel, None, "robots/packaging", f"invalid TOML: {exc}"
+                )
+            )
+            continue
+        manifests.append((rel, manifest))
+        comp_name = manifest.get("name")
+        if isinstance(comp_name, str) and comp_name:
+            known_names.add(comp_name)
+
+    for rel, manifest in manifests:
+        for dep in manifest.get("dependencies") or ():
+            if not isinstance(dep, str):
+                continue
             match = GIT_URL.search(dep)
             if match and not GIT_PIN.search(match.group(0)):
                 findings.append(
                     route.Finding(
                         "major",
-                        PYPROJECT,
+                        rel,
                         None,
                         "robots/packaging",
-                        f"extra {extra_name!r} has unpinned git dependency {dep!r}; "
-                        "pin to @<commit|tag|branch>",
+                        f"unpinned git dependency {dep!r}; pin to @<commit|tag|branch>",
                     )
                 )
-
-    conflicts = data.get("tool", {}).get("uv", {}).get("conflicts", [])
-    for group in conflicts:
-        for item in group:
-            extra_name = item.get("extra") if isinstance(item, dict) else None
-            if extra_name and extra_name not in extras:
-                findings.append(
-                    route.Finding(
-                        "major",
-                        PYPROJECT,
-                        None,
-                        "robots/packaging",
-                        f"[tool.uv] conflicts references unknown extra {extra_name!r}",
+        for field in ("requires", "env_conflicts", "imports"):
+            for ref in manifest.get(field) or ():
+                if isinstance(ref, str) and ref not in known_names:
+                    findings.append(
+                        route.Finding(
+                            "major",
+                            rel,
+                            None,
+                            "robots/packaging",
+                            f"{field} references unknown component {ref!r}",
+                        )
                     )
-                )
-
-    find_section = (
-        data.get("tool", {}).get("setuptools", {}).get("packages", {}).get("find")
-    )
-    if find_section is not None or not (base / "setup.py").is_file():
-        includes = set((find_section or {}).get("include", []))
-        for required in ("rpent*", "robots", "robots.*"):
-            if required not in includes:
-                findings.append(
-                    route.Finding(
-                        "major",
-                        PYPROJECT,
-                        None,
-                        "robots/packaging",
-                        f"[tool.setuptools.packages.find] include is missing {required!r}",
-                    )
-                )
     return findings
 
 
