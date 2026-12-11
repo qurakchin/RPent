@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ import pytest
 
 from rpent.code_policy import runtime
 from rpent.code_policy.runtime import CodeSession
-from rpent.code_policy.toolkit import CodePolicyCallLimitError
+from rpent.code_policy.toolkit import OPERATOR_TOOLS, CodePolicyCallLimitError
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.planner.stateless.history import CellRecord
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
@@ -81,7 +82,16 @@ class _DemoToolkit(Toolkit):
             state=EnvState(root),
             memory=None,
         )
-        self.add_tools((self.sense, self.move, self.secret_tool))
+        self.add_tools(
+            (
+                self.sense,
+                self.move,
+                self.secret_tool,
+                self.view_env_state,
+                self.request_scene_reset,
+                self.request_operator_verdict,
+            )
+        )
         self.add_tool(self.finish, replace=True)
 
     @tool(readonly=True)
@@ -95,6 +105,18 @@ class _DemoToolkit(Toolkit):
     @tool(readonly=True)
     def secret_tool(self) -> ToolResult:
         return ToolResult(data={"secret": 1})
+
+    @tool(readonly=True)
+    def view_env_state(self) -> ToolResult:
+        return ToolResult(data={"state": {"ee_pos": [0.0, 0.0, 0.5]}})
+
+    @tool
+    def request_scene_reset(self, reason: str = "") -> ToolResult:
+        return ToolResult(data={"reset": True, "reason": reason})
+
+    @tool
+    def request_operator_verdict(self, summary: str = "") -> ToolResult:
+        return ToolResult(data={"verdict": "approved", "summary": summary})
 
     @tool
     def finish(self, success: bool = True) -> ToolResult:
@@ -131,53 +153,147 @@ def _make_fake_session_execute(
     return seen_codes
 
 
-def test_one_cell_per_turn_gate_and_begin_turn_reset(
+def test_excludes_operator_tools_by_default_and_exposes_execution_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        timeout_s=45.0,
+        max_calls=12,
+        exclude_tools=("secret_tool", "move"),
+    )
+    try:
+        planner_tool_names = {decl.name for decl in policy.list_tools()}
+        assert planner_tool_names == {"python"}
+        for op_tool in OPERATOR_TOOLS:
+            assert op_tool not in planner_tool_names
+
+        robot_tool_names = {decl.name for decl in policy.robot_tools()}
+        assert "sense" in robot_tool_names
+        assert "finish" in robot_tool_names
+        assert "secret_tool" not in robot_tool_names
+        assert "move" not in robot_tool_names
+        for op_tool in OPERATOR_TOOLS:
+            assert op_tool not in robot_tool_names
+
+        assert policy.execution_limits == {"timeout_s": 45.0, "max_act_calls": 12}
+        assert policy.namespace_epoch == 0
+    finally:
+        policy.close()
+
+
+def test_has_underlying_tool_and_execute_host_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        exclude_tools=("view_env_state", "secret_tool"),
+    )
+    try:
+        assert policy.has_underlying_tool("view_env_state") is True
+        assert policy.has_underlying_tool("secret_tool") is True
+        assert policy.has_underlying_tool("nonexistent_tool") is False
+
+        # Host tool can execute even though excluded from planner declarations.
+        view_res = policy.execute_host_tool("view_env_state", {})
+        assert not view_res.is_error
+        assert view_res.data == {"state": {"ee_pos": [0.0, 0.0, 0.5]}}
+
+        # Host tool does not consume the per-turn python cell slot.
+        assert policy.cells_in_turn == 0
+
+        unknown_res = policy.execute_host_tool("nonexistent_tool", {})
+        assert unknown_res.is_error
+        assert "unknown tool" in unknown_res.data["error"]
+    finally:
+        policy.close()
+
+
+def test_one_cell_per_turn_gate_and_thread_safe_concurrent_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot = _DemoToolkit(tmp_path / "robot")
     policy = StatelessCodePolicyTools(robot, output_dir=tmp_path, max_calls=10)
     try:
-        seen = _make_fake_session_execute(
-            policy,
-            [
-                {"cell": 1, "stdout": "turn0\n", "namespace_epoch": 0},
-                {"cell": 2, "stdout": "turn1\n", "namespace_epoch": 0},
-            ],
-        )
+        entered = threading.Event()
+        release = threading.Event()
+        executed: list[str] = []
 
+        def _blocking_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
+            del timeout_s
+            executed.append(code)
+            entered.set()
+            release.wait(timeout=5.0)
+            return {
+                "cell": len(executed),
+                "namespace_epoch": 0,
+                "stdout": "",
+                "stderr": "",
+                "exception": None,
+                "interrupted": False,
+                "timed_out": False,
+                "namespace_reset": False,
+            }
+
+        policy._session.execute = _blocking_execute  # type: ignore[method-assign]
         policy.begin_turn(0)
-        first = policy.execute_tool("python", {"code": "print('turn0')"})
-        assert first.data["stdout"] == "turn0\n"
+
+        # Invalid arguments fail validation without burning the turn's cell slot.
+        bad = policy.execute_tool("python", {"wrong_key": 123})
+        assert bad.is_error
+        assert policy.cells_in_turn == 0
+
+        first_result: list[ToolResult] = []
+        second_result: list[ToolResult] = []
+
+        def _run_first() -> None:
+            first_result.append(policy.execute_tool("python", {"code": "x = 1"}))
+
+        t1 = threading.Thread(target=_run_first)
+        t1.start()
+        assert entered.wait(timeout=5.0)
+
+        # While the first cell is still running, a concurrent call is rejected immediately.
+        second_result.append(policy.execute_tool("python", {"code": "x = 2"}))
+        assert second_result[0].data["code"] == "cell_limit"
+        assert "one python cell" in second_result[0].data["error"].lower()
+
+        release.set()
+        t1.join(timeout=5.0)
+        assert not t1.is_alive()
+        assert len(executed) == 1
+        assert first_result[0].data["cell"] == 1
         assert policy.cells_in_turn == 1
-        assert len(seen) == 1
 
-        # Second execute_tool call returns code="cell_limit" cleanly without running.
-        blocked = policy.execute_tool("python", {"code": "print('extra')"})
+        # Sequential extra call and direct python() call are also rejected.
+        blocked = policy.execute_tool("python", {"code": "x = 3"})
         assert blocked.data["code"] == "cell_limit"
-        assert "one python cell" in blocked.data["error"].lower()
-        assert len(seen) == 1
-
-        # Direct python() call raises CodePolicyCallLimitError.
         with pytest.raises(CodePolicyCallLimitError, match="one python cell"):
-            policy.python("print('direct extra')")
-        assert len(seen) == 1
+            policy.python("x = 4")
+        assert len(executed) == 1
 
-        # begin_turn resets the gate for the next turn.
+        # begin_turn() resets the per-turn gate.
         policy.begin_turn(1)
         assert policy.turn == 1
         assert policy.cells_in_turn == 0
         assert policy.last_cell_record is None
 
-        second = policy.execute_tool("python", {"code": "print('turn1')"})
-        assert second.data["stdout"] == "turn1\n"
+        next_res = policy.execute_tool("python", {"code": "x = 5"})
+        assert next_res.data["cell"] == 2
         assert policy.cells_in_turn == 1
-        assert len(seen) == 2
+        assert len(executed) == 2
     finally:
         policy.close()
 
 
-def test_cell_callback_receives_accurate_cell_record(
+def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
@@ -191,16 +307,11 @@ def test_cell_callback_receives_accurate_cell_record(
         on_cell_record=received_init.append,
     )
     try:
-
-        def _fake_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
-            del code, timeout_s
-            policy._calls = 3
-            policy._last_result = {"ok": True}
-            return {
+        responses = [
+            {
                 "cell": 7,
                 "namespace_epoch": 2,
-                "stdout": "hello\n",
-                "stderr": "warn\n",
+                "elapsed_s": 1.75,
                 "exception": {
                     "type": "RuntimeError",
                     "message": "boom",
@@ -209,7 +320,42 @@ def test_cell_callback_receives_accurate_cell_record(
                 "interrupted": False,
                 "timed_out": False,
                 "namespace_reset": False,
-            }
+            },
+            {
+                "cell": 8,
+                "namespace_epoch": 2,
+                "elapsed_s": 120.0,
+                "exception": None,
+                "interrupted": True,
+                "timed_out": True,
+                "namespace_reset": True,
+            },
+        ]
+        call_idx = 0
+
+        def _fake_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
+            nonlocal call_idx
+            del code, timeout_s
+            resp = dict(responses[call_idx])
+            call_idx += 1
+            policy._calls = 2
+            policy._cell_calls = [
+                {
+                    "cell": resp["cell"],
+                    "call": 1,
+                    "tool": "sense",
+                    "arguments": {},
+                    "result": {"ok": True},
+                },
+                {
+                    "cell": resp["cell"],
+                    "call": 2,
+                    "tool": "move",
+                    "arguments": {"dx": 0.2},
+                    "result": {"dx": 0.2},
+                },
+            ]
+            return resp
 
         policy._session.execute = _fake_execute  # type: ignore[method-assign]
 
@@ -218,23 +364,29 @@ def test_cell_callback_receives_accurate_cell_record(
 
         assert len(received_init) == 1
         rec = received_init[0]
+        assert rec.cell_id == 7
         assert rec.turn == 4
-        assert rec.cell == 7
-        assert rec.namespace_epoch == 2
-        assert rec.stdout == "hello\n"
-        assert rec.stderr == "warn\n"
+        assert rec.epoch == 2
+        assert rec.namespace_reset is False
+        assert rec.elapsed_s == 1.75
+        assert rec.stop_reason == "exception"
         assert rec.error == "RuntimeError: boom\ntb line"
-        assert rec.primitive_call_count == 3
         assert rec.finished is False
-        assert rec.last_tool_result == {"ok": True}
+        assert len(rec.calls) == 2
+        assert rec.calls[0]["tool"] == "sense"
+        assert rec.calls[1]["tool"] == "move"
         assert policy.last_cell_record == rec
 
-        policy.set_cell_callback(received_replaced.append)
+        policy.set_on_cell_record(received_replaced.append)
         policy.begin_turn(5)
-        policy.execute_tool("python", {"code": "x = 2"})
+        policy.execute_tool("python", {"code": "while True: pass"})
         assert len(received_init) == 1
         assert len(received_replaced) == 1
-        assert received_replaced[0].turn == 5
+        rec2 = received_replaced[0]
+        assert rec2.cell_id == 8
+        assert rec2.turn == 5
+        assert rec2.stop_reason == "timed_out"
+        assert rec2.namespace_reset is True
     finally:
         policy.close()
 
@@ -253,7 +405,7 @@ def test_terminal_finish_result_latches_across_turns(
     try:
         seen = _make_fake_session_execute(
             policy,
-            [{"cell": 1, "stdout": "done\n", "namespace_epoch": 0}],
+            [{"cell": 1, "elapsed_s": 0.42, "namespace_epoch": 0}],
             finish_on_calls={0},
         )
 
@@ -261,7 +413,10 @@ def test_terminal_finish_result_latches_across_turns(
         res = policy.execute_tool("python", {"code": "robo.finish(success=True)"})
         assert res.data == {"_finish": True, "success": True}
         assert policy.finish_result == {"_finish": True, "success": True}
+        assert records[0].cell_id == 1
         assert records[0].finished is True
+        assert records[0].stop_reason == "finished"
+        assert records[0].elapsed_s == 0.42
 
         # Even after begin_turn, latched finish rejects further cells.
         policy.begin_turn(1)
@@ -277,22 +432,64 @@ def test_terminal_finish_result_latches_across_turns(
         policy.close()
 
 
-def test_exclude_tools_removes_tools_from_declarations(
+def test_cancel_active_and_wait_and_namespace_epoch_increments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    worker_file = tmp_path / "mini_worker.py"
+    worker_file.write_text(_MINI_WORKER_SCRIPT, encoding="utf-8")
+
+    monkeypatch.setattr(
+        runtime,
+        "worker_command",
+        lambda scratch: ([sys.executable, "-u", str(worker_file)], {}),
+    )
+
     robot = _DemoToolkit(tmp_path / "robot")
+    records: list[CellRecord] = []
     policy = StatelessCodePolicyTools(
         robot,
         output_dir=tmp_path,
-        exclude_tools=("secret_tool", "move"),
+        timeout_s=5.0,
+        on_cell_record=records.append,
     )
     try:
-        names = {decl.name for decl in policy.robot_tools()}
-        assert "sense" in names
-        assert "finish" in names
-        assert "secret_tool" not in names
-        assert "move" not in names
+        assert policy.namespace_epoch == 0
+
+        policy.begin_turn(0)
+        r1 = policy.execute_tool("python", {"code": "x = 41"})
+        assert r1.data["exception"] is None
+        assert policy.namespace_epoch == 0
+        assert records[-1].epoch == 0
+        assert records[-1].stop_reason == "completed"
+
+        # Launch a long-running cell and cancel it via cancel_active_and_wait.
+        policy.begin_turn(1)
+        cell_out: list[ToolResult] = []
+        t = threading.Thread(
+            target=lambda: cell_out.append(
+                policy.execute_tool("python", {"code": "import time\ntime.sleep(5)"})
+            )
+        )
+        t.start()
+        # Give worker a moment to enter sleep, then cancel and drain.
+        threading.Event().wait(0.15)
+        drained = policy.cancel_active_and_wait(timeout_s=5.0)
+        assert drained is True
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert len(cell_out) == 1
+        assert cell_out[0].data["interrupted"] is True
+        assert records[-1].stop_reason == "interrupted"
+        assert records[-1].namespace_reset is True
+
+        # Resume and run a new cell: fresh worker increments namespace_epoch.
+        policy.resume_calls()
+        policy.begin_turn(2)
+        r3 = policy.execute_tool("python", {"code": "assert 'x' not in globals()"})
+        assert r3.data["exception"] is None
+        assert policy.namespace_epoch == 1
+        assert records[-1].epoch == 1
     finally:
         policy.close()
 
@@ -319,21 +516,17 @@ def test_code_session_namespace_epoch_increments_on_worker_restart(
         assert r1["namespace_epoch"] == 0
         assert session.namespace_epoch == 0
 
-        # Same worker preserves namespace and epoch.
         r2 = session.execute("print(x + 1)", timeout_s=5)
         assert r2["exception"] is None
         assert r2["stdout"] == "42\n"
         assert r2["namespace_epoch"] == 0
-        assert session.namespace_epoch == 0
 
-        # Timeout interrupts worker and marks namespace_reset.
         r3 = session.execute("import time\ntime.sleep(5)", timeout_s=0.15)
         assert r3["interrupted"] is True
         assert r3["timed_out"] is True
         assert r3["namespace_reset"] is True
         assert r3["namespace_epoch"] == 0
 
-        # Resuming and running a new cell spawns a fresh worker and increments epoch.
         session.resume()
         r4 = session.execute("print('x' in globals())", timeout_s=5)
         assert r4["exception"] is None
@@ -341,7 +534,6 @@ def test_code_session_namespace_epoch_increments_on_worker_restart(
         assert r4["namespace_epoch"] == 1
         assert session.namespace_epoch == 1
 
-        # Explicit cancel + resume increments epoch again.
         session.cancel()
         session.resume()
         r5 = session.execute("print('restarted')", timeout_s=5)
@@ -351,3 +543,59 @@ def test_code_session_namespace_epoch_increments_on_worker_restart(
         assert session.namespace_epoch == 2
     finally:
         session.close()
+
+
+def test_prestart_execute_exception_records_error_and_does_not_lock_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    records: list[CellRecord] = []
+    policy = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        on_cell_record=records.append,
+    )
+    try:
+        oversized_code = "x = '" + ("a" * (65 * 1024)) + "'"
+
+        # 1) Via execute_tool: CodeSession.execute rejects >64 KiB with ValueError
+        # before starting the worker, yet the error CellRecord is emitted and
+        # _cell_reserved is released.
+        policy.begin_turn(0)
+        res = policy.execute_tool("python", {"code": oversized_code})
+        assert res.is_error
+        assert "64 KiB" in res.data["error"]
+        assert policy._cell_reserved is False
+        assert len(records) == 1
+        rec0 = records[0]
+        assert rec0.turn == 0
+        assert rec0.stop_reason == "error"
+        assert rec0.finished is False
+        assert rec0.error is not None and rec0.error.startswith("ValueError:")
+        assert policy.last_cell_record == rec0
+
+        # 2) Direct python() call also emits a failed CellRecord and re-raises ValueError.
+        policy.begin_turn(1)
+        with pytest.raises(ValueError, match="64 KiB"):
+            policy.python(oversized_code)
+        assert policy._cell_reserved is False
+        assert len(records) == 2
+        rec1 = records[1]
+        assert rec1.turn == 1
+        assert rec1.stop_reason == "error"
+        assert rec1.finished is False
+        assert rec1.error is not None and rec1.error.startswith("ValueError:")
+        assert policy.last_cell_record == rec1
+
+        # 3) Subsequent turn is not locked and executes normally.
+        _make_fake_session_execute(policy, [{"cell": 1, "namespace_epoch": 0}])
+        policy.begin_turn(2)
+        ok_res = policy.execute_tool("python", {"code": "y = 1"})
+        assert not ok_res.is_error
+        assert ok_res.data["cell"] == 1
+        assert len(records) == 3
+        assert records[2].turn == 2
+        assert records[2].stop_reason == "completed"
+    finally:
+        policy.close()

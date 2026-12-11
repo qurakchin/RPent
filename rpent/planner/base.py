@@ -40,6 +40,8 @@ from rpent.utils.config import (
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
+    from rpent.planner.model_settings import ModelRequestOverrides
+
     # These are contracts for the planner's own interfaces, not imports it
     # executes; keeping them here lets the CLI read this module's constants
     # without the planner packages installed.
@@ -359,12 +361,17 @@ def build_planner(
     context_window: int | None = None,
     planner_timeout_s: int | None = None,
     reasoning_effort: str = "none",
-    codex_sandbox: str = "full-access",
+    codex_sandbox: str | None = None,
     claude_code_max_budget_usd: float | None = None,
     dashboard_events: DashboardEventSink,
     no_images: bool = False,
     interactive: bool = False,
     stateless: bool = False,
+    model_overrides: ModelRequestOverrides | None = None,
+    code_timeout_s: float | None = None,
+    code_max_calls: int | None = None,
+    max_turns: int | None = None,
+    cwd: str | Path | None = None,
 ) -> Planner:
     """Build a planner for the given backend, resolving credentials from env vars."""
     if stateless and planner_type not in ("api", "codex"):
@@ -395,6 +402,7 @@ def build_planner(
             timeout_s=api_timeout_s,
             interactive=interactive,
             stateless=stateless,
+            model_overrides=model_overrides,
         )
     if planner_type == "claude_code":
         from rpent.planner.claude_code import ClaudeCodePlanner
@@ -417,6 +425,8 @@ def build_planner(
             reasoning_effort=reasoning_effort,
         )
     if planner_type == "codex":
+        import inspect
+
         from rpent.planner.codex import CodexPlanner
 
         cx_timeout_s = planner_timeout_s
@@ -427,20 +437,41 @@ def build_planner(
                     os.environ.get("CELL_TIMEOUT_S", "1200"),
                 )
             )
-        return CodexPlanner(
-            output_dir=output_dir,
-            repo_root=get_repo_root(),
-            model=model,
-            timeout_s=cx_timeout_s,
-            extra_dirs=memory_dirs,
-            output_path=Path(output_dir) / f"codex_{recipe_tag}.txt",
-            dashboard_events=dashboard_events,
-            reasoning_effort=reasoning_effort,
-            sandbox=codex_sandbox,
-            stateless=stateless,
-            context_window=context_window,
-            no_images=no_images,
+        effective_sandbox = (
+            codex_sandbox
+            if codex_sandbox is not None
+            else ("read-only" if stateless else "full-access")
         )
+        effective_repo_root = (
+            cwd if cwd is not None else (None if stateless else get_repo_root())
+        )
+        codex_kwargs: dict[str, Any] = {
+            "output_dir": output_dir,
+            "repo_root": effective_repo_root,
+            "model": model,
+            "timeout_s": cx_timeout_s,
+            "extra_dirs": memory_dirs,
+            "output_path": Path(output_dir) / f"codex_{recipe_tag}.txt",
+            "dashboard_events": dashboard_events,
+            "reasoning_effort": reasoning_effort,
+            "sandbox": effective_sandbox,
+            "stateless": stateless,
+            "context_window": context_window,
+            "no_images": no_images,
+        }
+        if base_url:
+            codex_kwargs["base_url"] = base_url
+        codex_params = inspect.signature(CodexPlanner.__init__).parameters
+        optional_codex = {
+            "code_timeout_s": code_timeout_s,
+            "code_max_calls": code_max_calls,
+            "max_turns": max_turns,
+            "cwd": str(cwd) if cwd is not None else None,
+        }
+        for key, value in optional_codex.items():
+            if key in codex_params and (value is not None or key == "cwd"):
+                codex_kwargs[key] = value
+        return CodexPlanner(**codex_kwargs)
     if planner_type in ACP_PLANNERS:
         from rpent.planner.gemini_cli import GeminiCliPlanner
         from rpent.planner.opencode import OpenCodePlanner

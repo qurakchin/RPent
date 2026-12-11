@@ -46,10 +46,14 @@ class PromptBundle:
         variables: Mapping[str, object] | None = None,
     ) -> str:
         """Render one prompt variant (``"system"`` or ``"user"``)."""
-        if variant == "system" and (variables or {}).get("policy_mode") == "code":
+        vars_map = variables or {}
+        if variant == "system" and vars_map.get("policy_mode") in ("code", "stateless"):
+            raw_limits = vars_map.get("execution_limits")
+            execution_limits = raw_limits if isinstance(raw_limits, Mapping) else None
             base_prompt = (
-                stateless_system_prompt()
-                if (variables or {}).get("stateless")
+                stateless_system_prompt(execution_limits=execution_limits)
+                if vars_map.get("stateless")
+                or vars_map.get("policy_mode") == "stateless"
                 else code_policy_system_prompt()
             )
             prompt = {

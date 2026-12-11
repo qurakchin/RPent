@@ -38,7 +38,7 @@ from robots.robocasa.prompt_bundle import (
     system_prompt,
     user_prompt,
 )
-from rpent.cli.policy import is_code_policy
+from rpent.code_policy import is_code_policy
 from rpent.components.models.backends import (
     add_am_args,
     select_am,

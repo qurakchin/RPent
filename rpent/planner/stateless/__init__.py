@@ -25,16 +25,33 @@ if TYPE_CHECKING:
         run_stateless_codex,
     )
     from rpent.planner.stateless.compaction import StatelessCompaction
-    from rpent.planner.stateless.history import CellRecord, HistoryStore
+    from rpent.planner.stateless.history import (
+        DEFAULT_MAX_INPUT_TOKENS,
+        FEEDBACK_POLICY,
+        FULL_FEEDBACK_LAYOUT,
+        HISTORY_INPUT_POLICY,
+        CellRecord,
+        ContextBudgetExceededError,
+        HistoryStore,
+        estimate_tokens,
+        render_history_first_prompt,
+    )
     from rpent.planner.stateless.observation import (
         ObservationCollector,
         ObservationSnapshot,
         TurnImage,
+        extract_observation,
+        infer_image_media_type,
     )
     from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 
 __all__ = [
     "CellRecord",
+    "ContextBudgetExceededError",
+    "DEFAULT_MAX_INPUT_TOKENS",
+    "FEEDBACK_POLICY",
+    "FULL_FEEDBACK_LAYOUT",
+    "HISTORY_INPUT_POLICY",
     "HistoryStore",
     "ObservationCollector",
     "ObservationSnapshot",
@@ -42,15 +59,28 @@ __all__ = [
     "StatelessCompaction",
     "TurnImage",
     "build_stateless_codex_config",
+    "estimate_tokens",
+    "extract_observation",
+    "infer_image_media_type",
+    "render_history_first_prompt",
     "run_stateless_codex",
 ]
 
 _EXPORTS: dict[str, str] = {
     "CellRecord": "rpent.planner.stateless.history",
+    "ContextBudgetExceededError": "rpent.planner.stateless.history",
+    "DEFAULT_MAX_INPUT_TOKENS": "rpent.planner.stateless.history",
+    "FEEDBACK_POLICY": "rpent.planner.stateless.history",
+    "FULL_FEEDBACK_LAYOUT": "rpent.planner.stateless.history",
+    "HISTORY_INPUT_POLICY": "rpent.planner.stateless.history",
     "HistoryStore": "rpent.planner.stateless.history",
+    "estimate_tokens": "rpent.planner.stateless.history",
+    "render_history_first_prompt": "rpent.planner.stateless.history",
     "ObservationCollector": "rpent.planner.stateless.observation",
     "ObservationSnapshot": "rpent.planner.stateless.observation",
     "TurnImage": "rpent.planner.stateless.observation",
+    "extract_observation": "rpent.planner.stateless.observation",
+    "infer_image_media_type": "rpent.planner.stateless.observation",
     "StatelessCodePolicyTools": "rpent.planner.stateless.policy_tools",
     "StatelessCompaction": "rpent.planner.stateless.compaction",
     "build_stateless_codex_config": "rpent.planner.stateless.codex_driver",

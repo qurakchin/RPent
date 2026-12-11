@@ -13,3 +13,15 @@
 # limitations under the License.
 
 """Persistent Python execution for code policies."""
+
+from __future__ import annotations
+
+POLICY_MODES: tuple[str, ...] = ("tools", "code", "stateless")
+
+
+def is_code_policy(mode: str | None) -> bool:
+    """Return whether ``mode`` executes Python code cells."""
+    return mode in ("code", "stateless")
+
+
+__all__ = ["POLICY_MODES", "is_code_policy"]

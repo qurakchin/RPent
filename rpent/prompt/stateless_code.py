@@ -16,23 +16,37 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from rpent.prompt.utils import PromptNode
 
-TURN_MODEL = """
-You operate in a stateless turn loop. Each turn starts from a fresh prompt that
-includes:
-- The task instruction and current episode context.
-- The history of prior Python cells (submitted code, stdout, stderr, exceptions,
-  namespace epoch, and primitive call counts).
-- The latest robot observation and camera images when images are enabled.
+FULL_FEEDBACK_LAYOUT = "full_feedback.history_first.v1"
+FEEDBACK_POLICY = "structured_no_process_logs.v1"
 
-Do not rely on hidden conversational memory from earlier turns—anything you want
-to inspect later must either be printed to stdout or kept in the persistent
-Python namespace.
+TURN_MODEL = f"""
+You operate in a stateless turn loop using the `{FULL_FEEDBACK_LAYOUT}` input
+format and `{FEEDBACK_POLICY}` feedback policy. Each turn starts from a fresh
+prompt with no hidden conversational memory and provides:
+- `TASK`: the task instruction.
+- Prior cells and their complete structured `robo.*` ACT receipts (`act` and
+  stripped `result` payloads), in execution order, along with `cell_id`,
+  `act_range`, `elapsed_s`, `stop_reason`, `namespace_reset`, and `error`.
+- `CURRENT_CONTEXT`: the latest environment observation, current
+  `namespace_epoch`, execution `limits`, remaining `budget` (including
+  `task_cells_remaining`), and attached current camera images when images are
+  enabled.
 
-Submit at most one `python(code)` cell per turn. Any extra `python` tool call in
-the same turn is rejected; after your single cell completes, the harness captures
-fresh observations and begins the next turn with updated history.
+Under `{FEEDBACK_POLICY}`, raw process logs (`stdout` / `stderr`) are NOT
+included in the history. Do NOT rely on `print(...)` to carry state or values
+across turns. Persist intermediate Python state in variables inside the
+persistent Python namespace (while `namespace_epoch` is unchanged), and rely on
+structured `robo.*` calls and their returned receipts for execution feedback.
+
+Submit at most one `python(code)` tool call per turn. Only the `python` tool is
+available in stateless mode; any extra `python` tool call in the same turn is
+rejected. After your single cell finishes, the host captures fresh observations
+and starts the next turn with updated structured history.
 """
 
 NAMESPACE_AND_ROBOT_API = """
@@ -41,11 +55,13 @@ notebook: variables, helper functions, and imports survive from one turn to the
 next as long as `namespace_epoch` stays the same. Import `math` or `numpy` as
 needed.
 
-If a cell times out, crashes, or is cancelled, the worker restarts and
-`namespace_epoch` increments. Previously defined Python variables and functions
-are discarded on a namespace reset, while physical actions already performed on
-the robot are never rolled back. Always inspect the current state before
-recovering rather than blindly replaying an interrupted cell.
+Normal Python exceptions preserve the namespace for the next turn. If a cell
+times out, crashes, or is cancelled, the worker restarts, `namespace_reset` is
+set to `true`, and `namespace_epoch` increments. Previously defined Python
+variables and functions are discarded on a namespace reset, while physical
+actions already performed on the robot are never rolled back. Always inspect
+`CURRENT_CONTEXT` before recovering rather than blindly replaying an interrupted
+cell.
 
 Call registered robot methods on `robo` using keyword arguments, following the
 exact signatures in the API reference (using `getattr(robo, name)` for method
@@ -53,21 +69,20 @@ names that require quoting). Methods return the original response dictionaries,
 including error fields and observation envelopes—inspect their actual fields
 after each call.
 
-Use `print(...)` to surface values, measurements, and summaries in stdout; bare
-expressions produce no output. Write focused cells when visual verification is
-needed before deciding, and bounded loops with explicit feedback checks when
-numeric feedback is sufficient. Stop the cell whenever contact, object identity,
-grasp quality, or a scene change requires inspecting the updated images.
+Write focused cells when visual verification is needed before deciding, and
+bounded loops with explicit feedback checks when numeric feedback is sufficient.
+Stop the cell whenever contact, object identity, grasp quality, or a scene
+change requires inspecting the updated images.
 """
 
 COMPLETION_AND_SCORING = """
 Follow the task instruction verbatim and judge progress using the environment's
-public state, visual observations, or required operator verdict as described in
-the robot operating knowledge.
+public state and visual observations as described in the robot operating
+knowledge.
 
 Never infer physical task success from Python code executing without exceptions
 or from a primitive returning without error. Verify the actual post-action
-observation before concluding a step succeeded.
+observation in `CURRENT_CONTEXT` before concluding a step succeeded.
 
 Call `robo.finish(...)` inside Python when the task is complete or when you
 determine that no further progress can be made. A successful `robo.finish(...)`
@@ -82,18 +97,48 @@ only relative paths for temporary scratch files inside the session's scratch
 directory, and interact with the robot exclusively through `robo`.
 
 Each cell is bounded by both a wall-clock timeout and a per-cell primitive call
-budget. Keep loops bounded and avoid busy-waiting or unbounded retries. Normal
-Python exceptions preserve the namespace for the next turn, whereas timeouts,
-worker crashes, and cancellations reset the namespace and increment
-`namespace_epoch`.
+budget (`timeout_s` and `max_act_calls`), which reset for every cell. The
+task-level cell budget (`max_cells`) does not reset across turns. Keep loops
+bounded and avoid busy-waiting or unbounded retries.
 """
 
 
-def system_prompt() -> dict[str, PromptNode]:
-    """Return execution rules shared by every stateless code policy."""
+def _format_execution_limits(execution_limits: Mapping[str, Any] | None) -> str:
+    if not execution_limits:
+        return WORKSPACE_AND_LIMITS
+    lines: list[str] = []
+    if (timeout_s := execution_limits.get("timeout_s")) is not None:
+        lines.append(
+            f"- Per-cell wall-clock timeout (`timeout_s`): {float(timeout_s):g}s"
+        )
+    if (max_act_calls := execution_limits.get("max_act_calls")) is not None:
+        lines.append(
+            f"- Per-cell `robo.*` primitive call limit (`max_act_calls`): {int(max_act_calls)}"
+        )
+    if (max_cells := execution_limits.get("max_cells")) is not None:
+        lines.append(f"- Task-level Python cell budget (`max_cells`): {int(max_cells)}")
+    if not lines:
+        return WORKSPACE_AND_LIMITS
+    return (
+        WORKSPACE_AND_LIMITS.rstrip()
+        + "\n\nConfigured execution limits for this run:\n"
+        + "\n".join(lines)
+        + "\n"
+    )
+
+
+def system_prompt(
+    execution_limits: Mapping[str, Any] | None = None,
+) -> dict[str, PromptNode]:
+    """Return execution rules shared by every stateless code policy.
+
+    Args:
+        execution_limits: Optional mapping containing ``timeout_s``,
+            ``max_act_calls``, and/or ``max_cells``.
+    """
     return {
         "Stateless turn model": TURN_MODEL,
         "Persistent namespace and robot API": NAMESPACE_AND_ROBOT_API,
         "Completion and verification": COMPLETION_AND_SCORING,
-        "Workspace and execution limits": WORKSPACE_AND_LIMITS,
+        "Workspace and execution limits": _format_execution_limits(execution_limits),
     }

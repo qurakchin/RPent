@@ -21,7 +21,17 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from rpent.planner.stateless.observation import ObservationCollector
+from rpent.planner.stateless.observation import (
+    ObservationCollector,
+    extract_observation,
+    infer_image_media_type,
+)
+from rpent.tools.base import ToolResult
+
+_PNG_HEADER = b"\x89PNG\r\n\x1a\n"
+_JPEG_HEADER = b"\xff\xd8\xff\xe0"
+_GIF_HEADER = b"GIF89a"
+_WEBP_HEADER = b"RIFF\x00\x00\x00\x00WEBP"
 
 
 class _RaisingToolkit:
@@ -39,6 +49,32 @@ class _StubToolkit:
         return self._state
 
 
+class _HostPolicyStub:
+    def __init__(
+        self,
+        *,
+        state: Any = None,
+        has_view: bool = True,
+        view_result: ToolResult | None = None,
+    ) -> None:
+        self._state = state
+        self._has_view = has_view
+        self._view_result = view_result
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    @property
+    def state(self) -> Any:
+        return self._state
+
+    def has_underlying_tool(self, name: str) -> bool:
+        return self._has_view and name == "view_env_state"
+
+    def execute_host_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        self.calls.append((name, dict(arguments)))
+        assert self._view_result is not None
+        return self._view_result
+
+
 @dataclass
 class _FakeRecord:
     step_idx: int
@@ -54,13 +90,25 @@ class _FakeState:
         self,
         record: _FakeRecord | None,
         files: dict[str, bytes] | None = None,
+        *,
+        records_by_step: dict[int, _FakeRecord] | None = None,
     ) -> None:
         self._record = record
+        self._records_by_step = dict(records_by_step or {})
+        if record is not None:
+            self._records_by_step.setdefault(record.step_idx, record)
         self._files = dict(files or {})
         self.write_calls: list[str] = []
 
     def latest_record(self) -> _FakeRecord | None:
         return self._record
+
+    def get(self, idx: int) -> _FakeRecord:
+        if idx == -1 and self._record is not None:
+            return self._record
+        if idx in self._records_by_step:
+            return self._records_by_step[idx]
+        raise LookupError(f"no step {idx}")
 
     def load_bytes(self, name: str, *, step: int | None = -1) -> bytes:
         del step
@@ -78,81 +126,223 @@ class _GetOnlyEmptyState:
         raise LookupError(f"no step {idx}")
 
 
+def test_infer_image_media_type_magic_bytes_and_fallback() -> None:
+    assert infer_image_media_type(_JPEG_HEADER + b"body") == "image/jpeg"
+    assert infer_image_media_type(_PNG_HEADER + b"body") == "image/png"
+    assert infer_image_media_type(_GIF_HEADER + b"body") == "image/gif"
+    assert infer_image_media_type(_WEBP_HEADER + b"body") == "image/webp"
+    # Magic bytes override misleading filename extension.
+    assert (
+        infer_image_media_type(_JPEG_HEADER + b"body", fallback_name="cam.png")
+        == "image/jpeg"
+    )
+    assert (
+        infer_image_media_type(_PNG_HEADER + b"body", fallback_name="cam.jpg")
+        == "image/png"
+    )
+    # Unknown header falls back to extension, then image/png.
+    assert infer_image_media_type(b"raw", fallback_name="cam.jpeg") == "image/jpeg"
+    assert infer_image_media_type(b"raw", fallback_name="cam.webp") == "image/webp"
+    assert infer_image_media_type(b"raw", fallback_name="cam.gif") == "image/gif"
+    assert infer_image_media_type(b"raw") == "image/png"
+
+
 def test_collect_when_toolkit_state_raises_or_is_missing() -> None:
     snap_err = ObservationCollector(
         _RaisingToolkit()  # type: ignore[arg-type]
     ).collect()
+    assert snap_err.state is None
+    assert snap_err.text == "No environment state available."
     assert snap_err.summary == "No environment state available."
     assert snap_err.images == ()
+    assert snap_err.step_index is None
     assert snap_err.step_idx is None
 
     snap_none = ObservationCollector(
         _StubToolkit(None)  # type: ignore[arg-type]
     ).collect()
-    assert snap_none.summary == "No environment state available."
+    assert snap_none.state is None
+    assert snap_none.text == "No environment state available."
     assert snap_none.images == ()
-    assert snap_none.step_idx is None
+    assert snap_none.step_index is None
 
 
 def test_collect_when_no_record_available() -> None:
     snap_empty = ObservationCollector(
         _StubToolkit(_FakeState(None))  # type: ignore[arg-type]
     ).collect()
-    assert snap_empty.summary == "No observation steps recorded yet."
+    assert snap_empty.state is None
+    assert snap_empty.text == "No observation steps recorded yet."
     assert snap_empty.images == ()
-    assert snap_empty.step_idx is None
+    assert snap_empty.step_index is None
 
     snap_lookup = ObservationCollector(
         _StubToolkit(_GetOnlyEmptyState())  # type: ignore[arg-type]
     ).collect()
-    assert snap_lookup.summary == "No observation steps recorded yet."
+    assert snap_lookup.state is None
+    assert snap_lookup.text == "No observation steps recorded yet."
     assert snap_lookup.images == ()
-    assert snap_lookup.step_idx is None
+    assert snap_lookup.step_index is None
 
 
-def test_collect_record_with_images_and_readonly_behavior() -> None:
-    original_blob = {
-        "step_idx": 4,
-        "state": {"ee_pos": [0.1, 0.2, 0.3], "image": "raw-blob"},
-        "images": ["ignored"],
-        "artifacts": ["cam_b.jpg", "cam_a.png", "meta.json", "missing.png"],
-    }
+def test_collect_prefers_view_env_state_and_matches_camera_names_by_bytes() -> None:
+    front_bytes = _PNG_HEADER + b"front-camera-payload"
+    wrist_bytes = _JPEG_HEADER + b"wrist-camera-payload"
+    dup_bytes = _PNG_HEADER + b"duplicate-payload"
+
     record = _FakeRecord(
-        step_idx=4,
-        blob=copy.deepcopy(original_blob),
-        artifacts={"cam_b.jpg", "cam_a.png", "meta.json", "missing.png"},
-    )
-    state = _FakeState(
-        record,
-        files={
-            "cam_a.png": b"png-bytes",
-            "cam_b.jpg": b"jpg-bytes",
-            "meta.json": b"{}",
+        step_idx=7,
+        blob={"step_idx": 7, "stale": True},
+        artifacts={
+            "front_rgb.png",
+            "wrist_cam.jpg",
+            "dup_a.png",
+            "dup_b.png",
+            "notes.json",
         },
     )
-    collector = ObservationCollector(_StubToolkit(state))  # type: ignore[arg-type]
+    env_state = _FakeState(
+        record,
+        files={
+            "front_rgb.png": front_bytes,
+            "wrist_cam.jpg": wrist_bytes,
+            "dup_a.png": dup_bytes,
+            "dup_b.png": dup_bytes,
+            "notes.json": b"{}",
+        },
+    )
+    view_result = ToolResult(
+        data={
+            "state": {
+                "ee_pos": [0.1, 0.2, 0.3],
+                "image": "strip-me",
+                "nested": {"images": ["strip-me-too"], "keep": True},
+            },
+            "images": [
+                {"camera": "agentview"},
+                {"camera": "wrist_cam"},
+                {"camera": "ambiguous_cam"},
+            ],
+        },
+        images=[front_bytes, wrist_bytes, dup_bytes],
+    )
+    host_policy = _HostPolicyStub(
+        state=env_state, has_view=True, view_result=view_result
+    )
 
-    snapshot = collector.collect()
+    snapshot = ObservationCollector(
+        host_policy,  # type: ignore[arg-type]
+    ).collect()
 
-    assert snapshot.step_idx == 4
-    parsed = json.loads(snapshot.summary)
-    assert parsed["state"] == {"ee_pos": [0.1, 0.2, 0.3]}
-    assert "images" not in parsed
-    assert len(snapshot.images) == 2
-    assert snapshot.images[0].label == "Current camera: cam_a"
-    assert snapshot.images[0].image_bytes == b"png-bytes"
+    assert host_policy.calls == [("view_env_state", {})]
+    assert snapshot.step_index == 7
+    assert snapshot.state == {"ee_pos": [0.1, 0.2, 0.3], "nested": {"keep": True}}
+    assert json.loads(snapshot.text) == snapshot.state
+    assert len(snapshot.images) == 3
+
+    # Byte-matched to front_rgb.png; robot metadata camera differed -> annotated.
+    assert snapshot.images[0].label == "Current camera: front_rgb (agentview)"
+    assert snapshot.images[0].data == front_bytes
+    assert snapshot.images[0].image_bytes == front_bytes
     assert snapshot.images[0].media_type == "image/png"
-    assert snapshot.images[1].label == "Current camera: cam_b"
-    assert snapshot.images[1].image_bytes == b"jpg-bytes"
+
+    # Byte-matched to wrist_cam.jpg; robot metadata camera matched -> no duplicate suffix.
+    assert snapshot.images[1].label == "Current camera: wrist_cam"
+    assert snapshot.images[1].data == wrist_bytes
     assert snapshot.images[1].media_type == "image/jpeg"
 
-    # Read-only guarantee: record and state were not mutated.
+    # Ambiguous byte match (two artifacts share dup_bytes) falls back to camera_2.
+    assert snapshot.images[2].label == "Current camera: camera_2"
+    assert snapshot.images[2].data == dup_bytes
+    assert snapshot.images[2].media_type == "image/png"
+    assert env_state.write_calls == []
+
+
+def test_collect_falls_back_to_latest_record_when_view_env_state_errors_or_missing() -> (
+    None
+):
+    record = _FakeRecord(
+        step_idx=3,
+        blob={"step_idx": 3, "state": {"from_record": True}},
+        artifacts={"cam.jpg"},
+    )
+    env_state = _FakeState(record, files={"cam.jpg": _JPEG_HEADER + b"fallback"})
+
+    failing_policy = _HostPolicyStub(
+        state=env_state,
+        has_view=True,
+        view_result=ToolResult(data={"error": "sensor busy"}),
+    )
+    snap_err_fallback = ObservationCollector(
+        _StubToolkit(env_state),  # type: ignore[arg-type]
+        policy_tools=failing_policy,  # type: ignore[arg-type]
+    ).collect()
+    assert failing_policy.calls == [("view_env_state", {})]
+    assert snap_err_fallback.step_index == 3
+    assert snap_err_fallback.state == {"step_idx": 3, "state": {"from_record": True}}
+    assert len(snap_err_fallback.images) == 1
+    assert snap_err_fallback.images[0].label == "Current camera: cam"
+    assert snap_err_fallback.images[0].media_type == "image/jpeg"
+
+    missing_view_policy = _HostPolicyStub(state=env_state, has_view=False)
+    snap_missing = ObservationCollector(
+        _StubToolkit(env_state),  # type: ignore[arg-type]
+        policy_tools=missing_view_policy,  # type: ignore[arg-type]
+    ).collect()
+    assert missing_view_policy.calls == []
+    assert snap_missing.step_index == 3
+    assert snap_missing.state == {"step_idx": 3, "state": {"from_record": True}}
+
+
+def test_full_state_dict_not_truncated_by_depth_or_length_only_strips_images() -> None:
+    deep_payload = "v" * 5500
+    original_blob: dict[str, Any] = {
+        "step_idx": 9,
+        "image": "top-level-blob",
+        "images": ["ignored"],
+        "l1": {
+            "l2": {
+                "l3": {
+                    "l4": {
+                        "l5": {
+                            "l6": {
+                                "deep_text": deep_payload,
+                                "image": "deep-image-blob",
+                                "images": ["deep-images"],
+                                "nums": [1, 2, 3],
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+    record = _FakeRecord(step_idx=9, blob=copy.deepcopy(original_blob))
+    state = _FakeState(record)
+    snapshot = ObservationCollector(_StubToolkit(state)).collect()  # type: ignore[arg-type]
+
+    assert snapshot.state is not None
+    assert "image" not in snapshot.state
+    assert "images" not in snapshot.state
+    leaf = snapshot.state["l1"]["l2"]["l3"]["l4"]["l5"]["l6"]
+    assert leaf["deep_text"] == deep_payload
+    assert len(leaf["deep_text"]) == 5500
+    assert leaf["nums"] == [1, 2, 3]
+    assert "image" not in leaf
+    assert "images" not in leaf
+    assert len(snapshot.text) > 5500
+
+    # Read-only guarantee: original record blob was not mutated.
     assert record.blob == original_blob
-    assert record.artifacts == {"cam_b.jpg", "cam_a.png", "meta.json", "missing.png"}
     assert state.write_calls == []
 
 
-def test_collect_respects_no_images_max_images_and_max_total_bytes() -> None:
+def test_collect_and_extract_respect_no_images_max_images_and_max_total_bytes() -> None:
+    img1 = _PNG_HEADER + b"a" * 2  # 10 bytes
+    img2 = _JPEG_HEADER + b"b" * 16  # 20 bytes
+    img3 = _PNG_HEADER + b"c" * 2  # 10 bytes
+
+    # Test on latest_record() fallback path.
     record = _FakeRecord(
         step_idx=2,
         blob={"step_idx": 2, "state": {"ok": True}},
@@ -161,9 +351,9 @@ def test_collect_respects_no_images_max_images_and_max_total_bytes() -> None:
     state = _FakeState(
         record,
         files={
-            "01_front.png": b"a" * 6,
-            "02_wrist.jpeg": b"b" * 10,
-            "03_side.png": b"c" * 4,
+            "01_front.png": img1,
+            "02_wrist.jpeg": img2,
+            "03_side.png": img3,
         },
     )
     toolkit = _StubToolkit(state)
@@ -172,7 +362,7 @@ def test_collect_respects_no_images_max_images_and_max_total_bytes() -> None:
         toolkit,  # type: ignore[arg-type]
         no_images=True,
     ).collect()
-    assert snap_no_img.step_idx == 2
+    assert snap_no_img.step_index == 2
     assert snap_no_img.images == ()
 
     snap_max_img = ObservationCollector(
@@ -183,15 +373,148 @@ def test_collect_respects_no_images_max_images_and_max_total_bytes() -> None:
         "Current camera: 01_front",
         "Current camera: 02_wrist",
     ]
+    assert snap_max_img.images[0].media_type == "image/png"
     assert snap_max_img.images[1].media_type == "image/jpeg"
 
-    # Budget of 10 bytes fits 01_front (6B), skips 02_wrist (10B), fits 03_side (4B).
+    # Budget of 20 bytes fits 01_front (10B), skips 02_wrist (20B), fits 03_side (10B).
     snap_max_bytes = ObservationCollector(
         toolkit,  # type: ignore[arg-type]
-        max_total_image_bytes=10,
+        max_total_image_bytes=20,
     ).collect()
     assert [img.label for img in snap_max_bytes.images] == [
         "Current camera: 01_front",
         "Current camera: 03_side",
     ]
-    assert sum(len(img.image_bytes) for img in snap_max_bytes.images) == 10
+    assert sum(len(img.data) for img in snap_max_bytes.images) == 20
+
+    # Test the same limits on extract_observation (view_env_state path).
+    view_res = ToolResult(
+        data={
+            "step": 2,
+            "ok": True,
+            "images": [
+                {"label": "Custom Front"},
+                {"camera": "wrist"},
+                {"camera": "side"},
+            ],
+        },
+        images=[img1, img2, img3],
+    )
+    _, imgs_none, step = extract_observation(view_res, no_images=True)
+    assert step == 2
+    assert imgs_none == []
+
+    _, imgs_capped, _ = extract_observation(
+        view_res, no_images=False, max_images=2, max_total_image_bytes=100
+    )
+    assert [img.label for img in imgs_capped] == [
+        "Custom Front",
+        "Current camera: wrist",
+    ]
+
+    _, imgs_budgeted, _ = extract_observation(
+        view_res, no_images=False, max_images=8, max_total_image_bytes=20
+    )
+    assert [img.label for img in imgs_budgeted] == [
+        "Custom Front",
+        "Current camera: side",
+    ]
+
+
+def test_empty_zero_byte_images_are_skipped_in_extract_and_collect() -> None:
+    valid_img = _PNG_HEADER + b"valid"
+
+    # 1) extract_observation skips 0-byte images while preserving metadata alignment.
+    view_res = ToolResult(
+        data={
+            "step": 4,
+            "ok": True,
+            "images": [
+                {"camera": "empty_cam"},
+                {"camera": "front_cam"},
+                {"camera": "also_empty"},
+            ],
+        },
+        images=[b"", valid_img, b""],
+    )
+    _, extracted_imgs, step = extract_observation(view_res, no_images=False)
+    assert step == 4
+    assert len(extracted_imgs) == 1
+    assert extracted_imgs[0].label == "Current camera: front_cam"
+    assert extracted_imgs[0].data == valid_img
+
+    # 2) ObservationCollector.collect() fallback path skips 0-byte artifact files.
+    record = _FakeRecord(
+        step_idx=4,
+        blob={"step_idx": 4, "ok": True},
+        artifacts={"01_empty.png", "02_front.png", "03_zero.jpg"},
+    )
+    state = _FakeState(
+        record,
+        files={
+            "01_empty.png": b"",
+            "02_front.png": valid_img,
+            "03_zero.jpg": b"",
+        },
+    )
+    snap = ObservationCollector(_StubToolkit(state)).collect()  # type: ignore[arg-type]
+    assert len(snap.images) == 1
+    assert snap.images[0].label == "Current camera: 02_front"
+    assert snap.images[0].data == valid_img
+
+
+def test_strip_images_safely_serializes_bytes_and_ndarray_like_objects() -> None:
+    class _FakeArray:
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            dtype: str,
+            data: Any = None,
+            *,
+            fail_tolist: bool = False,
+            include_tolist: bool = True,
+        ) -> None:
+            self.shape = shape
+            self.dtype = dtype
+            size = 1
+            for d in shape:
+                size *= d
+            self.size = size
+            self._data = data
+            self._fail_tolist = fail_tolist
+            if not include_tolist:
+                self.tolist = None  # type: ignore[assignment]
+
+        def tolist(self) -> Any:
+            if self._fail_tolist:
+                raise RuntimeError("cannot convert")
+            return self._data
+
+    blob: dict[str, Any] = {
+        "raw_bytes": b"\x00\x01\x02\x03",
+        "raw_bytearray": bytearray(b"hello"),
+        "raw_memoryview": memoryview(b"abcdef"),
+        "small_vec": _FakeArray((3,), "float32", [0.1, 0.2, 0.3]),
+        "large_img_array": _FakeArray((128, 128, 3), "uint8", []),
+        "unconvertible_small": _FakeArray((2, 2), "float64", fail_tolist=True),
+        "no_tolist_small": _FakeArray((4,), "int32", include_tolist=False),
+        "nested": [
+            {"buf": b"xy", "arr": _FakeArray((10, 10), "float32", [])},
+        ],
+    }
+    record = _FakeRecord(step_idx=1, blob=blob)
+    state = _FakeState(record)
+    snap = ObservationCollector(_StubToolkit(state)).collect()  # type: ignore[arg-type]
+
+    assert snap.state is not None
+    assert snap.state["raw_bytes"] == "<bytes len=4>"
+    assert snap.state["raw_bytearray"] == "<bytes len=5>"
+    assert snap.state["raw_memoryview"] == "<bytes len=6>"
+    assert snap.state["small_vec"] == [0.1, 0.2, 0.3]
+    assert snap.state["large_img_array"] == "<ndarray shape=(128, 128, 3) dtype=uint8>"
+    assert snap.state["unconvertible_small"] == "<ndarray shape=(2, 2) dtype=float64>"
+    assert snap.state["no_tolist_small"] == "<ndarray shape=(4,) dtype=int32>"
+    assert snap.state["nested"] == [
+        {"buf": "<bytes len=2>", "arr": "<ndarray shape=(10, 10) dtype=float32>"}
+    ]
+    assert json.loads(snap.text) == snap.state

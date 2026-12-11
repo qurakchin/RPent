@@ -49,6 +49,7 @@ from pathlib import Path
 
 from rpent.cli.policy import (
     POLICY_MODES,
+    STATELESS_MODE_DEFAULTS,
     configure_policy,
     is_code_policy,
     planner_policy,
@@ -185,25 +186,28 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--policy-mode",
         choices=POLICY_MODES,
         default="tools",
-        help="Policy execution: direct tool calls, persistent Python cells, "
-        "or stateless single-cell-per-turn Python execution.",
+        help="Policy execution: 'tools' (direct tool calls), 'code' (persistent "
+        "Python cells in a stateful LLM conversation), or 'stateless' (PyRUA: "
+        "one Python cell per turn with Python variables persisting across cells "
+        "within the task while LLM conversation context is rebuilt history-first "
+        "each turn).",
     )
     ap.add_argument(
         "--no-am",
         action="store_true",
-        help="Disable action-model services and tools with --policy-mode code.",
+        help="Disable action-model services and tools with --policy-mode code or stateless.",
     )
     ap.add_argument(
         "--code-timeout-s",
         type=float,
         default=120.0,
-        help="Wall-clock limit for each Python cell in code policy mode.",
+        help="Wall-clock limit for each Python cell in code or stateless policy mode.",
     )
     ap.add_argument(
         "--code-max-calls",
         type=int,
         default=100,
-        help="Maximum robot tool calls per Python cell in code policy mode.",
+        help="Maximum robot tool calls per Python cell in code or stateless policy mode.",
     )
     ap.add_argument(
         "--model",
@@ -234,7 +238,7 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--context-window",
         type=int,
         default=None,
-        help="Context window override in tokens (api planner only). "
+        help="Context window override in tokens (api or stateless codex planner). "
         "Use when the model registry is missing or inaccurate for your endpoint.",
     )
     ap.add_argument(
@@ -247,11 +251,20 @@ def _build_argparser() -> argparse.ArgumentParser:
         "and none for CLI/SDK planners.",
     )
     ap.add_argument(
+        "--model-settings",
+        default=None,
+        help="Request-parameter overrides for the 'api' planner as a JSON object "
+        "or @path/to/file.json (supports parallel_tool_calls, temperature, "
+        "top_p, presence_penalty, seed, extra_body, omit_reasoning_effort, "
+        "and tool_choice).",
+    )
+    ap.add_argument(
         "--no-images",
         action="store_true",
         help="Omit images from API planner requests. With --policy-mode code, "
         "omit tool images from Python cell replies for every supported planner. "
-        "Use for text-only models. The API planner's read_image then "
+        "With --policy-mode stateless, also skip attaching per-turn observation "
+        "images. Use for text-only models. The API planner's read_image then "
         "returns the image name with a notice.",
     )
     ap.add_argument(
@@ -427,6 +440,7 @@ def _start_continuation_session(
     prompt_vars,
     session_number: int,
     session_max: int,
+    model_overrides=None,
 ):
     """Build a fresh planner and task message for an exploration handoff."""
     logger.info("=== handing off to agent %d/%d ===", session_number, session_max)
@@ -449,6 +463,10 @@ def _start_continuation_session(
         no_images=args.no_images,
         interactive=args.tui,
         stateless=args.policy_mode == "stateless",
+        model_overrides=model_overrides,
+        code_timeout_s=args.code_timeout_s,
+        code_max_calls=args.code_max_calls,
+        max_turns=args.max_turns,
     )
     session_message = _handoff_message(
         output_dir,
@@ -503,6 +521,8 @@ def main() -> int:
     # which robot's flags to add and whether to make its required flags optional.
     early, _ = parser.parse_known_args()
     parser.set_defaults(reasoning_effort="high" if early.planner == "api" else "none")
+    if early.policy_mode == "stateless":
+        parser.set_defaults(**STATELESS_MODE_DEFAULTS, codex_sandbox="read-only")
 
     # --env is a deprecated alias for --robot; resolve it before loading the spec.
     if early.env_name is not None:
@@ -534,7 +554,7 @@ def main() -> int:
     args = parser.parse_args()
     args.robot_name = early.robot_name
     try:
-        validate_policy_options(args, robot_spec)
+        model_overrides = validate_policy_options(args, robot_spec)
     except ValueError as exc:
         parser.error(str(exc))
     if "--interactive" in sys.argv or "-i" in sys.argv:
@@ -626,8 +646,14 @@ def main() -> int:
                 f"--policy-mode {args.policy_mode} cannot be used with --explore"
             )
         if args.memory_dir or args.memory_repo or args.memory_profile:
+            policy_label = (
+                "Stateless code policy"
+                if args.policy_mode == "stateless"
+                else "Code policy"
+            )
             logger.info(
-                "Code policy runs without task memory; memory options are unused."
+                "%s runs without task memory; memory options are unused.",
+                policy_label,
             )
         args.memory_profile = "local"
         args.memory_dir = None
@@ -712,6 +738,10 @@ def main() -> int:
         no_images=args.no_images,
         interactive=args.tui,
         stateless=args.policy_mode == "stateless",
+        model_overrides=model_overrides,
+        code_timeout_s=args.code_timeout_s,
+        code_max_calls=args.code_max_calls,
+        max_turns=args.max_turns,
     )
     prompt_vars = {**prompt_vars, "output_dir": output_dir}
     prompt_bundle = robot_spec.prompts
@@ -866,6 +896,7 @@ def main() -> int:
                     prompt_vars=prompt_vars,
                     session_number=session_number,
                     session_max=sessions,
+                    model_overrides=model_overrides,
                 )
             session_prompt_vars = prompt_vars
             if session_number > 1:

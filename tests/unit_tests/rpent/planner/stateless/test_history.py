@@ -12,172 +12,472 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for stateless execution history storage and prompt rendering."""
+"""Unit tests for stateless execution history storage and JSONL prompt rendering."""
 
 from __future__ import annotations
 
-from rpent.planner.stateless.history import CellRecord, HistoryStore
+import json
+from typing import Any
+
+import pytest
+
+from rpent.planner.stateless.history import (
+    BUDGET_SCOPE_NOTE,
+    FEEDBACK_POLICY,
+    FULL_FEEDBACK_LAYOUT,
+    HISTORY_INPUT_POLICY,
+    CellRecord,
+    ContextBudgetExceededError,
+    HistoryStore,
+    estimate_tokens,
+    render_history_first_prompt,
+)
+from rpent.planner.stateless.observation import ObservationSnapshot, TurnImage
 
 
-def test_render_empty_history_and_observation_defaults() -> None:
+def _parse_rendered_prompt(
+    rendered: str,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any], str | None]:
+    """Split a rendered ``full_feedback.history_first.v1`` prompt into sections."""
+    header = f"FULL_FEEDBACK {FULL_FEEDBACK_LAYOUT}\n"
+    assert rendered.startswith(header)
+    rest = rendered[len(header) :]
+
+    task_marker = "TASK:\n"
+    history_marker = (
+        "Prior cells and their complete ACT receipts, in execution order:\n"
+    )
+    current_marker = "CURRENT_CONTEXT (latest state, limits and budget):\n"
+    instruction_marker = "\n\nINSTRUCTION:\n"
+
+    assert rest.startswith(task_marker)
+    rest = rest[len(task_marker) :]
+    task_text, rest = rest.split("\n" + history_marker, 1)
+    history_block, current_and_tail = rest.split(current_marker, 1)
+
+    extra_instruction: str | None = None
+    if instruction_marker in current_and_tail:
+        current_json, extra_instruction = current_and_tail.split(instruction_marker, 1)
+    else:
+        current_json = current_and_tail
+
+    history_entries = [
+        json.loads(line) for line in history_block.splitlines() if line.strip()
+    ]
+    current_context = json.loads(current_json)
+    return task_text, history_entries, current_context, extra_instruction
+
+
+def test_render_empty_history_and_current_context_fields() -> None:
     store = HistoryStore()
-    rendered = store.render_history_first_prompt(
-        task_prompt="Pick up the red cube.",
-        observation_summary="   ",
-        current_turn=0,
-        image_count=0,
+    obs = ObservationSnapshot(
+        state={"ee_pos": [0.1, 0.2, 0.3], "gripper": "open"},
+        text='{"ee_pos": [0.1, 0.2, 0.3], "gripper": "open"}',
+        images=(
+            TurnImage(label="Current camera: front", data=b"\x89PNG\r\n\x1a\n123"),
+        ),
+        step_index=0,
     )
 
-    assert "## Task\nPick up the red cube." in rendered
-    assert "## Execution History" not in rendered
-    assert "## Current Observation (Turn 0)\n(no observation recorded)" in rendered
-    assert "Attached images:" not in rendered
+    rendered = render_history_first_prompt(
+        task_prompt="  Pick up the red cube.  ",
+        history=store,
+        observation=obs,
+        turn=0,
+        max_turns=25,
+        namespace_epoch=2,
+        execution_limits={"timeout_s": 600.0, "max_act_calls": 32},
+    )
+
+    task_text, entries, ctx, extra = _parse_rendered_prompt(rendered)
+    assert task_text == "Pick up the red cube."
+    assert entries == []
+    assert extra is None
+    assert ctx["history_policy"] == HISTORY_INPUT_POLICY
+    assert ctx["feedback_policy"] == FEEDBACK_POLICY == "structured_no_process_logs.v1"
+    assert ctx["turn"] == 0
+    assert ctx["namespace_epoch"] == 2
+    assert ctx["limits"] == {
+        "max_cells": 25,
+        "timeout_s": 600.0,
+        "max_act_calls": 32,
+    }
+    assert ctx["budget"] == {
+        "task_cells_limit": 25,
+        "task_cells_executed": 0,
+        "task_cells_remaining": 25,
+        "act_calls_per_cell_limit": 32,
+        "execution_seconds_per_cell": 600.0,
+        "scope": BUDGET_SCOPE_NOTE,
+    }
+    assert ctx["observation"] == {"ee_pos": [0.1, 0.2, 0.3], "gripper": "open"}
+    assert ctx["step_index"] == 0
+    assert ctx["attached_images"] == ["Current camera: front"]
 
 
-def test_render_single_cell_with_outputs_error_and_bulky_result_stripping() -> None:
+def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
     store = HistoryStore()
     store.append_cell(
         CellRecord(
+            cell_id=1,
             turn=0,
-            cell=1,
-            namespace_epoch=0,
-            code="res = robo.sense()\nprint(res['ok'])\n",
-            stdout="True\n",
-            stderr="minor warning\n",
-            error="ValueError: bad joint angle",
-            primitive_call_count=2,
-            last_tool_result={
-                "ok": True,
-                "image": "base64-payload",
-                "nested": {"images": ["a", "b"], "value": 3},
-            },
+            code="res = robo.sense()\nrobo.move(dx=0.1)\n",
+            epoch=0,
+            calls=(
+                {
+                    "tool": "sense",
+                    "arguments": {"camera": "front", "primitive": "ignored"},
+                    "result": {
+                        "result": {
+                            "ok": True,
+                            "image": "raw-base64",
+                            "nested": {"images": ["a", "b"], "value": 3},
+                        },
+                        "state": {"repeated_state": [1, 2, 3]},
+                    },
+                },
+                {
+                    "tool": "move",
+                    "arguments": {"dx": 0.1},
+                    "result": {
+                        "moved": True,
+                        "state": {"should_be_stripped": True},
+                        "image": "top-level-img",
+                    },
+                    "error": "soft warning",
+                },
+            ),
+            elapsed_s=1.23456,
+            stop_reason="completed",
             assistant_note="Checking joint state first.",
         )
     )
-
-    rendered = store.render_history_first_prompt(
-        task_prompt="Stack blocks.",
-        observation_summary="step=1, gripper=open",
-        current_turn=1,
-        image_count=2,
-    )
-
-    assert "## Execution History" in rendered
-    assert "### Turn 0 — Cell 1 (epoch=0, calls=2, status=error)" in rendered
-    assert "```python\nres = robo.sense()\nprint(res['ok'])\n```" in rendered
-    assert "**stdout:**\n```\nTrue\n```" in rendered
-    assert "**stderr:**\n```\nminor warning\n```" in rendered
-    assert "**error:** ValueError: bad joint angle" in rendered
-    assert "**last_tool_result:**" in rendered
-    assert "base64-payload" not in rendered
-    assert '"images"' not in rendered
-    assert '"value": 3' in rendered
-    assert "**note:** Checking joint state first." in rendered
-    assert "Attached images: 2 current camera view(s)." in rendered
-
-
-def test_render_multiple_cells_notes_and_namespace_reset_annotation() -> None:
-    store = HistoryStore()
     store.append_cell(
         CellRecord(
-            turn=0,
-            cell=1,
-            namespace_epoch=0,
-            code="x = 1",
-            stdout="init",
-            primitive_call_count=1,
+            cell_id=2,
+            turn=1,
+            code="x = 42",
+            epoch=0,
+            calls=(),
+            elapsed_s=0.05,
+            stop_reason="completed",
         )
     )
-    store.append_note(0, "   ")
-    store.append_note(1, "Waiting before retry.")
     store.append_cell(
         CellRecord(
+            cell_id=3,
             turn=2,
-            cell=2,
-            namespace_epoch=0,
-            code="while True: pass",
-            error="TimeoutError: exceeded 5s",
-            timed_out=True,
-            interrupted=True,
+            code="robo.grasp()",
+            epoch=1,
             namespace_reset=True,
+            calls=(
+                {
+                    "tool": "grasp",
+                    "arguments": {"force": 5},
+                    "error": "GripperError: slip",
+                },
+            ),
+            elapsed_s=2.5,
+            stop_reason="exception",
+            error="RuntimeError: grasp failed",
+            finished=False,
         )
     )
+
+    assert store.cell_count == 3
+    assert store.total_act_calls == 3
+    assert [rec.act_range for rec in store.records] == [(0, 2), (2, 2), (2, 3)]
+
+    obs = ObservationSnapshot(state=None, text="No observation steps recorded yet.")
+    rendered = render_history_first_prompt(
+        task_prompt="Stack blocks.",
+        history=store,
+        observation=obs,
+        turn=3,
+        max_turns=10,
+        namespace_epoch=1,
+        execution_limits={"timeout_s": 120.0, "max_act_calls": 16, "max_cells": 10},
+    )
+
+    _, entries, ctx, _ = _parse_rendered_prompt(rendered)
+    assert len(entries) == 3
+
+    # Verify structured_no_process_logs.v1: no stdout/stderr in any cell event.
+    for entry in entries:
+        cell = entry["cell"]
+        assert "stdout" not in cell
+        assert "stderr" not in cell
+
+    e1, e2, e3 = entries
+    assert e1["cell"]["cell_id"] == "cell_000001"
+    assert e1["cell"]["cell"] == 1
+    assert e1["cell"]["turn"] == 0
+    assert e1["cell"]["epoch"] == 0
+    assert e1["cell"]["act_range"] == [0, 2]
+    assert e1["cell"]["primitive_call_count"] == 2
+    assert e1["cell"]["elapsed_s"] == 1.2346
+    assert e1["cell"]["stop_reason"] == "completed"
+    assert e1["cell"]["assistant_note"] == "Checking joint state first."
+    assert e1["act_feedback"] == [
+        {
+            "act": {"primitive": "sense", "camera": "front"},
+            "result": {"ok": True, "nested": {"value": 3}},
+        },
+        {
+            "act": {"primitive": "move", "dx": 0.1},
+            "result": {"moved": True, "error": "soft warning"},
+        },
+    ]
+
+    assert e2["cell"]["cell_id"] == "cell_000002"
+    assert e2["cell"]["act_range"] == [2, 2]
+    assert e2["act_feedback"] == []
+
+    assert e3["cell"]["cell_id"] == "cell_000003"
+    assert e3["cell"]["act_range"] == [2, 3]
+    assert e3["cell"]["epoch"] == 1
+    assert e3["cell"]["namespace_reset"] is True
+    assert e3["cell"]["stop_reason"] == "exception"
+    assert e3["cell"]["error"] == "RuntimeError: grasp failed"
+    assert e3["act_feedback"] == [
+        {
+            "act": {"primitive": "grasp", "force": 5},
+            "result": {"error": "GripperError: slip"},
+        }
+    ]
+
+    assert ctx["budget"]["task_cells_executed"] == 3
+    assert ctx["budget"]["task_cells_remaining"] == 7
+    assert ctx["observation"] == "No observation steps recorded yet."
+
+
+def test_append_cell_validates_explicit_act_range() -> None:
+    store = HistoryStore()
+    with pytest.raises(ValueError, match="act_range"):
+        store.append_cell(
+            CellRecord(
+                cell_id=1,
+                turn=0,
+                code="robo.sense()",
+                calls=({"tool": "sense", "arguments": {}, "result": {"ok": True}},),
+                act_range=(0, 3),
+            )
+        )
+
+
+def test_timeline_ordering_notes_and_extra_instruction() -> None:
+    store = HistoryStore()
+    store.append_cell(CellRecord(cell_id=1, turn=0, code="a = 1"))
+    store.append_note(0, "   ")
+    store.append_note(1, "Inspecting scene before moving.")
     store.append_cell(
         CellRecord(
-            turn=3,
-            cell=3,
-            namespace_epoch=1,
+            cell_id=2,
+            turn=2,
             code="robo.finish(success=True)",
-            primitive_call_count=1,
+            calls=({"tool": "finish", "arguments": {"success": True}, "result": {}},),
+            stop_reason="finished",
             finished=True,
         )
     )
 
-    assert store.notes == [(1, "Waiting before retry.")]
-    rendered = store.render_history_first_prompt(
-        task_prompt="Complete the task.",
-        observation_summary="step=3",
-        current_turn=4,
-    )
+    assert store.notes == [(1, "Inspecting scene before moving.")]
+    obs = ObservationSnapshot(state={"step": 2}, text='{"step": 2}')
 
-    idx_c1 = rendered.index("### Turn 0 — Cell 1 (epoch=0, calls=1, status=ok)")
-    idx_note = rendered.index("### Turn 1 — Assistant Note\nWaiting before retry.")
-    idx_c2 = rendered.index(
-        "### Turn 2 — Cell 2 (epoch=0, calls=0, status=timed_out, namespace_reset)"
+    rendered = render_history_first_prompt(
+        task_prompt="Finish task.",
+        history=store,
+        observation=obs,
+        turn=3,
+        max_turns=5,
+        extra_instruction="  Return a single python tool call now.  ",
     )
-    idx_reset_note = rendered.index(
-        "_Note: Python namespace was reset after this cell; prior variables "
-        "are no longer defined._"
+    _, entries, _, extra = _parse_rendered_prompt(rendered)
+    assert extra == "Return a single python tool call now."
+    assert entries[0]["cell"]["cell_id"] == "cell_000001"
+    assert entries[1] == {
+        "assistant_note": {"turn": 1, "text": "Inspecting scene before moving."}
+    }
+    assert entries[2]["cell"]["cell_id"] == "cell_000002"
+    assert entries[2]["cell"]["finished"] is True
+    assert entries[2]["cell"]["stop_reason"] == "finished"
+
+    # Whitespace-only extra_instruction is omitted.
+    rendered_no_extra = render_history_first_prompt(
+        task_prompt="Finish task.",
+        history=store,
+        observation=obs,
+        turn=3,
+        max_turns=5,
+        extra_instruction="   \n  ",
     )
-    idx_c3 = rendered.index("### Turn 3 — Cell 3 (epoch=1, calls=1, status=finished)")
-    assert idx_c1 < idx_note < idx_c2 < idx_reset_note < idx_c3
+    _, _, _, extra_none = _parse_rendered_prompt(rendered_no_extra)
+    assert extra_none is None
 
 
-def test_context_window_budget_compacts_then_drops_oldest_deterministically() -> None:
+def test_budget_compaction_system_prompt_accounting_and_fail_closed() -> None:
     store = HistoryStore()
     for turn in range(6):
         store.append_cell(
             CellRecord(
+                cell_id=turn + 1,
                 turn=turn,
-                cell=turn + 1,
-                namespace_epoch=0,
                 code=f"val_{turn} = '{'x' * 300}'",
-                stdout=f"out_{turn}: " + ("y" * 300),
-                primitive_call_count=turn,
+                calls=(
+                    {
+                        "tool": "sense",
+                        "arguments": {"idx": turn},
+                        "result": {"payload": "y" * 240},
+                    },
+                ),
             )
         )
+    obs = ObservationSnapshot(state={"step": 6}, text='{"step": 6}')
 
-    # First verify moderate budget compacts oldest entries but keeps latest cell intact.
-    compacted_a = store.render_history_first_prompt(
+    full_rendered = render_history_first_prompt(
         task_prompt="Keep moving carefully.",
-        observation_summary="latest observation payload",
-        current_turn=6,
-        context_window=650,
+        history=store,
+        observation=obs,
+        turn=6,
+        max_turns=20,
+        context_window=100_000,
     )
-    compacted_b = store.render_history_first_prompt(
+    full_tokens = estimate_tokens(full_rendered)
+
+    # fail_closed=True raises ContextBudgetExceededError immediately without compacting.
+    with pytest.raises(ContextBudgetExceededError) as exc_info:
+        render_history_first_prompt(
+            task_prompt="Keep moving carefully.",
+            history=store,
+            observation=obs,
+            turn=6,
+            max_turns=20,
+            context_window=full_tokens - 10,
+            fail_closed=True,
+        )
+    assert exc_info.value.limit == full_tokens - 10
+    assert exc_info.value.estimated_tokens == full_tokens
+
+    # Including a large system_prompt pushes an otherwise-fitting prompt over budget.
+    big_system = "S" * 3000  # ~1000 tokens
+    with pytest.raises(ContextBudgetExceededError) as sys_exc:
+        render_history_first_prompt(
+            task_prompt="Keep moving carefully.",
+            history=store,
+            observation=obs,
+            turn=6,
+            max_turns=20,
+            context_window=full_tokens + 200,
+            system_prompt=big_system,
+            fail_closed=True,
+        )
+    assert sys_exc.value.estimated_tokens > full_tokens + 200
+
+    # Moderate budget (fail_closed=False) deterministically compacts oldest cells
+    # while preserving the newest cell intact.
+    moderate_limit = full_tokens - 400
+    compacted_a = render_history_first_prompt(
         task_prompt="Keep moving carefully.",
-        observation_summary="latest observation payload",
-        current_turn=6,
-        context_window=650,
+        history=store,
+        observation=obs,
+        turn=6,
+        max_turns=20,
+        context_window=moderate_limit,
+        fail_closed=False,
+    )
+    compacted_b = render_history_first_prompt(
+        task_prompt="Keep moving carefully.",
+        history=store,
+        observation=obs,
+        turn=6,
+        max_turns=20,
+        context_window=moderate_limit,
+        fail_closed=False,
     )
     assert compacted_a == compacted_b
-    assert "## Task\nKeep moving carefully." in compacted_a
-    assert "## Current Observation (Turn 6)\nlatest observation payload" in compacted_a
-    assert "[omitted for context budget]" in compacted_a
-    assert "### Turn 5 — Cell 6 (epoch=0, calls=5, status=ok)" in compacted_a
-    assert "val_5 = " in compacted_a
+    assert estimate_tokens(compacted_a) <= moderate_limit
+    _, compacted_entries, _, _ = _parse_rendered_prompt(compacted_a)
+    assert compacted_entries[0]["cell"]["code"] == "[omitted for context budget]"
+    assert compacted_entries[0]["act_feedback"] == [{"omitted_act_calls": 1}]
+    assert "val_5 = " in compacted_entries[-1]["cell"]["code"]
 
-    # Very tight budget drops oldest compacted entries while still keeping Task,
-    # Current Observation, and the most recent cell.
-    dropped = store.render_history_first_prompt(
+    # Tighter budget drops oldest compacted entries and emits omitted_earlier_entries.
+    tight_limit = 520
+    dropped = render_history_first_prompt(
         task_prompt="Keep moving carefully.",
-        observation_summary="latest observation payload",
-        current_turn=6,
-        context_window=100,
+        history=store,
+        observation=obs,
+        turn=6,
+        max_turns=20,
+        context_window=tight_limit,
+        fail_closed=False,
     )
-    assert "## Task\nKeep moving carefully." in dropped
-    assert "## Current Observation (Turn 6)\nlatest observation payload" in dropped
-    assert "earlier history entries omitted for context budget" in dropped
-    assert "### Turn 5 — Cell 6 (epoch=0, calls=5, status=ok)" in dropped
-    assert "val_5 = " in dropped
-    assert "Turn 0, Cell 1" not in dropped
+    assert estimate_tokens(dropped) <= tight_limit
+    _, dropped_entries, _, _ = _parse_rendered_prompt(dropped)
+    assert "omitted_earlier_entries" in dropped_entries[0]
+    assert dropped_entries[0]["omitted_earlier_entries"] >= 1
+    assert dropped_entries[-1]["cell"]["cell_id"] == "cell_000006"
+
+    # Impossibly tight budget still raises ContextBudgetExceededError even with fail_closed=False.
+    with pytest.raises(ContextBudgetExceededError):
+        render_history_first_prompt(
+            task_prompt="Keep moving carefully.",
+            history=store,
+            observation=obs,
+            turn=6,
+            max_turns=20,
+            context_window=10,
+            fail_closed=False,
+        )
+
+
+def test_oversized_last_record_code_is_bounded_truncated_when_fail_closed_false() -> (
+    None
+):
+    store = HistoryStore()
+    store.append_cell(
+        CellRecord(
+            cell_id=1,
+            turn=0,
+            code="x = 1",
+            calls=({"tool": "sense", "arguments": {}, "result": {"ok": True}},),
+        )
+    )
+    head_marker = "# HEAD_SENTINEL_START\n"
+    tail_marker = "\n# TAIL_SENTINEL_END"
+    huge_code = head_marker + ("a = 1234567890\n" * 4400) + tail_marker
+    assert len(huge_code.encode("utf-8")) > 64 * 1024
+    store.append_cell(
+        CellRecord(
+            cell_id=2,
+            turn=1,
+            code=huge_code,
+            calls=({"tool": "move", "arguments": {"dx": 0.1}, "result": {"ok": True}},),
+            stop_reason="error",
+            error="ValueError: Python source must be a string no larger than 64 KiB",
+        )
+    )
+    obs = ObservationSnapshot(state={"step": 2}, text='{"step": 2}')
+
+    budget = 1200
+    rendered = render_history_first_prompt(
+        task_prompt="Finish the task.",
+        history=store,
+        observation=obs,
+        turn=2,
+        max_turns=10,
+        context_window=budget,
+        fail_closed=False,
+    )
+    assert estimate_tokens(rendered) <= budget
+    _, entries, _, _ = _parse_rendered_prompt(rendered)
+    last_entry = entries[-1]
+    assert last_entry["cell"]["cell_id"] == "cell_000002"
+    truncated_code = last_entry["cell"]["code"]
+    assert "\n... [truncated for context budget] ...\n" in truncated_code
+    assert truncated_code.startswith(head_marker)
+    assert truncated_code.endswith(tail_marker)
+    assert len(truncated_code) < len(huge_code)
+    assert last_entry["act_feedback"] == [
+        {"act": {"primitive": "move", "dx": 0.1}, "result": {"ok": True}}
+    ]

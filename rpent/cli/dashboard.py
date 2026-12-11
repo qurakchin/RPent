@@ -33,7 +33,12 @@ from rpent.cli.main import (
     _serialize_messages,
     _with_shared_mcp_servers,
 )
-from rpent.cli.policy import configure_policy, is_code_policy, planner_policy
+from rpent.cli.policy import (
+    configure_policy,
+    is_code_policy,
+    planner_policy,
+    validate_policy_options,
+)
 from rpent.dashboard.events import RunStartedEvent
 from rpent.dashboard.session import DashboardSessionController, DashboardTaskCancelled
 from rpent.evaluation import RunFinalizationContext
@@ -221,6 +226,7 @@ def _run_dashboard_task(
         raise ValueError(
             f"--policy-mode {task_args.policy_mode} cannot be used with --explore"
         )
+    model_overrides = validate_policy_options(task_args, robot_spec)
     task_args.output_dir = str(claimed.output_dir)
     run_config = _with_shared_mcp_servers(
         robot_spec.parse_config(task_args),
@@ -395,6 +401,10 @@ def _run_dashboard_task(
                         dashboard_events=state,
                         no_images=args.no_images,
                         stateless=task_args.policy_mode == "stateless",
+                        model_overrides=model_overrides,
+                        code_timeout_s=getattr(task_args, "code_timeout_s", None),
+                        code_max_calls=getattr(task_args, "code_max_calls", None),
+                        max_turns=getattr(task_args, "max_turns", None),
                     )
                     session_prompt_vars = {
                         **prompt_vars,

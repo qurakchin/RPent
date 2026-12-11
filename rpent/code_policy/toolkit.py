@@ -88,6 +88,7 @@ class CodePolicyTools(Toolkit):
         self._stop: Literal["internal", "external"] | None = None
         self._cancel_error: Exception | None = None
         self._calls = 0
+        self._cell_calls: list[dict[str, Any]] = []
         self._images: list[bytes] = []
         self._last_result: dict[str, Any] | None = None
         self._finish_result: dict[str, Any] | None = None
@@ -117,6 +118,53 @@ class CodePolicyTools(Toolkit):
             if item.name not in OPERATOR_TOOLS
         )
 
+    def _underlying_tool(self, name: str) -> Tool | None:
+        tools_map = getattr(self._toolkit, "_tools", None)
+        if isinstance(tools_map, dict):
+            return tools_map.get(name)
+        for item in self._toolkit.list_tools():
+            if item.name == name:
+                return item
+        return None
+
+    def has_underlying_tool(self, name: str) -> bool:
+        """Return whether the underlying robot toolkit registers ``name``."""
+        return self._underlying_tool(name) is not None
+
+    def execute_host_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        """Execute a host-side tool on the underlying toolkit without exposing it to the planner."""
+        declaration = self._underlying_tool(name)
+        if declaration is None:
+            return ToolResult(data={"error": f"unknown tool: {name}"})
+        try:
+            operation = self._scheduler.acquire(
+                readonly=bool(declaration.readonly),
+                count_tool_call=False,
+            )
+        except ToolLimitExceeded as exc:
+            return ToolResult(data={"error": str(exc), "code": "tool_limit"})
+        except ToolCancelled as exc:
+            return ToolResult(
+                data={
+                    "error": str(exc),
+                    "code": "tool_cancelled",
+                    "interrupted": True,
+                }
+            )
+        try:
+            self.raise_if_cancelled()
+            return self._toolkit.execute_tool(name, dict(arguments))
+        except ToolCancelled as exc:
+            return ToolResult(
+                data={
+                    "error": str(exc),
+                    "code": "tool_cancelled",
+                    "interrupted": True,
+                }
+            )
+        finally:
+            self._scheduler.release(operation)
+
     def _before_python_cell(self, code: str) -> None:
         """Hook invoked before executing a Python cell."""
 
@@ -137,14 +185,19 @@ class CodePolicyTools(Toolkit):
         """
         self._before_python_cell(code)
         self._calls = 0
+        self._cell_calls = []
         self._images = []
         self._last_result = None
         self._finish_result = None
+        started = time.perf_counter()
         result = self._session.execute(code, timeout_s=self._timeout_s)
+        elapsed_s = float(result.get("elapsed_s", time.perf_counter() - started))
         verdict = None if result["interrupted"] else self._finish_result
         self._finish_result = verdict
         result.update(
             primitive_call_count=self._calls,
+            calls=list(self._cell_calls),
+            elapsed_s=elapsed_s,
             last_tool_result=self._last_result,
             finished=verdict is not None,
         )
@@ -236,6 +289,7 @@ class CodePolicyTools(Toolkit):
             raise
         finally:
             entry["elapsed_s"] = time.perf_counter() - started
+            self._cell_calls.append(entry)
             with (self._output_dir / "calls.jsonl").open("a", encoding="utf-8") as file:
                 file.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
 
@@ -284,16 +338,22 @@ class CodePolicyTools(Toolkit):
         except Exception as exc:
             self._cancel_error = exc
 
-    def cancel_active_and_wait(self) -> None:
+    def cancel_active_and_wait(self, timeout_s: float = 5.0) -> bool:
         """Stop Python and drain its callbacks and underlying physical operations."""
         with self._scheduler.condition:
             self._stop = "external"
         self._session.cancel()
-        super().cancel_active_and_wait()
+        calls = self._scheduler.cancel()
+        with self._scheduler.condition:
+            drained = self._scheduler.condition.wait_for(
+                lambda: all(call.done for call in calls),
+                timeout=timeout_s,
+            )
         if self._cancel_error is not None:
             raise RuntimeError("Code-policy robot cancellation failed") from (
                 self._cancel_error
             )
+        return drained
 
     def resume_calls(self) -> None:
         """Resume a drained session; an interrupted worker gets a fresh namespace."""

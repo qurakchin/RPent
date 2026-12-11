@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from components.sim.libero.suites import LIBERO_SUITE_NAMES, resolve_libero_type
 from robots.libero.prompt_bundle import code_system_prompt, system_prompt, user_prompt
-from rpent.cli.policy import is_code_policy
+from rpent.code_policy import is_code_policy
 from rpent.components.models.backends import (
     WAM_BACKENDS,
     AMConfig,

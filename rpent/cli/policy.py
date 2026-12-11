@@ -21,56 +21,114 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from rpent.code_policy import POLICY_MODES as POLICY_MODES
+from rpent.code_policy import is_code_policy as is_code_policy
 from rpent.code_policy.sandbox import nono
 from rpent.prompt.code_policy import code_policy_api_reference
 from rpent.robots.robot_spec import RobotSpec, RunConfig
 from rpent.tools import Toolkit
 
-POLICY_MODES = ("tools", "code", "stateless")
+if TYPE_CHECKING:
+    from rpent.planner.model_settings import ModelRequestOverrides
+
+STATELESS_PLANNERS: tuple[str, ...] = ("api", "codex")
+
+#: CLI defaults that ``--policy-mode stateless`` applies before parsing.
+STATELESS_MODE_DEFAULTS: dict[str, object] = {
+    "max_turns": 120,
+    "code_timeout_s": 600.0,
+    "code_max_calls": 32,
+    "reasoning_effort": "high",
+}
 
 
-def is_code_policy(mode: str | None) -> bool:
-    """Return whether ``mode`` executes Python code cells."""
-    return mode in ("code", "stateless")
+def validate_model_settings(args: Namespace) -> ModelRequestOverrides | None:
+    """Validate and parse ``--model-settings`` once for ``args``."""
+    raw = getattr(args, "model_settings", None)
+    if raw is None:
+        return None
+    if getattr(args, "planner", None) != "api":
+        raise ValueError("--model-settings applies to --planner api only")
+    from rpent.planner.model_settings import parse_model_settings
+
+    return parse_model_settings(raw)
 
 
-def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
+def validate_stateless_args(
+    args: Namespace,
+    *,
+    model_overrides: ModelRequestOverrides | None = None,
+) -> None:
+    """Check stateless-only options against ``args``."""
+    if args.policy_mode != "stateless":
+        if model_overrides is not None and model_overrides.tool_choice is not None:
+            raise ValueError(
+                "--model-settings tool_choice applies to --policy-mode stateless only"
+            )
+        return
+    planner = getattr(args, "planner", None)
+    if planner not in STATELESS_PLANNERS:
+        raise ValueError(
+            "--policy-mode stateless is only supported for api and codex "
+            f"planners, got {planner!r}"
+        )
+    if getattr(args, "explore", False):
+        raise ValueError("--policy-mode stateless cannot be used with --explore")
+    if getattr(args, "dashboard", False):
+        raise ValueError("--policy-mode stateless cannot be used with --dashboard")
+    if getattr(args, "tui", False) or getattr(args, "interactive", False):
+        raise ValueError("--policy-mode stateless cannot be used with --tui")
+    if model_overrides is not None:
+        from rpent.planner.model_settings import validate_reasoning_overrides
+
+        validate_reasoning_overrides(
+            getattr(args, "reasoning_effort", None),
+            model_overrides,
+        )
+
+
+def validate_policy_options(
+    args: Namespace, robot: RobotSpec
+) -> ModelRequestOverrides | None:
     """Check policy capabilities before starting robot services."""
-    if args.policy_mode == "stateless":
-        planner = getattr(args, "planner", None)
-        if planner not in ("api", "codex"):
-            raise ValueError(
-                "--policy-mode stateless is only supported for api and codex "
-                f"planners, got {planner!r}"
-            )
-        if getattr(args, "explore", False):
-            raise ValueError("--policy-mode stateless cannot be used with --explore")
-        if getattr(args, "tui", False) or getattr(args, "interactive", False):
-            raise ValueError(
-                "--policy-mode stateless cannot be used with --tui/--interactive"
-            )
+    overrides = validate_model_settings(args)
+    validate_stateless_args(args, model_overrides=overrides)
     if is_code_policy(args.policy_mode):
         nono()
-    if not args.no_am:
-        return
+    if not getattr(args, "no_am", False):
+        return overrides
     if not is_code_policy(args.policy_mode):
         raise ValueError("--no-am requires --policy-mode code or stateless")
     if not robot.supports_no_am:
         raise ValueError(f"--no-am is not supported for robot {robot.name!r}")
+    return overrides
 
 
 def configure_policy(config: RunConfig, args: Namespace) -> RunConfig:
     """Select the policy prompts and memory configuration."""
     if not is_code_policy(args.policy_mode):
         return config
-    prompt_vars = {
+    is_stateless = args.policy_mode == "stateless"
+    prompt_vars: dict[str, Any] = {
         **config.prompt_vars,
         "policy_mode": "code",
-        "stateless": args.policy_mode == "stateless",
+        "stateless": is_stateless,
         "no_am": args.no_am,
     }
+    if is_stateless:
+        prompt_vars["execution_limits"] = {
+            "timeout_s": getattr(
+                args, "code_timeout_s", STATELESS_MODE_DEFAULTS["code_timeout_s"]
+            ),
+            "max_act_calls": getattr(
+                args, "code_max_calls", STATELESS_MODE_DEFAULTS["code_max_calls"]
+            ),
+            "max_cells": getattr(
+                args, "max_turns", STATELESS_MODE_DEFAULTS["max_turns"]
+            ),
+        }
     for name in ("memory_dir", "memory_inbox"):
         prompt_vars.pop(name, None)
     return replace(config, prompt_vars=prompt_vars, use_memory=False)

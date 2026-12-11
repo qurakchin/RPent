@@ -1,0 +1,463 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Error classification, backoff, wall-budget gating, and async retry loop for stateless API turns."""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import re
+import threading
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, TypeVar
+
+from rpent.utils.logging import get_logger
+
+logger = get_logger("stateless")
+
+DEFAULT_TURN_TIMEOUT_S = 600.0
+DEFAULT_TURN_RETRIES = 3
+DEFAULT_RETRY_BACKOFFS_S: tuple[float, ...] = (30.0, 60.0, 120.0, 240.0)
+DEFAULT_TURN_RETRY_BACKOFF_S = 30.0
+DEFAULT_TURN_RETRY_MAX_BACKOFF_S = 240.0
+DEFAULT_MIN_ATTEMPT_BUDGET_S = 30.0
+
+_STATUS_FIELD_KEYS = ("http_status_code", "httpStatusCode", "status_code", "statusCode")
+_TEXT_FIELD_KEYS = (
+    "additional_details",
+    "additionalDetails",
+    "message",
+    "error",
+    "detail",
+    "details",
+    "body",
+)
+_TRANSIENT_ERROR_TOKENS = (
+    "at capacity",
+    "stream disconnected",
+    "response_stream_disconnected",
+    "stream closed before",
+    "reconnecting",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "temporarily unavailable",
+    "service unavailable",
+    "overloaded",
+    "bad gateway",
+    "gateway timeout",
+    "internal server error",
+    "serveroverloaded",
+    "server_overloaded",
+    "http_connection_failed",
+    "workspace routing",
+    "connection reset",
+    "connection closed",
+    "connection aborted",
+    "broken pipe",
+    "timed out",
+    "timeout",
+)
+_NON_RETRYABLE_ERROR_TOKENS = (
+    "usagelimitexceeded",
+    "usage_limit_exceeded",
+    "usage limit exceeded",
+    "hit your usage limit",
+    "apikeyspendlimitexceeded",
+    "api_key_spend_limit_exceeded",
+    "projectspendlimitexceeded",
+    "project_spend_limit_exceeded",
+    "organizationspendlimitexceeded",
+    "organization_spend_limit_exceeded",
+    "sessionbudgetexceeded",
+    "session_budget_exceeded",
+    "spend limit exceeded",
+    "insufficient_quota",
+    "quota exceeded",
+    "unauthorized",
+    "forbidden",
+    "invalid_api_key",
+    "invalid api key",
+    "authentication failed",
+    "authentication_failed",
+    "modelnotfound",
+    "model_not_found",
+)
+_NON_RETRYABLE_HTTP_RE = re.compile(
+    r"(?:^\s*(401|403)\s*$"
+    r"|(?:http(?:\s+status)?|status(?:\s+code)?|unexpected\s+status"
+    r"|http_status_code|httpstatuscode|error\s+code|code)\s*[:=]?\s*(401|403)\b"
+    r"|\b(401|403)\s+(?:unauthorized|forbidden)\b)",
+    re.IGNORECASE,
+)
+_TRANSIENT_HTTP_RE = re.compile(
+    r"(?:^\s*(408|429|500|502|503|504)\s*$"
+    r"|(?:http(?:\s+status)?|status(?:\s+code)?|unexpected\s+status"
+    r"|http_status_code|httpstatuscode|error\s+code|code)\s*[:=]?\s*"
+    r"(408|429|500|502|503|504)\b"
+    r"|\b(408|429|500|502|503|504)\s+(?:request\s+timeout|too\s+many\s+requests"
+    r"|internal\s+server\s+error|bad\s+gateway|service\s+unavailable"
+    r"|gateway\s+timeout)\b)",
+    re.IGNORECASE,
+)
+
+ErrorKind = Literal["non_retryable", "transient", "unknown"]
+T = TypeVar("T")
+
+
+def _extract_error_signals(
+    value: Any, *, http_statuses: set[int], texts: list[str], depth: int = 0
+) -> None:
+    if value is None or depth > 6:
+        return
+    if isinstance(value, str):
+        texts.append(value)
+        return
+    if isinstance(value, BaseException):
+        texts.append(str(value))
+        for key in ("status_code", "http_status_code", "httpStatusCode"):
+            if type(raw := getattr(value, key, None)) is int:
+                http_statuses.add(raw)
+        resp = getattr(value, "response", None)
+        if resp is not None and type(raw := getattr(resp, "status_code", None)) is int:
+            http_statuses.add(raw)
+        body = getattr(value, "body", None)
+        if body is not None:
+            _extract_error_signals(
+                body, http_statuses=http_statuses, texts=texts, depth=depth + 1
+            )
+        cause = getattr(value, "__cause__", None)
+        if cause is not None and cause is not value:
+            _extract_error_signals(
+                cause, http_statuses=http_statuses, texts=texts, depth=depth + 1
+            )
+        return
+    if not isinstance(value, Mapping):
+        return
+    for key in _STATUS_FIELD_KEYS:
+        if type(raw := value.get(key)) is int:
+            http_statuses.add(raw)
+    for key in _TEXT_FIELD_KEYS:
+        if (nested := value.get(key)) is not None:
+            _extract_error_signals(
+                nested, http_statuses=http_statuses, texts=texts, depth=depth + 1
+            )
+
+
+def classify_error(*payloads_or_texts: Any) -> ErrorKind:
+    """Classify an API error as ``non_retryable``, ``transient``, or ``unknown``.
+
+    Non-retryable 4xx HTTP statuses and permanent error tokens always take
+    precedence over transient hints.
+    """
+    http_statuses: set[int] = set()
+    texts: list[str] = []
+    for item in payloads_or_texts:
+        _extract_error_signals(item, http_statuses=http_statuses, texts=texts)
+
+    if any(400 <= s < 500 and s not in {408, 429} for s in http_statuses):
+        return "non_retryable"
+    for text in texts:
+        lower = text.lower()
+        if any(
+            t in lower for t in _NON_RETRYABLE_ERROR_TOKENS
+        ) or _NON_RETRYABLE_HTTP_RE.search(text):
+            return "non_retryable"
+
+    if any(s in {408, 429} or 500 <= s < 600 for s in http_statuses):
+        return "transient"
+    for text in texts:
+        lower = text.lower()
+        if any(
+            t in lower for t in _TRANSIENT_ERROR_TOKENS
+        ) or _TRANSIENT_HTTP_RE.search(text):
+            return "transient"
+    return "unknown"
+
+
+def is_transient_exception(exc: BaseException) -> bool:
+    """Return True when ``exc`` is a transient error safe to retry."""
+    if isinstance(
+        exc,
+        (
+            asyncio.CancelledError,
+            KeyboardInterrupt,
+            SystemExit,
+            WallBudgetExhaustedError,
+        ),
+    ):
+        return False
+    kind = classify_error(exc, f"{type(exc).__name__}: {exc}")
+    if kind == "non_retryable":
+        return False
+    if kind == "transient":
+        return True
+    return isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError))
+
+
+def retry_backoff_seconds(
+    retry_index: int = 0,
+    *,
+    backoffs_s: Sequence[float] = DEFAULT_RETRY_BACKOFFS_S,
+    jitter: bool = True,
+) -> float:
+    """Compute bounded exponential retry delay with optional jitter (up to 5 s)."""
+    idx = max(0, retry_index)
+    if backoffs_s:
+        base_delay = float(backoffs_s[min(idx, len(backoffs_s) - 1)])
+    else:
+        exponent = min(idx, 4)
+        base_delay = min(
+            DEFAULT_TURN_RETRY_BACKOFF_S * (2**exponent),
+            DEFAULT_TURN_RETRY_MAX_BACKOFF_S,
+        )
+    if base_delay <= 0.0:
+        return 0.0
+    if not jitter:
+        return base_delay
+    return base_delay + random.uniform(0.0, min(5.0, base_delay * 0.25))
+
+
+class WallBudgetExhaustedError(TimeoutError):
+    """Raised when remaining wall budget cannot cover another attempt or retry."""
+
+    def __init__(self, detail: str, *, retry_blocked: bool = False) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.retry_blocked = retry_blocked
+
+
+@dataclass(frozen=True)
+class RetryBudget:
+    """Run-level wall/turn timeout, backoff, and cancellation inputs."""
+
+    turn_timeout_s: float | None = DEFAULT_TURN_TIMEOUT_S
+    wall_timeout_s: float | None = None
+    started: float = field(default_factory=time.monotonic)
+    max_retries: int = DEFAULT_TURN_RETRIES
+    backoffs_s: tuple[float, ...] = DEFAULT_RETRY_BACKOFFS_S
+    jitter: bool = True
+    stop_event: asyncio.Event | threading.Event | None = None
+
+    @property
+    def min_attempt_budget_s(self) -> float:
+        if self.wall_timeout_s is None:
+            return 0.0
+        return min(DEFAULT_MIN_ATTEMPT_BUDGET_S, self.wall_timeout_s * 0.1)
+
+    def remaining_wall_s(self) -> float | None:
+        if self.wall_timeout_s is None:
+            return None
+        return self.wall_timeout_s - (time.monotonic() - self.started)
+
+    def is_stopped(self) -> bool:
+        return self.stop_event is not None and self.stop_event.is_set()
+
+    def compute_backoff_s(self, retry_index: int) -> float:
+        return retry_backoff_seconds(
+            retry_index,
+            backoffs_s=self.backoffs_s,
+            jitter=self.jitter,
+        )
+
+    def compute_attempt_timeout_s(
+        self, *, turn: int | None = None, attempt_index: int = 1
+    ) -> tuple[float | None, str | None]:
+        """Clamp per-turn timeout against remaining wall budget.
+
+        Returns ``(attempt_timeout_s, None)`` when another attempt is allowed,
+        or ``(None, wall_exhausted_detail)`` when the remaining wall budget is
+        at or below ``min_attempt_budget_s``.
+        """
+        remaining_wall = self.remaining_wall_s()
+        if remaining_wall is None:
+            return self.turn_timeout_s, None
+        if remaining_wall <= self.min_attempt_budget_s:
+            assert self.wall_timeout_s is not None
+            turn_label = f"turn {turn} " if turn is not None else ""
+            detail = (
+                f"episode wall budget {self.wall_timeout_s:g}s exhausted "
+                f"before {turn_label}attempt {attempt_index} "
+                f"(remaining={max(0.0, remaining_wall):.1f}s)"
+            )
+            return None, detail
+        if self.turn_timeout_s is None:
+            return remaining_wall, None
+        return min(self.turn_timeout_s, remaining_wall), None
+
+    def check_retry_wall_budget(
+        self, backoff_s: float, *, turn: int | None = None
+    ) -> str | None:
+        """Return a detail string if waiting ``backoff_s`` would exhaust wall budget."""
+        remaining = self.remaining_wall_s()
+        if remaining is None:
+            return None
+        min_budget = self.min_attempt_budget_s
+        if (remaining - backoff_s) <= min_budget:
+            turn_label = f" on turn {turn}" if turn is not None else ""
+            return (
+                f"insufficient episode wall budget for retry{turn_label} "
+                f"(remaining={max(0.0, remaining):.1f}s, backoff={backoff_s:.1f}s, "
+                f"min_attempt={min_budget:.1f}s)"
+            )
+        return None
+
+
+@dataclass
+class RetryStats:
+    """Retry and attempt counters accumulated across a turn or run."""
+
+    retries_used: int = 0
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+
+
+async def wait_with_stop(
+    delay_s: float,
+    stop_event: asyncio.Event | threading.Event | None = None,
+) -> bool:
+    """Sleep up to ``delay_s`` seconds, waking early if ``stop_event`` is set.
+
+    Returns ``True`` if interrupted by ``stop_event``, ``False`` if the delay
+    elapsed normally. Propagates ``asyncio.CancelledError`` immediately.
+    """
+    if stop_event is not None and stop_event.is_set():
+        return True
+    if delay_s <= 0.0:
+        return False
+    if stop_event is None:
+        await asyncio.sleep(delay_s)
+        return False
+    if isinstance(stop_event, asyncio.Event):
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay_s)
+            return True
+        except asyncio.TimeoutError:
+            return False
+    deadline = time.monotonic() + delay_s
+    while True:
+        if stop_event.is_set():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        await asyncio.sleep(min(remaining, 0.05))
+
+
+async def run_with_transient_retries(
+    operation: Callable[[float | None], Awaitable[T]],
+    *,
+    budget: RetryBudget,
+    stats: RetryStats | None = None,
+    turn: int | None = None,
+    can_retry: Callable[[], bool] | None = None,
+) -> T:
+    """Run ``operation(attempt_timeout_s)`` with bounded transient-error retries."""
+    turn_retries = 0
+    attempt = 0
+    while True:
+        if budget.is_stopped():
+            raise asyncio.CancelledError
+        attempt += 1
+        attempt_timeout_s, wall_detail = budget.compute_attempt_timeout_s(
+            turn=turn, attempt_index=attempt
+        )
+        if wall_detail is not None:
+            logger.warning("Stateless turn stopping cleanly: %s", wall_detail)
+            raise WallBudgetExhaustedError(wall_detail, retry_blocked=(attempt > 1))
+
+        started = time.monotonic()
+        try:
+            if attempt_timeout_s is not None:
+                result = await asyncio.wait_for(
+                    operation(attempt_timeout_s), timeout=attempt_timeout_s
+                )
+            else:
+                result = await operation(None)
+        except asyncio.CancelledError:
+            if stats is not None:
+                stats.attempts.append(
+                    {
+                        "turn": turn,
+                        "attempt": attempt,
+                        "status": "cancelled",
+                        "retryable": False,
+                        "error": "cancelled",
+                        "elapsed_s": round(time.monotonic() - started, 4),
+                    }
+                )
+            raise
+        except Exception as exc:
+            elapsed_s = round(time.monotonic() - started, 4)
+            retryable = (
+                not budget.is_stopped()
+                and (can_retry() if can_retry is not None else True)
+                and is_transient_exception(exc)
+            )
+            record: dict[str, Any] = {
+                "turn": turn,
+                "attempt": attempt,
+                "status": "error",
+                "retryable": retryable,
+                "error": f"{type(exc).__name__}: {exc}",
+                "elapsed_s": elapsed_s,
+            }
+            if stats is not None:
+                stats.attempts.append(record)
+            if not retryable:
+                raise
+            if turn_retries >= budget.max_retries:
+                record["exhausted"] = True
+                raise
+
+            backoff_s = budget.compute_backoff_s(turn_retries)
+            wall_retry_detail = budget.check_retry_wall_budget(backoff_s, turn=turn)
+            if wall_retry_detail is not None:
+                logger.warning("Stateless turn stopping cleanly: %s", wall_retry_detail)
+                raise WallBudgetExhaustedError(
+                    wall_retry_detail, retry_blocked=True
+                ) from exc
+
+            turn_retries += 1
+            if stats is not None:
+                stats.retries_used += 1
+            record["backoff_s"] = round(backoff_s, 3)
+            logger.warning(
+                "Stateless turn%s transient failure on attempt %d (%s); "
+                "retrying in %.1fs (%d/%d retries)",
+                f" {turn}" if turn is not None else "",
+                attempt,
+                record["error"],
+                backoff_s,
+                turn_retries,
+                budget.max_retries,
+            )
+            if await wait_with_stop(backoff_s, budget.stop_event):
+                raise asyncio.CancelledError from exc
+            continue
+
+        if stats is not None:
+            stats.attempts.append(
+                {
+                    "turn": turn,
+                    "attempt": attempt,
+                    "status": "ok",
+                    "retryable": False,
+                    "error": None,
+                    "elapsed_s": round(time.monotonic() - started, 4),
+                }
+            )
+        return result
