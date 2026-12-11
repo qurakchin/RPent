@@ -31,45 +31,89 @@ _MEDIA_EXT: dict[str, str] = {
 }
 
 
+_RECOVERABLE_STOP_REASONS = frozenset(
+    {"wall_budget_exhausted", "timeout", "response_truncated"}
+)
+_INCOMPLETE_DELIVERY_REASONS = frozenset(
+    {
+        "retry_wall_budget_exhausted",
+        "host_error",
+        "planner_error",
+        "execution_state_unknown",
+    }
+)
+
+
 def build_stop_info(
     *,
     reason: str,
     category: str | None = None,
     detail: str | None = None,
     execution_certain: bool = True,
-    result_delivery_complete: bool = True,
-    allow_new_session: bool = True,
+    result_delivery_complete: bool | None = None,
+    cleanup_complete: bool = True,
+    allow_new_session: bool | None = None,
+    process_interrupted: bool = False,
     error_preceded_cancel: bool = False,
 ) -> dict[str, Any]:
     """Build a uniform ``stop_info`` dictionary shared by API and Codex stateless runs."""
     if category is None:
-        if reason in {"finish", "completed", "native_task_success"}:
+        if reason in {"finish", "native_task_success"}:
             category = "finish"
+        elif reason in {"completed", "model_output", "model_returned_without_code"}:
+            category = "completed"
         elif reason in {
             "tool_limit",
             "max_turns",
             "token_window_exceeded",
             "act_call_limit",
             "budget",
+            "request_limit",
+            "response_truncated",
         }:
             category = "budget"
         elif reason in {"timeout", "wall_budget_exhausted"}:
             category = "timeout"
         elif reason in {"cancelled", "interrupted"}:
             category = "cancelled"
-        elif reason in {"model_output", "model_returned_without_code"}:
-            category = "model_output"
+        elif reason == "retry_wall_budget_exhausted":
+            category = "error"
         else:
             category = "error"
-    return {
+
+    if result_delivery_complete is None:
+        effective_delivery_complete = not (
+            category == "error" or reason in _INCOMPLETE_DELIVERY_REASONS
+        )
+    else:
+        effective_delivery_complete = bool(result_delivery_complete)
+
+    effective_execution_certain = bool(execution_certain)
+    effective_cleanup_complete = bool(cleanup_complete)
+
+    if allow_new_session is None:
+        effective_allow_new_session = (
+            effective_execution_certain
+            and effective_cleanup_complete
+            and effective_delivery_complete
+            and reason in _RECOVERABLE_STOP_REASONS
+        )
+    else:
+        effective_allow_new_session = bool(allow_new_session)
+
+    info: dict[str, Any] = {
         "reason": reason,
         "category": category,
         "detail": detail,
-        "execution_certain": bool(execution_certain),
-        "result_delivery_complete": bool(result_delivery_complete),
-        "allow_new_session": bool(allow_new_session),
-        "error_preceded_cancel": bool(error_preceded_cancel),
+        "execution_certain": effective_execution_certain,
+        "result_delivery_complete": effective_delivery_complete,
+        "cleanup_complete": effective_cleanup_complete,
+        "allow_new_session": effective_allow_new_session,
+        "process_interrupted": bool(process_interrupted),
     }
+    if error_preceded_cancel:
+        info["error_preceded_cancel"] = True
+    return info
 
 
 class StatelessArtifacts:

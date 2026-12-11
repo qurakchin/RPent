@@ -271,7 +271,7 @@ def test_collect_prefers_view_env_state_and_matches_camera_names_by_bytes() -> N
     assert env_state.write_calls == []
 
 
-def test_collect_returns_error_on_view_env_state_failure_and_falls_back_when_missing() -> (
+def test_collect_falls_back_on_view_env_state_failure_and_errors_when_no_record() -> (
     None
 ):
     record = _FakeRecord(
@@ -281,6 +281,7 @@ def test_collect_returns_error_on_view_env_state_failure_and_falls_back_when_mis
     )
     env_state = _FakeState(record, files={"cam.jpg": _JPEG_HEADER + b"fallback"})
 
+    # When view_env_state errors and env_state has a latest_record, fall back to it.
     failing_policy = _HostPolicyStub(
         state=env_state,
         has_view=True,
@@ -289,11 +290,31 @@ def test_collect_returns_error_on_view_env_state_failure_and_falls_back_when_mis
             execution_uncertain=True,
         ),
     )
-    snap_err = ObservationCollector(
+    snap_fallback = ObservationCollector(
         _StubToolkit(env_state),  # type: ignore[arg-type]
         policy_tools=failing_policy,  # type: ignore[arg-type]
     ).collect()
     assert failing_policy.calls == [("view_env_state", {})]
+    assert snap_fallback.is_error is False
+    assert snap_fallback.step_index == 3
+    assert snap_fallback.state == {"step_idx": 3, "state": {"from_record": True}}
+    assert len(snap_fallback.images) == 1
+    assert snap_fallback.execution_uncertain is True
+
+    # When view_env_state errors and env_state has no record, return an error snapshot.
+    empty_state = _FakeState(None)
+    failing_empty_policy = _HostPolicyStub(
+        state=empty_state,
+        has_view=True,
+        view_result=ToolResult(
+            data={"error": "sensor busy"},
+            execution_uncertain=True,
+        ),
+    )
+    snap_err = ObservationCollector(
+        _StubToolkit(empty_state),  # type: ignore[arg-type]
+        policy_tools=failing_empty_policy,  # type: ignore[arg-type]
+    ).collect()
     assert snap_err.is_error is True
     assert snap_err.error == "sensor busy"
     assert snap_err.state == {}
@@ -571,7 +592,9 @@ def test_collect_prefers_observe_handles_native_finish_and_errors() -> None:
     ).collect()
     assert policy.calls == [("observe", {})]
     assert snap.is_error is False
+    assert snap.cancelled is False
     assert snap.native_finish == finish_payload
+    assert snap.native_stop_reason == "native_task_success"
     assert len(snap.images) == 1
     assert snap.images[0].meta["observation_id"] == "obs_42"
     assert snap.images[0].meta["image_width"] == 640
@@ -580,6 +603,50 @@ def test_collect_prefers_observe_handles_native_finish_and_errors() -> None:
     assert "image_width=640" in snap.images[0].label
     assert "image_height=480" in snap.images[0].label
     assert "pixel_xy=[column,row]" in snap.images[0].label
+
+    # 1b) observe preserves explicit stop_reason and does not let stale env_state
+    # artifacts wipe fresh camera labels/metadata.
+    stale_record = _FakeRecord(
+        step_idx=1,
+        blob={"step_idx": 1},
+        artifacts={"stale_cam.png"},
+    )
+    stale_env_state = _FakeState(
+        stale_record,
+        files={"stale_cam.png": _PNG_HEADER + b"different-stale-bytes"},
+    )
+    custom_finish_payload = {
+        "_finish": True,
+        "stop_reason": "episode_goal_reached",
+        "images": [{"label": "Live Overhead", "camera": "overhead"}],
+    }
+    fresh_policy = _HostPolicyStub(
+        state=stale_env_state,
+        has_observe=True,
+        observe_result=ToolResult(data=custom_finish_payload, images=[img]),
+    )
+    fresh_snap = ObservationCollector(fresh_policy).collect()  # type: ignore[arg-type]
+    assert fresh_snap.native_stop_reason == "episode_goal_reached"
+    assert len(fresh_snap.images) == 1
+    assert fresh_snap.images[0].label == "Live Overhead"
+    assert fresh_snap.images[0].meta["camera"] == "overhead"
+
+    # 1c) observe cancellation sets cancelled=True and is_error=False.
+    cancel_policy = _HostPolicyStub(
+        state=env_state,
+        has_observe=True,
+        observe_result=ToolResult(
+            data={
+                "error": "operation cancelled",
+                "code": "tool_cancelled",
+                "interrupted": True,
+            }
+        ),
+    )
+    cancel_snap = ObservationCollector(cancel_policy).collect()  # type: ignore[arg-type]
+    assert cancel_snap.cancelled is True
+    assert cancel_snap.is_error is False
+    assert cancel_snap.error == "operation cancelled"
 
     # 2) observe error returns is_error=True without falling back to stale record.
     err_policy = _HostPolicyStub(

@@ -66,6 +66,7 @@ from rpent.planner.stateless.history import (
     CellRecord,
     ContextBudgetExceededError,
     HistoryStore,
+    estimate_tokens,
     render_history_first_prompt,
 )
 from rpent.planner.stateless.observation import (
@@ -113,6 +114,63 @@ def _extract_plain_text(node: AgentNode[Any], result: End[FinalResult[Any]]) -> 
     if isinstance(node, CallToolsNode):
         return _extract_response_text(node.model_response.parts)
     return ""
+
+
+def _estimate_messages_tokens(messages: Sequence[ModelMessage]) -> int:
+    """Estimate total tokens for a list of ModelMessages using the stateless estimator."""
+    text_chunks: list[str] = []
+    image_count = 0
+    for msg in messages:
+        for part in msg.parts:
+            if isinstance(part, SystemPromptPart):
+                text_chunks.append(part.content)
+            elif isinstance(part, UserPromptPart):
+                content = part.content
+                if isinstance(content, str):
+                    text_chunks.append(content)
+                else:
+                    for item in content:
+                        if isinstance(item, BinaryContent):
+                            image_count += 1
+                        elif isinstance(item, str):
+                            text_chunks.append(item)
+                        else:
+                            text_chunks.append(str(item))
+            elif isinstance(part, ToolCallPart):
+                text_chunks.append(part.tool_name)
+                if isinstance(part.args, str):
+                    text_chunks.append(part.args)
+                elif part.args is not None:
+                    text_chunks.append(
+                        json.dumps(part.args, ensure_ascii=False, default=str)
+                    )
+            elif isinstance(part, RetryPromptPart):
+                if isinstance(part.content, str):
+                    text_chunks.append(part.content)
+                else:
+                    text_chunks.append(
+                        json.dumps(part.content, ensure_ascii=False, default=str)
+                    )
+            else:
+                content = getattr(part, "content", None)
+                if isinstance(content, str):
+                    text_chunks.append(content)
+    return estimate_tokens("".join(text_chunks), image_count=image_count)
+
+
+def _format_wall_budget_detail(exc: WallBudgetExhaustedError) -> str:
+    """Include underlying backend error text when retry wall budget is exhausted."""
+    if exc.retry_blocked and exc.__cause__ is not None:
+        cause = exc.__cause__
+        cause_str = str(cause).strip()
+        cause_text = (
+            f"{type(cause).__name__}: {cause_str}"
+            if cause_str
+            else type(cause).__name__
+        )
+        if cause_text not in exc.detail:
+            return f"{exc.detail} ({cause_text})"
+    return exc.detail or str(exc)
 
 
 class StatelessCompaction(AbstractCapability[Any]):
@@ -194,7 +252,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._terminal_stop_reason: str | None = None
         self._terminal_stop_info: dict[str, Any] | None = None
         self._native_finish_result: dict[str, Any] | None = None
-        self._model_request_retries_exhausted = False
+        self._in_node_retry = False
         self._policy_tools.set_cell_callback(self._on_cell_record)
 
     @property
@@ -245,6 +303,16 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Persist a completed cell record into the deterministic history store."""
         self._history.append_cell(record)
 
+    def _is_execution_uncertain(
+        self, snapshot: ObservationSnapshot | None = None
+    ) -> bool:
+        return bool(
+            getattr(self._policy_tools, "execution_uncertain", False)
+            or (
+                snapshot is not None and getattr(snapshot, "execution_uncertain", False)
+            )
+        )
+
     def _set_terminal_stop(
         self,
         reason: str,
@@ -252,13 +320,51 @@ class StatelessCompaction(AbstractCapability[Any]):
         detail: str | None = None,
         category: str | None = None,
         execution_certain: bool = True,
+        result_delivery_complete: bool | None = None,
+        cleanup_complete: bool = True,
+        allow_new_session: bool | None = None,
+        process_interrupted: bool = False,
+        error_preceded_cancel: bool = False,
     ) -> None:
+        if self._is_execution_uncertain():
+            execution_certain = False
         self._terminal_stop_reason = reason
         self._terminal_stop_info = build_stop_info(
             reason=reason,
             category=category,
             detail=detail,
             execution_certain=execution_certain,
+            result_delivery_complete=result_delivery_complete,
+            cleanup_complete=cleanup_complete,
+            allow_new_session=allow_new_session,
+            process_interrupted=process_interrupted,
+            error_preceded_cancel=error_preceded_cancel,
+        )
+
+    def _save_early_stop_turn(
+        self,
+        *,
+        stop_reason: str,
+        error: str | None = None,
+        turn: int | None = None,
+    ) -> None:
+        turn_num = self._turn if turn is None else turn
+        if turn_num < 1:
+            turn_num = 1
+        elapsed_s = (
+            round(time.monotonic() - self._turn_started, 4)
+            if self._turn_started is not None
+            else 0.0
+        )
+        self._artifacts.save_turn(
+            turn_num,
+            {
+                "turn": turn_num,
+                "stop_reason": stop_reason,
+                "error": error,
+                "code": None,
+                "elapsed_s": elapsed_s,
+            },
         )
 
     def _tool_limit_reached(self) -> bool:
@@ -357,6 +463,12 @@ class StatelessCompaction(AbstractCapability[Any]):
                 request_context.messages = [*self._turn_base_messages, *repair_tail]
             else:
                 request_context.messages = list(self._turn_base_messages)
+            estimated = _estimate_messages_tokens(request_context.messages)
+            if estimated > self._context_window:
+                raise ContextBudgetExceededError(
+                    estimated_tokens=estimated,
+                    limit=self._context_window,
+                )
             self._apply_model_overrides(request_context)
             return request_context
 
@@ -399,22 +511,17 @@ class StatelessCompaction(AbstractCapability[Any]):
         request_context: ModelRequestContext,
         handler: WrapModelRequestHandler,
     ) -> ModelResponse:
-        """Retry transient single-request failures in-place without restarting the run."""
+        """Retry transient single-request failures in-place when not already node-wrapped."""
         del ctx
-        if self._retry_budget is None:
+        if self._retry_budget is None or self._in_node_retry:
             return await handler(request_context)
-        self._model_request_retries_exhausted = False
-        try:
-            return await run_with_transient_retries(
-                lambda _attempt_timeout_s: handler(request_context),
-                budget=self._retry_budget,
-                stats=self._retry_stats,
-                turn=self._turn,
-                can_retry=lambda: self._policy_tools.cells_in_turn == 0,
-            )
-        except Exception:
-            self._model_request_retries_exhausted = True
-            raise
+        return await run_with_transient_retries(
+            lambda _attempt_timeout_s: handler(request_context),
+            budget=self._retry_budget,
+            stats=self._retry_stats,
+            turn=self._turn,
+            can_retry=lambda: self._policy_tools.cells_in_turn == 0,
+        )
 
     async def wrap_tool_execute(
         self,
@@ -492,6 +599,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                 request=ModelRequest(parts=[UserPromptPart(content=hint)])
             )
         self._set_terminal_stop("model_output", detail=fallback_output)
+        self._save_early_stop_turn(stop_reason="model_output", error=None)
         return End(FinalResult(output=fallback_output))
 
     def _validate_model_response_node(
@@ -526,10 +634,19 @@ class StatelessCompaction(AbstractCapability[Any]):
                     request=ModelRequest(parts=[UserPromptPart(content=hint)])
                 )
             if is_truncated:
-                raise UnexpectedModelBehavior(
+                trunc_msg = (
                     "Model exceeded token limit before any response was generated "
                     "(finish_reason=length)"
                 )
+                self._save_early_stop_turn(
+                    stop_reason="response_truncated",
+                    error=trunc_msg,
+                )
+                raise UnexpectedModelBehavior(trunc_msg)
+            self._save_early_stop_turn(
+                stop_reason="planner_error",
+                error=err_msg,
+            )
             raise UnexpectedModelBehavior(err_msg)
 
         tool_calls = [part for part in response.parts if isinstance(part, ToolCallPart)]
@@ -564,7 +681,6 @@ class StatelessCompaction(AbstractCapability[Any]):
 
         async def _attempt(_attempt_timeout_s: float | None) -> NodeResult[Any]:
             nonlocal first_attempt
-            self._model_request_retries_exhausted = False
             if first_attempt:
                 first_attempt = False
                 return await handler(node)
@@ -572,16 +688,17 @@ class StatelessCompaction(AbstractCapability[Any]):
                 self._prepared_turn_messages = self._turn_base_messages
             return await handler(ModelRequestNode(request=node.request))
 
-        return await run_with_transient_retries(
-            _attempt,
-            budget=self._retry_budget,
-            stats=self._retry_stats,
-            turn=self._turn,
-            can_retry=lambda: (
-                not self._model_request_retries_exhausted
-                and self._policy_tools.cells_in_turn == 0
-            ),
-        )
+        self._in_node_retry = True
+        try:
+            return await run_with_transient_retries(
+                _attempt,
+                budget=self._retry_budget,
+                stats=self._retry_stats,
+                turn=self._turn,
+                can_retry=lambda: self._policy_tools.cells_in_turn == 0,
+            )
+        finally:
+            self._in_node_retry = False
 
     async def wrap_node_run(
         self,
@@ -603,6 +720,11 @@ class StatelessCompaction(AbstractCapability[Any]):
                         category="timeout",
                         detail=wall_detail,
                     )
+                    self._save_early_stop_turn(
+                        stop_reason="wall_budget_exhausted",
+                        error=wall_detail,
+                        turn=self._turn + 1,
+                    )
                     return End(FinalResult(output=wall_detail))
 
             if self._tool_limit_reached():
@@ -622,28 +744,69 @@ class StatelessCompaction(AbstractCapability[Any]):
             snapshot = self._observation_collector.collect()
             self._last_snapshot = snapshot
             self._last_observation_summary = snapshot.summary
+            if getattr(snapshot, "cancelled", False):
+                cancel_detail = (
+                    getattr(snapshot, "error", None) or "observation cancelled"
+                )
+                execution_uncertain = self._is_execution_uncertain(snapshot)
+                self._set_terminal_stop(
+                    "cancelled",
+                    category="cancelled",
+                    detail=str(cancel_detail),
+                    execution_certain=not execution_uncertain,
+                    process_interrupted=True,
+                    allow_new_session=False,
+                )
+                self._save_early_stop_turn(
+                    stop_reason="cancelled",
+                    error=None,
+                )
+                return End(FinalResult(output=cancel_detail))
             native_finish = getattr(snapshot, "native_finish", None)
             if native_finish is not None:
                 self._native_finish_result = native_finish
-                self._set_terminal_stop(
-                    "native_task_success",
-                    detail=(
-                        str(native_finish.get("summary"))
-                        if isinstance(native_finish, dict)
-                        and native_finish.get("summary")
-                        else None
-                    ),
+                native_reason = (
+                    getattr(snapshot, "native_stop_reason", None)
+                    or "native_task_success"
+                )
+                detail = (
+                    str(native_finish.get("summary"))
+                    if isinstance(native_finish, dict) and native_finish.get("summary")
+                    else None
+                )
+                execution_uncertain = self._is_execution_uncertain(snapshot)
+                if native_reason == "execution_state_unknown":
+                    self._set_terminal_stop(
+                        native_reason,
+                        detail=detail,
+                        execution_certain=False,
+                        error_preceded_cancel=True,
+                        allow_new_session=False,
+                    )
+                else:
+                    self._set_terminal_stop(
+                        native_reason,
+                        detail=detail,
+                        execution_certain=not execution_uncertain,
+                    )
+                self._save_early_stop_turn(
+                    stop_reason=native_reason,
+                    error=detail
+                    if native_reason == "execution_state_unknown"
+                    else None,
                 )
                 return End(FinalResult(output=native_finish))
             if getattr(snapshot, "is_error", False):
                 err_detail = getattr(snapshot, "error", None) or "observation failed"
-                execution_uncertain = bool(
-                    getattr(snapshot, "execution_uncertain", False)
-                )
+                execution_uncertain = self._is_execution_uncertain(snapshot)
                 self._set_terminal_stop(
                     "host_error",
                     detail=str(err_detail),
                     execution_certain=not execution_uncertain,
+                )
+                self._save_early_stop_turn(
+                    stop_reason="host_error",
+                    error=str(err_detail),
                 )
                 return End(FinalResult(output=err_detail))
             saved_imgs = self._artifacts.save_input_images(self._turn, snapshot.images)
@@ -658,6 +821,10 @@ class StatelessCompaction(AbstractCapability[Any]):
             except ContextBudgetExceededError as exc:
                 detail = str(exc)
                 self._set_terminal_stop("token_window_exceeded", detail=detail)
+                self._save_early_stop_turn(
+                    stop_reason="token_window_exceeded",
+                    error=detail,
+                )
                 return End(FinalResult(output=detail))
             self._turn_request_text = prompt_text
             self._prepared_turn_messages = messages
@@ -669,13 +836,45 @@ class StatelessCompaction(AbstractCapability[Any]):
             else:
                 result = await handler(node)
         except WallBudgetExhaustedError as exc:
-            reason = (
-                "retry_wall_budget_exhausted"
-                if exc.retry_blocked
-                else "wall_budget_exhausted"
+            reason = exc.stop_reason
+            detail = _format_wall_budget_detail(exc)
+            if exc.retry_blocked:
+                self._set_terminal_stop(
+                    reason,
+                    category="error",
+                    detail=detail,
+                    result_delivery_complete=False,
+                    allow_new_session=False,
+                    error_preceded_cancel=True,
+                )
+            else:
+                self._set_terminal_stop(
+                    reason,
+                    category="timeout",
+                    detail=detail,
+                )
+            self._save_early_stop_turn(
+                stop_reason=reason,
+                error=detail,
             )
-            self._set_terminal_stop(reason, category="timeout", detail=exc.detail)
-            return End(FinalResult(output=exc.detail))
+            return End(FinalResult(output=detail))
+        except ContextBudgetExceededError as exc:
+            detail = str(exc)
+            self._in_repair = False
+            self._repair_attempts = 0
+            self._set_terminal_stop("token_window_exceeded", detail=detail)
+            self._save_early_stop_turn(
+                stop_reason="token_window_exceeded",
+                error=detail,
+            )
+            return End(FinalResult(output=detail))
+        except Exception as exc:
+            if isinstance(node, ModelRequestNode) and self._turn > 0:
+                self._save_early_stop_turn(
+                    stop_reason="planner_error",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            raise
 
         if isinstance(node, ModelRequestNode) and isinstance(result, CallToolsNode):
             return self._validate_model_response_node(result)

@@ -152,20 +152,33 @@ def planner_policy(
 
         policy_cls = CodePolicyTools
 
-    policy = policy_cls(
-        toolkit,
-        output_dir=output_dir,
-        timeout_s=args.code_timeout_s,
-        max_calls=args.code_max_calls,
-        include_images=not args.no_images,
-    )
+    from rpent.utils import logging as rpent_logging
+
+    had_output_dir = getattr(rpent_logging, "_output_dir", None) is not None
+    if not had_output_dir:
+        rpent_logging._output_dir = Path(output_dir)
     try:
-        yield (
-            policy,
-            {
-                **prompt_vars,
-                "code_policy_api": code_policy_api_reference(policy.robot_tools()),
-            },
+        policy = policy_cls(
+            toolkit,
+            output_dir=output_dir,
+            timeout_s=args.code_timeout_s,
+            max_calls=args.code_max_calls,
+            include_images=not args.no_images,
         )
+        try:
+            api_ref = code_policy_api_reference(
+                policy.robot_tools(),
+                variables=None if had_output_dir else {"output_dir": str(output_dir)},
+            )
+            yield (
+                policy,
+                {
+                    **prompt_vars,
+                    "code_policy_api": api_ref,
+                },
+            )
+        finally:
+            policy.close()
     finally:
-        policy.close()
+        if not had_output_dir:
+            rpent_logging._output_dir = None

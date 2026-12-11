@@ -22,10 +22,11 @@ import contextlib
 import inspect
 import json
 import os
+import queue
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,12 @@ from rpent.planner._codex_shared import (
     _status,
     build_codex_config,
 )
-from rpent.planner.base import PlannerResult, cancel_and_wait, strip_mcp_prefix
+from rpent.planner.base import (
+    PlannerCancellation,
+    PlannerResult,
+    cancel_and_wait,
+    strip_mcp_prefix,
+)
 from rpent.planner.stateless.artifacts import StatelessArtifacts, build_stop_info
 from rpent.planner.stateless.codex_errors import (
     classify_codex_error,
@@ -955,106 +961,125 @@ def _build_codex_stop_info(
     error: str | None,
     cleanup_complete: bool,
     execution_certain: bool = True,
+    process_interrupted: bool = False,
+    error_preceded_cancel: bool = False,
 ) -> dict[str, Any]:
-    reason = stop_reason or "completed"
-    if reason == "retry_wall_budget_exhausted":
-        info = build_stop_info(
-            reason=reason,
-            category="timeout",
-            detail=error,
-            execution_certain=execution_certain,
-            allow_new_session=True,
-        )
-    elif reason in {"planner_error", "host_error"}:
-        info = build_stop_info(
-            reason=reason,
-            category="error",
-            detail=error,
-            execution_certain=execution_certain,
-            allow_new_session=False,
-        )
-    else:
-        info = build_stop_info(
-            reason=reason,
-            detail=error,
-            execution_certain=execution_certain,
-            allow_new_session=(reason not in {"planner_error", "host_error"}),
-        )
-    info["cleanup_complete"] = cleanup_complete
-    return info
+    return build_stop_info(
+        reason=stop_reason or "completed",
+        detail=error,
+        execution_certain=execution_certain,
+        cleanup_complete=cleanup_complete,
+        process_interrupted=process_interrupted,
+        error_preceded_cancel=error_preceded_cancel,
+    )
 
 
 def _attach_interaction_stop_event(
     dashboard_interaction: Any,
     existing_stop_event: asyncio.Event | threading.Event | None,
-) -> tuple[asyncio.Event | threading.Event | None, asyncio.Task[None] | None]:
-    """Wire dashboard interaction cancellation/replacement signals into a stop_event."""
-    if dashboard_interaction is None:
-        return existing_stop_event, None
+    *,
+    on_cancel: Callable[[], None] | None = None,
+) -> tuple[asyncio.Event, list[asyncio.Task[None]]]:
+    """Wire dashboard interaction and existing stop signals into a unified stop_event."""
+    merged = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+
+    def _fire_cancel() -> None:
+        if not merged.is_set():
+            merged.set()
+        if on_cancel is not None:
+            on_cancel()
 
     direct_event: asyncio.Event | threading.Event | None = None
-    for attr in ("stop_event", "cancel_event"):
-        candidate = getattr(dashboard_interaction, attr, None)
-        if isinstance(candidate, (asyncio.Event, threading.Event)):
-            direct_event = candidate
-            break
+    if dashboard_interaction is not None:
+        for attr in ("stop_event", "cancel_event"):
+            candidate = getattr(dashboard_interaction, attr, None)
+            if isinstance(candidate, (asyncio.Event, threading.Event)):
+                direct_event = candidate
+                break
 
     def _triggered() -> bool:
         if existing_stop_event is not None and existing_stop_event.is_set():
             return True
         if direct_event is not None and direct_event.is_set():
             return True
-        if getattr(dashboard_interaction, "task_replacement_requested", False) is True:
-            return True
-        claim_interrupt = getattr(
-            dashboard_interaction, "claim_interrupt_request", None
-        )
-        if callable(claim_interrupt) and claim_interrupt() is True:
-            return True
+        if dashboard_interaction is not None:
+            if (
+                getattr(dashboard_interaction, "task_finalization_cancelled", False)
+                is True
+            ):
+                return True
+            if (
+                getattr(dashboard_interaction, "task_replacement_requested", False)
+                is True
+            ):
+                return True
+            claim_interrupt = getattr(
+                dashboard_interaction, "claim_interrupt_request", None
+            )
+            if callable(claim_interrupt) and claim_interrupt() is True:
+                return True
         return False
 
-    wait_fn = getattr(dashboard_interaction, "wait_for_interaction_change", None)
-    raw_version = getattr(dashboard_interaction, "interaction_version", None)
-    has_wait = callable(wait_fn) and type(raw_version) is int
-
-    if not has_wait and direct_event is not None and existing_stop_event is None:
-        if _triggered():
-            merged = asyncio.Event()
-            merged.set()
-            return merged, None
-        return direct_event, None
-
-    merged = asyncio.Event()
     if _triggered():
-        merged.set()
-        return merged, None
+        _fire_cancel()
+        return merged, tasks
 
-    if not has_wait and direct_event is None and existing_stop_event is None:
-        return existing_stop_event, None
-
-    async def _watch() -> None:
-        version = raw_version if has_wait else 0
+    async def _watch_event(ev: asyncio.Event | threading.Event) -> None:
         try:
-            while not merged.is_set():
-                if _triggered():
-                    merged.set()
-                    return
-                if getattr(dashboard_interaction, "planner_activity", None) == "ended":
-                    return
-                if has_wait:
-                    assert callable(wait_fn)
-                    try:
-                        version = await asyncio.to_thread(wait_fn, version, 0.25)
-                    except TypeError:
-                        version = await asyncio.to_thread(wait_fn, version)
-                else:
+            if isinstance(ev, asyncio.Event):
+                await ev.wait()
+                _fire_cancel()
+            else:
+                while not merged.is_set():
+                    if ev.is_set():
+                        _fire_cancel()
+                        return
                     await asyncio.sleep(0.05)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug("Dashboard interaction watcher stopped: %s", exc)
+            logger.debug("Stop event watcher stopped: %s", exc)
 
-    return merged, asyncio.create_task(_watch())
+    if existing_stop_event is not None:
+        tasks.append(asyncio.create_task(_watch_event(existing_stop_event)))
+
+    if dashboard_interaction is not None:
+        if isinstance(direct_event, asyncio.Event):
+            tasks.append(asyncio.create_task(_watch_event(direct_event)))
+
+        wait_fn = getattr(dashboard_interaction, "wait_for_interaction_change", None)
+        raw_version = getattr(dashboard_interaction, "interaction_version", None)
+        has_wait = callable(wait_fn) and type(raw_version) is int
+
+        async def _watch_dashboard() -> None:
+            version = raw_version if has_wait else 0
+            try:
+                while not merged.is_set():
+                    if _triggered():
+                        _fire_cancel()
+                        return
+                    if (
+                        getattr(dashboard_interaction, "planner_activity", None)
+                        == "ended"
+                    ):
+                        return
+                    if has_wait:
+                        assert callable(wait_fn)
+                        try:
+                            version = await asyncio.to_thread(wait_fn, version, 0.25)
+                        except TypeError:
+                            version = await asyncio.to_thread(wait_fn, version)
+                    else:
+                        await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Dashboard interaction watcher stopped: %s", exc)
+
+        tasks.append(asyncio.create_task(_watch_dashboard()))
+
+    return merged, tasks
 
 
 @dataclass
@@ -1379,9 +1404,11 @@ async def _execute_ephemeral_turn(
 
     if wall_timed_out:
         if has_accepted:
-            return _TurnOutcome(
-                needs_reset=True,
-                cleanup_incomplete=cleanup_incomplete,
+            raise _CodexTurnError(
+                f"Codex stateless turn {turn} timed out after cell acceptance "
+                "(lacked confirmed terminal state)",
+                non_retryable=True,
+                cleanup_incomplete=True,
                 thread_id=thread_id,
                 turn_id=turn_id,
             )
@@ -1410,13 +1437,6 @@ async def _execute_ephemeral_turn(
         )
 
     if post_interrupt_timed_out:
-        if has_accepted:
-            return _TurnOutcome(
-                needs_reset=True,
-                cleanup_incomplete=True,
-                thread_id=thread_id,
-                turn_id=turn_id,
-            )
         raise _CodexTurnError(
             f"Codex post-accept interrupt timed out after {_POST_INTERRUPT_TIMEOUT_S:g}s",
             non_retryable=True,
@@ -1427,8 +1447,10 @@ async def _execute_ephemeral_turn(
 
     if not turn_finished:
         if has_accepted:
-            return _TurnOutcome(
-                needs_reset=True,
+            raise _CodexTurnError(
+                "Codex turn stream ended without turn/completed after cell acceptance "
+                "(lacked confirmed terminal state)",
+                non_retryable=True,
                 cleanup_incomplete=cleanup_incomplete,
                 thread_id=thread_id,
                 turn_id=turn_id,
@@ -1438,12 +1460,13 @@ async def _execute_ephemeral_turn(
         )
 
     err_msg = turn_failed_msg or stream_error or recorder.error
-    if err_msg is not None and not has_accepted:
+    if err_msg is not None:
         raise _CodexTurnError(
             err_msg,
             payload=turn_failed_payload,
             extra_payload=stream_error_payload,
             retry_count=retry_count,
+            non_retryable=has_accepted,
             cleanup_incomplete=cleanup_incomplete,
             thread_id=thread_id,
             turn_id=turn_id,
@@ -1458,7 +1481,7 @@ async def _execute_ephemeral_turn(
             turn_id=turn_id,
         )
 
-    if terminal_status not in {"completed", "interrupted"} and not has_accepted:
+    if terminal_status not in {"completed", "interrupted"}:
         raise _CodexTurnError(
             f"Codex turn ended with unexpected status {terminal_status!r}",
             non_retryable=True,
@@ -1468,7 +1491,7 @@ async def _execute_ephemeral_turn(
         )
 
     return _TurnOutcome(
-        needs_reset=needs_reset or (err_msg is not None),
+        needs_reset=needs_reset,
         cleanup_incomplete=cleanup_incomplete,
         thread_id=thread_id,
         turn_id=turn_id,
@@ -1503,6 +1526,7 @@ async def run_stateless_codex(
     dashboard_interaction: Any = None,
     input_queue: Any = None,
     fail_closed: bool = False,
+    cancellation: PlannerCancellation | None = None,
 ) -> PlannerResult:
     """Run a stateless multi-turn Codex loop with Submit-then-Execute decoupling.
 
@@ -1512,7 +1536,6 @@ async def run_stateless_codex(
     cell is accepted, and executes that cell on the host only after the Codex
     turn converges.
     """
-    del input_queue
     output_dir_path = Path(output_dir)
     if isinstance(toolkit, CodePolicyTools) and not isinstance(
         toolkit, StatelessCodePolicyTools
@@ -1585,14 +1608,84 @@ async def run_stateless_codex(
             wall_timeout_s=wall_timeout,
             backoffs_s=backoffs,
         )
-    effective_stop_event, interaction_watcher = _attach_interaction_stop_event(
-        dashboard_interaction, budget.stop_event
+    loop = asyncio.get_running_loop()
+    active_task: asyncio.Task[Any] | None = None
+    process_interrupted = False
+    error_preceded_cancel = False
+    merged_stop_event: asyncio.Event | None = None
+
+    def _cancel_on_loop() -> None:
+        nonlocal process_interrupted
+        if merged_stop_event is not None and not merged_stop_event.is_set():
+            merged_stop_event.set()
+        if active_task is not None and not active_task.done():
+            process_interrupted = True
+            active_task.cancel()
+
+    def _trigger_cancel() -> None:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_cancel_on_loop)
+
+    merged_stop_event, watcher_tasks = _attach_interaction_stop_event(
+        dashboard_interaction,
+        budget.stop_event,
+        on_cancel=_cancel_on_loop,
     )
-    if (
-        effective_stop_event is not None
-        and budget.stop_event is not effective_stop_event
-    ):
-        budget = replace(budget, stop_event=effective_stop_event)
+    budget = replace(budget, stop_event=merged_stop_event)
+    cancel_stack = contextlib.ExitStack()
+    if cancellation is not None:
+        if cancellation.requested:
+            _cancel_on_loop()
+        else:
+            cancel_stack.enter_context(cancellation.bind(_trigger_cancel))
+
+    input_queue_stop = threading.Event()
+    input_queue_thread: threading.Thread | None = None
+    if input_queue is not None and not merged_stop_event.is_set():
+
+        def _watch_input_queue() -> None:
+            while not input_queue_stop.is_set() and not merged_stop_event.is_set():
+                try:
+                    item = input_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                except Exception:
+                    return
+                if item is None:
+                    _trigger_cancel()
+                    return
+
+        input_queue_thread = threading.Thread(
+            target=_watch_input_queue,
+            name="rpent-codex-input-queue-watcher",
+            daemon=True,
+        )
+        input_queue_thread.start()
+
+    async def _run_cancellable(coro: Any) -> Any:
+        nonlocal active_task, process_interrupted
+        if merged_stop_event.is_set():
+            if inspect.iscoroutine(coro):
+                coro.close()
+            raise asyncio.CancelledError
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        active_task = task
+        try:
+            if merged_stop_event.is_set():
+                process_interrupted = True
+                task.cancel()
+            return await task
+        except asyncio.CancelledError:
+            process_interrupted = True
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            raise
+        finally:
+            if active_task is task:
+                active_task = None
+
     retry_stats = RetryStats()
 
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -1627,10 +1720,19 @@ async def run_stateless_codex(
 
     async def _reset_runtime(*, fail_closed_reset: bool = True) -> None:
         nonlocal codex, server, config, cleanup_incomplete
+        codex_close_failed = False
         if codex is not None:
             if not await _close_codex(codex):
                 cleanup_incomplete = True
-            codex = None
+                codex_close_failed = True
+                if fail_closed_reset:
+                    raise _CodexTurnError(
+                        "Codex runtime failed to close cleanly during runtime reset",
+                        non_retryable=True,
+                        cleanup_incomplete=True,
+                    )
+            else:
+                codex = None
         if server is not None:
             if not await _stop_mcp_server(server):
                 cleanup_incomplete = True
@@ -1642,7 +1744,8 @@ async def run_stateless_codex(
                     )
                 return
             server = None
-        config = None
+        if not codex_close_failed:
+            config = None
 
     async def _ensure_runtime() -> Any:
         nonlocal codex, server, config, cleanup_incomplete
@@ -1682,10 +1785,16 @@ async def run_stateless_codex(
             while cells_executed < max_turns:
                 if budget.is_stopped() or (
                     dashboard_interaction is not None
-                    and getattr(
-                        dashboard_interaction, "task_replacement_requested", False
+                    and (
+                        getattr(
+                            dashboard_interaction, "task_replacement_requested", False
+                        )
+                        is True
+                        or getattr(
+                            dashboard_interaction, "task_finalization_cancelled", False
+                        )
+                        is True
                     )
-                    is True
                 ):
                     stop_reason = "cancelled"
                     error = None
@@ -1704,10 +1813,38 @@ async def run_stateless_codex(
                 snapshot = collector.collect()
                 if getattr(snapshot, "execution_uncertain", False) is True:
                     execution_uncertain = True
+                if getattr(snapshot, "cancelled", False) is True:
+                    process_interrupted = True
+                    stop_reason = "cancelled"
+                    error = None
+                    stateless_artifacts.save_turn(
+                        turn,
+                        {
+                            "turn": turn,
+                            "request_text": None,
+                            "thread_id": None,
+                            "turn_id": None,
+                            "submission_attempts": [],
+                            "usage": {
+                                "input_tokens": 0,
+                                "cached_input_tokens": 0,
+                                "output_tokens": 0,
+                                "reasoning_output_tokens": 0,
+                            },
+                            "elapsed_s": round(time.monotonic() - turn_started, 4),
+                            "stop_reason": stop_reason,
+                        },
+                    )
+                    break
                 native_finish = getattr(snapshot, "native_finish", None)
                 if native_finish is not None:
                     finish_result = native_finish
-                    stop_reason = "native_task_success"
+                    raw_native_stop = getattr(snapshot, "native_stop_reason", None)
+                    stop_reason = (
+                        raw_native_stop
+                        if isinstance(raw_native_stop, str) and raw_native_stop
+                        else "native_task_success"
+                    )
                     stateless_artifacts.save_turn(
                         turn,
                         {
@@ -1833,23 +1970,34 @@ async def run_stateless_codex(
 
                 outcome: _TurnOutcome | None = None
                 try:
-                    outcome = await run_with_transient_retries(
-                        _run_attempt,
-                        budget=budget,
-                        stats=retry_stats,
-                        turn=turn,
-                        can_retry=lambda: gate.accepted_code is None,
-                        is_retryable=_is_codex_retryable,
-                        is_capacity_error=_is_codex_capacity,
-                        on_retry=_on_retry,
+                    outcome = await _run_cancellable(
+                        run_with_transient_retries(
+                            _run_attempt,
+                            budget=budget,
+                            stats=retry_stats,
+                            turn=turn,
+                            can_retry=lambda: gate.accepted_code is None,
+                            is_retryable=_is_codex_retryable,
+                            is_capacity_error=_is_codex_capacity,
+                            on_retry=_on_retry,
+                        )
                     )
                 except WallBudgetExhaustedError as exc:
-                    stop_reason = (
-                        "retry_wall_budget_exhausted"
-                        if exc.retry_blocked
-                        else "wall_budget_exhausted"
-                    )
-                    error = exc.detail
+                    stop_reason = exc.stop_reason
+                    if exc.retry_blocked:
+                        error_preceded_cancel = True
+                        cause = exc.__cause__
+                        if cause is not None:
+                            cause_text = (
+                                str(cause)
+                                if isinstance(cause, _CodexTurnError)
+                                else f"{type(cause).__name__}: {cause}"
+                            )
+                            error = f"{exc.detail} (last error: {cause_text})"
+                        else:
+                            error = exc.detail
+                    else:
+                        error = exc.detail
                     stateless_artifacts.save_turn(
                         turn,
                         {
@@ -1918,16 +2066,41 @@ async def run_stateless_codex(
                 if accepted_code is not None:
                     policy_tools.begin_turn(turn)
                     try:
-                        await asyncio.to_thread(
-                            policy_tools.execute_tool,
-                            "python",
-                            {"code": accepted_code},
+                        cell_result = await _run_cancellable(
+                            asyncio.to_thread(
+                                policy_tools.execute_tool,
+                                "python",
+                                {"code": accepted_code},
+                            )
                         )
                     finally:
                         end_turn_fn = getattr(policy_tools, "end_turn", None)
                         if callable(end_turn_fn):
                             end_turn_fn()
                     cells_executed += policy_tools.cells_in_turn
+                    if getattr(cell_result, "execution_uncertain", False) is True:
+                        execution_uncertain = True
+                    cell_data = (
+                        cell_result.data
+                        if isinstance(getattr(cell_result, "data", None), Mapping)
+                        else {}
+                    )
+                    cell_code = cell_data.get("code")
+                    cell_is_cancelled = cell_code == "tool_cancelled" or (
+                        cell_data.get("interrupted") is True
+                        and (
+                            cell_code in {"tool_cancelled", "cancelled"}
+                            or budget.is_stopped()
+                        )
+                    )
+                    cell_is_error = bool(getattr(cell_result, "is_error", False))
+                    cell_error_msg: str | None = None
+                    if cell_is_error:
+                        raw_err = getattr(cell_result, "error", None)
+                        if raw_err is None:
+                            raw_err = cell_data.get("error")
+                        cell_error_msg = str(raw_err or "python tool execution failed")
+
                     last_record = policy_tools.last_cell_record
                     cell_summary = (
                         {
@@ -1941,28 +2114,51 @@ async def run_stateless_codex(
                         if last_record is not None
                         else None
                     )
-                    turn_stop_reason = (
-                        "finish"
-                        if policy_tools.finish_result is not None
-                        else "cell_executed"
-                    )
-                    stateless_artifacts.save_turn(
-                        turn,
-                        {
-                            "turn": turn,
-                            "request_text": prompt_text,
-                            "thread_id": outcome.thread_id,
-                            "turn_id": outcome.turn_id,
-                            "cell_id": gate.cell_id,
-                            "submission_attempts": gate.submission_attempts,
-                            "usage": recorder.turn_usage_dict,
-                            "elapsed_s": round(time.monotonic() - turn_started, 4),
-                            "stop_reason": turn_stop_reason,
-                            "cell": cell_summary,
-                        },
-                    )
+                    finish_stop_reason: str | None = None
                     if policy_tools.finish_result is not None:
-                        stop_reason = "finish"
+                        raw_finish_stop = policy_tools.finish_result.get("stop_reason")
+                        finish_stop_reason = (
+                            raw_finish_stop
+                            if isinstance(raw_finish_stop, str) and raw_finish_stop
+                            else "finish"
+                        )
+
+                    if cell_is_cancelled:
+                        turn_stop_reason = "cancelled"
+                    elif cell_is_error:
+                        turn_stop_reason = "host_error"
+                    elif finish_stop_reason is not None:
+                        turn_stop_reason = finish_stop_reason
+                    else:
+                        turn_stop_reason = "cell_executed"
+
+                    turn_payload: dict[str, Any] = {
+                        "turn": turn,
+                        "request_text": prompt_text,
+                        "thread_id": outcome.thread_id,
+                        "turn_id": outcome.turn_id,
+                        "cell_id": gate.cell_id,
+                        "submission_attempts": gate.submission_attempts,
+                        "usage": recorder.turn_usage_dict,
+                        "elapsed_s": round(time.monotonic() - turn_started, 4),
+                        "stop_reason": turn_stop_reason,
+                        "cell": cell_summary,
+                    }
+                    if cell_error_msg is not None:
+                        turn_payload["error"] = cell_error_msg
+                    stateless_artifacts.save_turn(turn, turn_payload)
+
+                    if cell_is_cancelled:
+                        process_interrupted = True
+                        stop_reason = "cancelled"
+                        error = None
+                        break
+                    if cell_is_error:
+                        stop_reason = "host_error"
+                        error = cell_error_msg
+                        break
+                    if finish_stop_reason is not None:
+                        stop_reason = finish_stop_reason
                         break
                     no_code_retries = 0
                     extra_instruction = None
@@ -2009,15 +2205,20 @@ async def run_stateless_codex(
                 output_file.write(f"\n[{artifacts.backend}] {error}\n")
                 write_jsonl(raw_file, {"type": "error", "message": error})
     except asyncio.CancelledError:
+        process_interrupted = True
         stop_reason = "cancelled"
         error = None
     finally:
-        if interaction_watcher is not None:
-            await _cancel_and_reap(interaction_watcher, _STREAM_CLEANUP_GRACE_S)
+        input_queue_stop.set()
+        cancel_stack.close()
+        for watcher in watcher_tasks:
+            await _cancel_and_reap(watcher, _STREAM_CLEANUP_GRACE_S)
         gate.close()
         if not await _cancel_policy_tools(policy_tools):
             cleanup_incomplete = True
         await _reset_runtime(fail_closed_reset=False)
+        if getattr(policy_tools, "execution_uncertain", False) is True:
+            execution_uncertain = True
         policy_tools.set_cell_callback(None)
         if owns_policy_tools:
             policy_tools.close()
@@ -2051,11 +2252,16 @@ async def run_stateless_codex(
             "sdk_version": openai_codex.__version__,
             **capture_stats,
         }
+    effective_execution_uncertain = execution_uncertain or bool(
+        getattr(policy_tools, "execution_uncertain", False)
+    )
     stop_info = _build_codex_stop_info(
         stop_reason=stop_reason,
         error=error,
         cleanup_complete=not cleanup_incomplete,
-        execution_certain=not execution_uncertain,
+        execution_certain=not effective_execution_uncertain,
+        process_interrupted=process_interrupted,
+        error_preceded_cancel=error_preceded_cancel,
     )
     effective_finish_result = (
         finish_result if finish_result is not None else policy_tools.finish_result

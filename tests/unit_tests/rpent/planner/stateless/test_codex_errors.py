@@ -363,6 +363,10 @@ def test_exception_response_status_code_extraction() -> None:
         "Account usage limit exceeded",
         "You have hit your usage limit for today",
         "Organization spend limit exceeded",
+        "error: usage_limit_exceeded for workspace",
+        "api_key_spend_limit_exceeded",
+        "session_budget_exceeded while running turn",
+        "authentication_failed: bad token",
     ],
 )
 def test_non_retryable_text_tokens(text: str) -> None:

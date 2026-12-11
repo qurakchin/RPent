@@ -597,7 +597,7 @@ def main() -> int:
             )
         if sys.stdin is None or not sys.stdin.isatty():
             parser.error("This robot requires a TTY for operator confirmation.")
-    native_cli = args.tui and args.planner == "api" and args.policy_mode != "stateless"
+    native_cli = args.tui and args.planner == "api"
     if args.base_url and args.planner in EXTERNALLY_CONFIGURED_PLANNERS:
         parser.error(
             "--base-url applies to the 'api' planner only; "

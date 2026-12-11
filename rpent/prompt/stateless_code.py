@@ -29,6 +29,7 @@ PYTHON_TOOL_FORMAT_GUIDANCE = """
 Tool call formatting rules:
 - Always respond with a single tool call to `python` with JSON arguments `{"code": "..."}`; do not reply with plain text or markdown code fences instead of calling the tool.
 - Pass valid, self-contained Python source in the `code` string field with no extra keys and no surrounding ```python ... ``` fences.
+- Format `code` with real newlines and normal Python quotes; do not emit literal `\\n` sequences or backslash-escaped quotes inside the Python source.
 """.strip()
 
 TURN_MODEL = f"""
@@ -159,6 +160,11 @@ def system_prompt(
     }
 
 
+_PROTECTED_SECTION_RE = re.compile(
+    r"(?m)^(?:#{1,6}\s+)?(?:API REFERENCE|TASK)\s*:",
+)
+
+
 def adapt_stateless_system_prompt(
     text: str,
     *,
@@ -168,14 +174,21 @@ def adapt_stateless_system_prompt(
     """Adapt the shared stateless system prompt for a specific planner transport."""
     adapted = text
     if transport == "codex":
-        adapted = re.sub(
+        match = _PROTECTED_SECTION_RE.search(adapted)
+        if match is not None:
+            head, tail = adapted[: match.start()], adapted[match.start() :]
+        else:
+            head, tail = adapted, ""
+        head = re.sub(
             r"(?<!tools\.mcp__rpent__)\bpython\(code\b",
             "tools.mcp__rpent__python(code",
-            adapted,
+            head,
         )
-    if python_tool_format and PYTHON_TOOL_FORMAT_GUIDANCE not in adapted:
+        adapted = head + tail
+    if python_tool_format:
         guidance = PYTHON_TOOL_FORMAT_GUIDANCE
         if transport == "codex":
             guidance = guidance.replace("`python`", "`tools.mcp__rpent__python`")
-        adapted = adapted.rstrip() + "\n\n" + guidance + "\n"
+        if guidance not in adapted:
+            adapted = adapted.rstrip() + "\n\n" + guidance + "\n"
     return adapted

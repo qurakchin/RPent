@@ -757,6 +757,135 @@ def test_execution_uncertain_tracks_non_readonly_failures_only(
         policy.close()
 
 
+def test_uncertain_on_error_override_and_cancel_error_tracking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+
+    class _CustomToolkit(_DemoToolkit):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.add_tools((self.readonly_uncertain, self.write_certain))
+
+        @tool(readonly=True, uncertain_on_error=True)
+        def readonly_uncertain(self) -> ToolResult:
+            return ToolResult(data={"ok": True})
+
+        @tool(readonly=False, uncertain_on_error=False)
+        def write_certain(self) -> ToolResult:
+            return ToolResult(data={"ok": True})
+
+    robot = _CustomToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    try:
+
+        def _boom(name: str, arguments: dict[str, Any]) -> ToolResult:
+            del arguments
+            raise RuntimeError(f"boom:{name}")
+
+        monkeypatch.setattr(robot, "execute_tool", _boom)
+
+        # uncertain_on_error=False keeps execution_uncertain False even for non-readonly.
+        with pytest.raises(RuntimeError, match="boom:write_certain"):
+            policy._dispatch("write_certain", {})
+        assert policy.execution_uncertain is False
+
+        # uncertain_on_error=True sets execution_uncertain True even for readonly.
+        with pytest.raises(RuntimeError, match="boom:readonly_uncertain"):
+            policy._dispatch("readonly_uncertain", {})
+        assert policy.execution_uncertain is True
+    finally:
+        policy.close()
+
+    # _cancel_error from CodePolicyTools marks execution_uncertain=True.
+    policy2 = StatelessCodePolicyTools(robot, output_dir=tmp_path / "p2")
+    try:
+        assert policy2.execution_uncertain is False
+        policy2._cancel_error = RuntimeError("cancel drain failed")
+        assert policy2.execution_uncertain is True
+    finally:
+        policy2._cancel_error = None
+        policy2.close()
+
+
+def test_python_tool_result_omits_calls_while_cell_record_keeps_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    records: list[CellRecord] = []
+    policy = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        on_cell_record=records.append,
+    )
+    try:
+
+        def _fake_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
+            del code, timeout_s
+            policy._calls = 1
+            policy._cell_calls = [
+                {
+                    "cell": 1,
+                    "call": 1,
+                    "tool": "sense",
+                    "arguments": {},
+                    "result": {"ok": True},
+                }
+            ]
+            return {
+                "cell": 1,
+                "namespace_epoch": 0,
+                "stdout": "",
+                "stderr": "",
+                "exception": None,
+                "interrupted": False,
+                "timed_out": False,
+                "namespace_reset": False,
+            }
+
+        policy._session.execute = _fake_execute  # type: ignore[method-assign]
+        policy.begin_turn(0)
+        res = policy.execute_tool("python", {"code": "robo.sense()"})
+        assert "calls" not in res.data
+        assert len(records) == 1
+        assert len(records[0].calls) == 1
+        assert records[0].calls[0]["tool"] == "sense"
+    finally:
+        policy.close()
+
+
+def test_stateless_prompt_guidance_anti_escaping_and_protected_sections() -> None:
+    assert "real newlines" in PYTHON_TOOL_FORMAT_GUIDANCE
+    assert "\\n" in PYTHON_TOOL_FORMAT_GUIDANCE
+
+    raw = (
+        "Call python(code) once per turn.\n\n"
+        "API REFERENCE:\n"
+        "Example: python(code='pass')\n\n"
+        "TASK:\n"
+        "Mention python(code) literally here.\n"
+    )
+    adapted = adapt_stateless_system_prompt(
+        raw, transport="codex", python_tool_format=True
+    )
+    head, tail = adapted.split("API REFERENCE:", 1)
+    assert "tools.mcp__rpent__python(code)" in head
+    assert (
+        "tools.mcp__rpent__python(code"
+        not in tail.split("Tool call formatting rules:")[0]
+    )
+    assert "Example: python(code='pass')" in tail
+    assert "Mention python(code) literally here." in tail
+    # Idempotent on repeated adaptation.
+    assert (
+        adapt_stateless_system_prompt(
+            adapted, transport="codex", python_tool_format=True
+        )
+        == adapted
+    )
+
+
 def test_http_mcp_server_stop_returns_false_and_retains_refs_on_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

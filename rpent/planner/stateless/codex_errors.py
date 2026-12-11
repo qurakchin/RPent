@@ -42,6 +42,7 @@ _BASE_NON_RETRYABLE_PATTERNS: tuple[str, ...] = (
     "incorrect api key",
     "invalid_api_key",
     "authentication failed",
+    "authentication_failed",
     "insufficient_quota",
     "context_length_exceeded",
     "context length exceeded",
@@ -56,8 +57,11 @@ _BASE_NON_RETRYABLE_PATTERNS: tuple[str, ...] = (
     "forbidden",
     "quota exceeded",
     "usage limit exceeded",
+    "usage_limit_exceeded",
     "hit your usage limit",
     "spend limit exceeded",
+    "api_key_spend_limit_exceeded",
+    "session_budget_exceeded",
 )
 
 _NON_RETRYABLE_HTTP_RE = re.compile(

@@ -184,7 +184,9 @@ class StatelessCodePolicyTools(CodePolicyTools):
     def execution_uncertain(self) -> bool:
         """Return whether a non-readonly robot call failed or was interrupted."""
         with self._turn_lock:
-            return self._execution_uncertain
+            return self._execution_uncertain or (
+                getattr(self, "_cancel_error", None) is not None
+            )
 
     def set_cell_callback(self, callback: Callable[[CellRecord], None] | None) -> None:
         """Attach or replace the callback invoked after each Python cell."""
@@ -215,11 +217,15 @@ class StatelessCodePolicyTools(CodePolicyTools):
         result: dict[str, Any],
         verdict: dict[str, Any] | None,
     ) -> None:
-        raw_calls = result.get("calls") or ()
+        raw_calls = result.get("calls")
+        if raw_calls is None:
+            raw_calls = self._cell_calls
         calls = tuple(deepcopy(call) for call in raw_calls)
         with self._turn_lock:
             turn = self._turn
             callback = self._on_cell_record
+            if getattr(self, "_cancel_error", None) is not None:
+                self._execution_uncertain = True
         record = CellRecord(
             cell_id=int(result["cell"]),
             turn=turn,
@@ -303,9 +309,19 @@ class StatelessCodePolicyTools(CodePolicyTools):
             return "truncated"
         return None
 
+    def _uncertain_on_error(self, name: str) -> bool:
+        declaration = self._declarations.get(name)
+        if declaration is None:
+            return True
+        explicit = getattr(declaration, "uncertain_on_error", None)
+        if explicit is not None:
+            return bool(explicit)
+        return not bool(declaration.readonly)
+
     def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
         declaration = self._declarations.get(name)
         is_readonly = bool(declaration.readonly) if declaration is not None else False
+        uncertain_on_error = self._uncertain_on_error(name)
         if not is_readonly and name != "finish" and name not in OPERATOR_TOOLS:
             terminal_status = self._terminal_episode_status()
             if terminal_status is not None:
@@ -318,23 +334,27 @@ class StatelessCodePolicyTools(CodePolicyTools):
         except CodePolicyCallLimitError:
             raise
         except BaseException:
-            if not is_readonly:
+            if uncertain_on_error:
                 with self._turn_lock:
                     self._execution_uncertain = True
             raise
 
     def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
-        declaration = self._declarations.get(name)
-        is_readonly = bool(declaration.readonly) if declaration is not None else False
+        uncertain_on_error = self._uncertain_on_error(name)
         try:
             result = super()._execute_robot_call(name, arguments)
         except BaseException:
-            if not is_readonly:
+            if uncertain_on_error:
                 with self._turn_lock:
                     self._execution_uncertain = True
             raise
-        if not is_readonly and (
-            result.execution_uncertain or bool(result.data.get("interrupted"))
+        if result.execution_uncertain or (
+            uncertain_on_error
+            and (
+                bool(result.data.get("interrupted"))
+                or result.data.get("code") == "tool_cancelled"
+                or getattr(self, "_cancel_error", None) is not None
+            )
         ):
             with self._turn_lock:
                 self._execution_uncertain = True

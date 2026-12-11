@@ -206,15 +206,28 @@ def test_should_omit_reasoning_effort_and_validate_reasoning_overrides() -> None
         None,
         ModelRequestOverrides(extra_body={"reasoning_effort": "low"}),
     )
-    validate_reasoning_overrides(
-        "high",
-        ModelRequestOverrides(
-            extra_body={
-                "reasoning_effort": "low",
-                "chat_template_kwargs": {"enable_thinking": False},
-            }
-        ),
-    )
+    # Rejects contradictory enable_thinking=False + extra_body.reasoning_effort.
+    with pytest.raises(ValueError, match="enable_thinking=false"):
+        validate_reasoning_overrides(
+            "high",
+            ModelRequestOverrides(
+                extra_body={
+                    "reasoning_effort": "low",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                }
+            ),
+        )
+    with pytest.raises(ValueError, match="enable_thinking=false"):
+        validate_reasoning_overrides(
+            None,
+            ModelRequestOverrides(
+                omit_reasoning_effort=True,
+                extra_body={
+                    "reasoning_effort": "low",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+            ),
+        )
 
     # Rejects conflict when extra_body.reasoning_effort is set without omitting.
     with pytest.raises(ValueError, match="extra_body.reasoning_effort conflicts"):

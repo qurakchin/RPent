@@ -119,7 +119,10 @@ from rpent.planner.model_settings import (
     validate_reasoning_overrides,
 )
 from rpent.planner.stateless.artifacts import StatelessArtifacts, build_stop_info
-from rpent.planner.stateless.compaction import StatelessCompaction
+from rpent.planner.stateless.compaction import (
+    StatelessCompaction,
+    _format_wall_budget_detail,
+)
 from rpent.planner.stateless.history import DEFAULT_MAX_INPUT_TOKENS
 from rpent.planner.stateless.observation import ObservationCollector
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
@@ -433,18 +436,32 @@ class ApiAgentLoop(Planner):
                 session.stop_reason = "tool_limit"
             logger.info("%s", exc)
         except WallBudgetExhaustedError as exc:
-            reason = (
-                "retry_wall_budget_exhausted"
-                if exc.retry_blocked
-                else "wall_budget_exhausted"
+            reason = exc.stop_reason
+            detail = _format_wall_budget_detail(exc)
+            execution_certain = not bool(
+                getattr(stateless_policy_tools, "execution_uncertain", False)
             )
             session.stop_reason = reason
-            session.stop_info = build_stop_info(
-                reason=reason, category="timeout", detail=exc.detail
-            )
-            if exc.detail not in session.diagnostics:
-                session.diagnostics.append(exc.detail)
-            logger.warning("%s", exc.detail)
+            if exc.retry_blocked:
+                session.stop_info = build_stop_info(
+                    reason=reason,
+                    category="error",
+                    detail=detail,
+                    execution_certain=execution_certain,
+                    result_delivery_complete=False,
+                    allow_new_session=False,
+                    error_preceded_cancel=True,
+                )
+            else:
+                session.stop_info = build_stop_info(
+                    reason=reason,
+                    category="timeout",
+                    detail=detail,
+                    execution_certain=execution_certain,
+                )
+            if detail not in session.diagnostics:
+                session.diagnostics.append(detail)
+            logger.warning("%s", detail)
         except Exception as exc:
             session.record_failure(exc)
             if session.stop_reason == "response_truncated":
@@ -485,6 +502,9 @@ class ApiAgentLoop(Planner):
             int(getattr(session.usage, "requests", 0) or 0),
             retrying_model.requests if retrying_model is not None else 0,
         )
+        execution_uncertain = bool(
+            getattr(stateless_policy_tools, "execution_uncertain", False)
+        )
         stop_reason = session.stop_reason
         stop_info = session.stop_info
         if stateless_compaction is not None:
@@ -495,14 +515,14 @@ class ApiAgentLoop(Planner):
             ):
                 stop_reason = stateless_compaction.terminal_stop_reason
                 stop_info = stateless_compaction.terminal_stop_info or build_stop_info(
-                    reason=stop_reason
+                    reason=stop_reason,
+                    execution_certain=not execution_uncertain,
                 )
                 if (
                     stop_reason
                     in {
                         "wall_budget_exhausted",
                         "retry_wall_budget_exhausted",
-                        "token_window_exceeded",
                         "host_error",
                     }
                     and stop_info.get("detail")
@@ -513,11 +533,41 @@ class ApiAgentLoop(Planner):
                 stop_info = build_stop_info(
                     reason=stop_reason,
                     detail="; ".join(session.diagnostics) or None,
+                    execution_certain=not execution_uncertain,
+                    process_interrupted=(stop_reason == "cancelled"),
                 )
+            else:
+                stop_info = build_stop_info(
+                    reason=str(stop_info.get("reason") or stop_reason),
+                    category=stop_info.get("category"),
+                    detail=stop_info.get("detail")
+                    or ("; ".join(session.diagnostics) or None),
+                    execution_certain=(
+                        bool(stop_info.get("execution_certain", True))
+                        and not execution_uncertain
+                    ),
+                    result_delivery_complete=stop_info.get("result_delivery_complete"),
+                    cleanup_complete=bool(stop_info.get("cleanup_complete", True)),
+                    allow_new_session=(
+                        False
+                        if execution_uncertain
+                        else stop_info.get("allow_new_session")
+                    ),
+                    process_interrupted=bool(
+                        stop_info.get("process_interrupted", stop_reason == "cancelled")
+                    ),
+                    error_preceded_cancel=bool(
+                        stop_info.get("error_preceded_cancel", False)
+                    ),
+                )
+            if stop_info is not None and execution_uncertain:
+                stop_info = dict(stop_info)
+                stop_info["execution_certain"] = False
+                stop_info["allow_new_session"] = False
 
         error_text = (
             None
-            if stop_reason == "model_output"
+            if stop_reason in {"model_output", "token_window_exceeded"}
             else ("; ".join(session.diagnostics) or None)
         )
         if stateless_compaction is not None:
@@ -1164,13 +1214,10 @@ class _Session(AbstractCapability):
             raise
         except WallBudgetExhaustedError as exc:
             if not self._closing:
-                self.stop_reason = (
-                    "retry_wall_budget_exhausted"
-                    if exc.retry_blocked
-                    else "wall_budget_exhausted"
-                )
-            if exc.detail not in self.diagnostics:
-                self.diagnostics.append(exc.detail)
+                self.stop_reason = exc.stop_reason
+            detail = _format_wall_budget_detail(exc)
+            if detail not in self.diagnostics:
+                self.diagnostics.append(detail)
             raise
         except Exception as exc:
             self.record_failure(exc, cleanup=self._closing)

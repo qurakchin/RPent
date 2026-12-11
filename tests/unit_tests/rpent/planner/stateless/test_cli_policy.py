@@ -541,3 +541,49 @@ def test_cli_help_documents_stateless_defaults_and_constraints() -> None:
     assert "300000" in help_by_opt["--context-window"]
     assert "high for --policy-mode stateless" in help_by_opt["--reasoning-effort"]
     assert "only accepts 'auto'" in help_by_opt["--model-settings"]
+
+
+def test_planner_policy_renders_api_reference_without_init_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rpent.session import EnvState
+    from rpent.tools import Toolkit, ToolResult, tool
+    from rpent.utils import logging as logging_module
+
+    class _TinyToolkit(Toolkit):
+        _capture_observations = False
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(
+                dashboard_events=NullDashboardEventSink(),
+                state=EnvState(root),
+                memory=None,
+            )
+            self.add_tool(self.ping)
+
+        @tool(readonly=True)
+        def ping(self, path: str = "ping.txt") -> ToolResult:
+            """Write to {{output_dir}}/ping.txt."""
+            return ToolResult(data={"path": path})
+
+    monkeypatch.setattr(logging_module, "_output_dir", None)
+    toolkit = _TinyToolkit(tmp_path / "env")
+    args = Namespace(
+        policy_mode="stateless",
+        code_timeout_s=30.0,
+        code_max_calls=8,
+        no_images=False,
+    )
+    with cli_policy.planner_policy(toolkit, args, tmp_path, {}) as (
+        policy,
+        prompt_vars,
+    ):
+        assert "robo.ping" in prompt_vars["code_policy_api"]
+        assert str(tmp_path) in prompt_vars["code_policy_api"]
+        assert policy is not toolkit
+
+
+def test_cli_main_uses_native_cli_for_api_stateless_tui() -> None:
+    src = inspect.getsource(cli_main.main)
+    assert 'native_cli = args.tui and args.planner == "api"' in src
+    assert 'args.policy_mode != "stateless"' not in src

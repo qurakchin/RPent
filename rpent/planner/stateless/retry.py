@@ -241,6 +241,14 @@ class WallBudgetExhaustedError(TimeoutError):
         self.detail = detail
         self.retry_blocked = retry_blocked
 
+    @property
+    def stop_reason(self) -> str:
+        return (
+            "retry_wall_budget_exhausted"
+            if self.retry_blocked
+            else "wall_budget_exhausted"
+        )
+
 
 @dataclass(frozen=True)
 class RetryBudget:
@@ -251,7 +259,8 @@ class RetryBudget:
     started: float = field(default_factory=time.monotonic)
     max_retries: int = DEFAULT_TURN_RETRIES
     max_capacity_retries: int | None = None
-    capacity_backoff_s: float = 0.25
+    capacity_backoff_s: float | None = None
+    capacity_backoffs_s: tuple[float, ...] = DEFAULT_RETRY_BACKOFFS_S
     backoffs_s: tuple[float, ...] = DEFAULT_RETRY_BACKOFFS_S
     jitter: bool = True
     stop_event: asyncio.Event | threading.Event | None = None
@@ -274,6 +283,15 @@ class RetryBudget:
         return retry_backoff_seconds(
             retry_index,
             backoffs_s=self.backoffs_s,
+            jitter=self.jitter,
+        )
+
+    def compute_capacity_backoff_s(self, retry_index: int) -> float:
+        if self.capacity_backoff_s is not None:
+            return max(0.0, float(self.capacity_backoff_s))
+        return retry_backoff_seconds(
+            retry_index,
+            backoffs_s=self.capacity_backoffs_s,
             jitter=self.jitter,
         )
 
@@ -387,6 +405,16 @@ async def run_with_transient_retries(
             logger.warning("Stateless turn stopping cleanly: %s", wall_detail)
             raise WallBudgetExhaustedError(wall_detail, retry_blocked=(attempt > 1))
 
+        remaining_before = budget.remaining_wall_s()
+        clamped_wall = (
+            attempt_timeout_s is not None
+            and remaining_before is not None
+            and (
+                budget.turn_timeout_s is None
+                or remaining_before <= budget.turn_timeout_s
+            )
+        )
+
         started = time.monotonic()
         try:
             if attempt_timeout_s is not None:
@@ -432,6 +460,26 @@ async def run_with_transient_retries(
             }
             if stats is not None:
                 stats.attempts.append(record)
+            if clamped_wall and isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                remaining_after = budget.remaining_wall_s()
+                if (
+                    remaining_after is not None
+                    and remaining_after <= budget.min_attempt_budget_s
+                ):
+                    record["clamped_wall"] = True
+                    assert budget.wall_timeout_s is not None
+                    turn_label = f"turn {turn} " if turn is not None else ""
+                    clamped_detail = (
+                        f"episode wall budget {budget.wall_timeout_s:g}s exhausted "
+                        f"during {turn_label}attempt {attempt} "
+                        f"(remaining={max(0.0, remaining_after):.1f}s)"
+                    )
+                    logger.warning(
+                        "Stateless turn stopping cleanly: %s", clamped_detail
+                    )
+                    raise WallBudgetExhaustedError(
+                        clamped_detail, retry_blocked=False
+                    ) from exc
             if not retryable:
                 raise
             if capacity_err:
@@ -441,7 +489,7 @@ async def run_with_transient_retries(
                 ):
                     record["exhausted"] = True
                     raise
-                backoff_s = budget.capacity_backoff_s
+                backoff_s = budget.compute_capacity_backoff_s(capacity_retries)
             else:
                 if turn_retries >= budget.max_retries:
                     record["exhausted"] = True

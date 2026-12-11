@@ -159,6 +159,12 @@ def validate_reasoning_overrides(
         return
     if "reasoning_effort" not in overrides.extra_body:
         return
+    ctk = overrides.extra_body.get("chat_template_kwargs")
+    if isinstance(ctk, Mapping) and ctk.get("enable_thinking") is False:
+        raise ValueError(
+            "extra_body.reasoning_effort conflicts with "
+            "extra_body.chat_template_kwargs.enable_thinking=false"
+        )
     if not should_omit_reasoning_effort(reasoning_effort, overrides):
         raise ValueError(
             "extra_body.reasoning_effort conflicts with --reasoning-effort; "

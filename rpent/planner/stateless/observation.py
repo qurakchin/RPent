@@ -82,6 +82,8 @@ class ObservationSnapshot:
     error: str | None = None
     native_finish: dict[str, Any] | None = None
     execution_uncertain: bool = False
+    native_stop_reason: str | None = None
+    cancelled: bool = False
 
     @property
     def summary(self) -> str:
@@ -361,55 +363,95 @@ class ObservationCollector:
             elif self._policy_tools.has_underlying_tool("view_env_state"):
                 obs_tool = "view_env_state"
 
+        fallback_uncertain = bool(
+            getattr(self._policy_tools, "execution_uncertain", False)
+        )
         if obs_tool is not None:
             obs_result = self._policy_tools.execute_host_tool(obs_tool, {})
             uncertain = bool(
-                getattr(obs_result, "execution_uncertain", False)
-                or getattr(self._policy_tools, "execution_uncertain", False)
+                getattr(obs_result, "execution_uncertain", False) or fallback_uncertain
             )
-            if obs_result.is_error:
+            is_cancelled = isinstance(obs_result.data, Mapping) and (
+                obs_result.data.get("code") == "tool_cancelled"
+                or (
+                    obs_result.data.get("interrupted") is True
+                    and obs_result.data.get("code") in {"tool_cancelled", "cancelled"}
+                )
+            )
+            if is_cancelled:
                 raw_error = getattr(obs_result, "error", None)
                 if raw_error is None and isinstance(obs_result.data, Mapping):
                     raw_error = obs_result.data.get("error")
-                error_msg = str(raw_error or "observation failed")
+                error_msg = str(raw_error or "observation cancelled")
                 return ObservationSnapshot(
                     state={},
                     text=error_msg,
                     images=(),
                     step_index=None,
-                    is_error=True,
+                    is_error=False,
                     error=error_msg,
                     execution_uncertain=uncertain,
+                    cancelled=True,
                 )
-            native_finish = (
-                dict(obs_result.data)
-                if obs_tool == "observe"
-                and isinstance(obs_result.data, Mapping)
-                and obs_result.data.get("_finish") is True
-                else None
-            )
-            obs_state, turn_images, step_idx = extract_observation(
-                obs_result,
-                no_images=self._no_images,
-                env_state=env_state,
-                max_images=self._max_images,
-                max_total_image_bytes=self._max_total_image_bytes,
-                include_pixel_source=self._include_pixel_source,
-            )
-            text = json.dumps(
-                obs_state,
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            )
-            return ObservationSnapshot(
-                state=obs_state,
-                text=text,
-                images=tuple(turn_images),
-                step_index=step_idx,
-                native_finish=native_finish,
-                execution_uncertain=uncertain,
-            )
+            if obs_result.is_error:
+                if (
+                    obs_tool == "view_env_state"
+                    and env_state is not None
+                    and _latest_record(env_state) is not None
+                ):
+                    fallback_uncertain = uncertain
+                else:
+                    raw_error = getattr(obs_result, "error", None)
+                    if raw_error is None and isinstance(obs_result.data, Mapping):
+                        raw_error = obs_result.data.get("error")
+                    error_msg = str(raw_error or "observation failed")
+                    return ObservationSnapshot(
+                        state={},
+                        text=error_msg,
+                        images=(),
+                        step_index=None,
+                        is_error=True,
+                        error=error_msg,
+                        execution_uncertain=uncertain,
+                    )
+            else:
+                native_finish: dict[str, Any] | None = None
+                native_stop_reason: str | None = None
+                if (
+                    obs_tool == "observe"
+                    and isinstance(obs_result.data, Mapping)
+                    and obs_result.data.get("_finish") is True
+                ):
+                    native_finish = dict(obs_result.data)
+                    raw_stop_reason = obs_result.data.get("stop_reason")
+                    native_stop_reason = (
+                        raw_stop_reason
+                        if isinstance(raw_stop_reason, str) and raw_stop_reason
+                        else "native_task_success"
+                    )
+                obs_state, turn_images, step_idx = extract_observation(
+                    obs_result,
+                    no_images=self._no_images,
+                    env_state=None if obs_tool == "observe" else env_state,
+                    max_images=self._max_images,
+                    max_total_image_bytes=self._max_total_image_bytes,
+                    include_pixel_source=self._include_pixel_source,
+                )
+                text = json.dumps(
+                    obs_state,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )
+                return ObservationSnapshot(
+                    state=obs_state,
+                    text=text,
+                    images=tuple(turn_images),
+                    step_index=step_idx,
+                    native_finish=native_finish,
+                    execution_uncertain=uncertain,
+                    native_stop_reason=native_stop_reason,
+                )
 
         if env_state is None:
             return ObservationSnapshot(
@@ -472,7 +514,5 @@ class ObservationCollector:
             text=text,
             images=tuple(images),
             step_index=record.step_idx,
-            execution_uncertain=bool(
-                getattr(self._policy_tools, "execution_uncertain", False)
-            ),
+            execution_uncertain=fallback_uncertain,
         )

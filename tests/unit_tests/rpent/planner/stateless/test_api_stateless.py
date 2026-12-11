@@ -951,9 +951,23 @@ def test_stateless_retry_wall_budget_exhausted_stops_cleanly(tmp_path: Path) -> 
     assert fake_session.executed_code == []
     assert result.finish_result is None
     assert result.stop_reason == "retry_wall_budget_exhausted"
+    assert result.error is not None
+    assert "503 Service Unavailable" in result.error
     assert result.stop_info is not None
     assert result.stop_info["reason"] == "retry_wall_budget_exhausted"
-    assert result.stop_info["category"] == "timeout"
+    assert result.stop_info["category"] == "error"
+    assert result.stop_info["allow_new_session"] is False
+    assert result.stop_info["result_delivery_complete"] is False
+    assert result.stop_info["error_preceded_cancel"] is True
+    assert "503 Service Unavailable" in str(result.stop_info["detail"])
+
+    turn1 = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn1["turn"] == 1
+    assert turn1["stop_reason"] == "retry_wall_budget_exhausted"
+    assert turn1["code"] is None
+    assert "503 Service Unavailable" in str(turn1["error"])
 
 
 def test_stateless_context_budget_exceeded_short_circuits_with_zero_model_requests(
@@ -990,10 +1004,30 @@ def test_stateless_context_budget_exceeded_short_circuits_with_zero_model_reques
     assert model_calls == 0
     assert fake_session.executed_code == []
     assert result.finish_result is None
+    assert result.error is None
     assert result.stop_reason == "token_window_exceeded"
     assert result.stop_info is not None
     assert result.stop_info["reason"] == "token_window_exceeded"
     assert result.stop_info["category"] == "budget"
+    assert "token_window_exceeded" in str(result.stop_info["detail"])
+
+    from rpent.planner.stop import resolve_stop_info
+
+    resolved = resolve_stop_info(
+        result.stop_info,
+        reason=result.stop_reason,
+        error=result.error,
+        finish_result=result.finish_result,
+    )
+    assert resolved["category"] == "budget"
+
+    turn1 = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn1["turn"] == 1
+    assert turn1["stop_reason"] == "token_window_exceeded"
+    assert turn1["code"] is None
+    assert "token_window_exceeded" in str(turn1["error"])
 
 
 def test_stateless_transient_retry_in_place_does_not_restart_agent_run(
@@ -1493,3 +1527,303 @@ def test_stateless_tool_choice_auto_adapts_system_prompt(tmp_path: Path) -> None
         encoding="utf-8"
     )
     assert saved_prompt == expected_prompt
+
+
+def test_stateless_single_retry_attempt_entry_per_model_request(
+    tmp_path: Path,
+) -> None:
+    """report.json['retry_attempts'] logs exactly one entry per model request attempt."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionResetError("503 Service Unavailable")
+        if calls == 2:
+            yield _python_delta("robo.observe()")
+        else:
+            yield _python_delta("robo.finish(status='success', summary='done')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        retry_backoffs_s=(0.0,),
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert calls == 3
+    assert result.stop_reason == "finish"
+    assert result.stats["retries_used"] == 1
+    report = json.loads(
+        (tmp_path / "stateless" / "report.json").read_text(encoding="utf-8")
+    )
+    retry_attempts = report["retry_attempts"]
+    assert len(retry_attempts) == 3
+    assert [(a["turn"], a["attempt"], a["status"]) for a in retry_attempts] == [
+        (1, 1, "error"),
+        (1, 2, "ok"),
+        (2, 1, "ok"),
+    ]
+
+
+def test_stateless_execution_uncertain_propagates_to_final_stop_info(
+    tmp_path: Path,
+) -> None:
+    """policy_tools.execution_uncertain=True forces execution_certain=False on final stop_info."""
+    # Case 1: finish path
+    policy_tools, _, _, _ = _make_stateless_toolkit(
+        tmp_path / "finish_case", include_image=False
+    )
+    policy_tools._execution_uncertain = True
+
+    async def respond_finish(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='done')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond_finish),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    res_finish = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+    assert res_finish.stop_reason == "finish"
+    assert res_finish.stop_info is not None
+    assert res_finish.stop_info["execution_certain"] is False
+    assert res_finish.stop_info["allow_new_session"] is False
+
+    # Case 2: planner_error path
+    policy_tools2, _, _, _ = _make_stateless_toolkit(
+        tmp_path / "error_case", include_image=False
+    )
+    policy_tools2._execution_uncertain = True
+
+    async def respond_err(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        raise RuntimeError("401 Unauthorized")
+        yield  # pragma: no cover
+
+    planner2 = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond_err),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    res_err = planner2.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools2,
+        max_turns=4,
+    )
+    assert res_err.stop_reason == "planner_error"
+    assert res_err.stop_info is not None
+    assert res_err.stop_info["execution_certain"] is False
+    assert res_err.stop_info["allow_new_session"] is False
+
+    turn1 = json.loads(
+        (tmp_path / "error_case" / "stateless" / "turn_0001.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert turn1["turn"] == 1
+    assert turn1["stop_reason"] == "planner_error"
+    assert turn1["code"] is None
+    assert "401 Unauthorized" in str(turn1["error"])
+
+
+def test_stateless_observe_cancelled_stops_as_cancelled_and_writes_turn_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ObservationSnapshot(cancelled=True) stops cleanly with reason='cancelled'."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    model_calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    monkeypatch.setattr(
+        ObservationCollector,
+        "collect",
+        lambda self: ObservationSnapshot(
+            state={},
+            text="observation cancelled",
+            is_error=False,
+            error="observation cancelled",
+            cancelled=True,
+        ),
+    )
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert model_calls == 0
+    assert fake_session.executed_code == []
+    assert result.finish_result is None
+    assert result.error is None
+    assert result.stop_reason == "cancelled"
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "cancelled"
+    assert result.stop_info["category"] == "cancelled"
+    assert result.stop_info["process_interrupted"] is True
+    assert result.stop_info["allow_new_session"] is False
+
+    turn1 = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn1["turn"] == 1
+    assert turn1["stop_reason"] == "cancelled"
+    assert turn1["code"] is None
+
+
+def test_stateless_native_finish_preserves_execution_state_unknown_stop_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ObservationSnapshot with native_finish and native_stop_reason='execution_state_unknown' preserves it."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    model_calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    native_payload = {
+        "_finish": True,
+        "status": "error",
+        "stop_reason": "execution_state_unknown",
+        "summary": "hardware state diverged",
+    }
+    monkeypatch.setattr(
+        ObservationCollector,
+        "collect",
+        lambda self: ObservationSnapshot(
+            state={},
+            text="{}",
+            native_finish=native_payload,
+            native_stop_reason="execution_state_unknown",
+        ),
+    )
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert model_calls == 0
+    assert fake_session.executed_code == []
+    assert result.finish_result == native_payload
+    assert result.stop_reason == "execution_state_unknown"
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "execution_state_unknown"
+    assert result.stop_info["category"] == "error"
+    assert result.stop_info["execution_certain"] is False
+    assert result.stop_info["error_preceded_cancel"] is True
+    assert result.stop_info["allow_new_session"] is False
+
+    turn1 = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn1["turn"] == 1
+    assert turn1["stop_reason"] == "execution_state_unknown"
+    assert turn1["code"] is None
+
+
+def test_stateless_in_turn_repair_exceeding_context_window_stops_cleanly(
+    tmp_path: Path,
+) -> None:
+    """In-turn repair payload exceeding context_window stops with token_window_exceeded."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal calls
+        calls += 1
+        # Turn 1 returns syntactically invalid code large enough that base + repair_tail > context_window.
+        huge_broken = "def broken(:\n" + ("# " + "x" * 100 + "\n") * 40
+        yield _python_delta(huge_broken)
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        context_window=600,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert calls == 1
+    assert fake_session.executed_code == []
+    assert result.finish_result is None
+    assert result.error is None
+    assert result.stop_reason == "token_window_exceeded"
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "token_window_exceeded"
+    assert result.stop_info["category"] == "budget"
+
+    turn1 = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn1["turn"] == 1
+    assert turn1["stop_reason"] == "token_window_exceeded"
+    assert turn1["code"] is None

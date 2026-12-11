@@ -196,7 +196,6 @@ class CodePolicyTools(Toolkit):
         self._finish_result = verdict
         result.update(
             primitive_call_count=self._calls,
-            calls=list(self._cell_calls),
             elapsed_s=elapsed_s,
             last_tool_result=self._last_result,
             finished=verdict is not None,
