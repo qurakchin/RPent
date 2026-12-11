@@ -70,6 +70,8 @@ class CodeSession:
         self._interruption: str | None = None
         self._timed_out = False
         self._cell = 0
+        self._namespace_epoch = 0
+        self._started_once = False
         self._draining = False
         self._drain_thread: int | None = None
         self._drain_error: BaseException | None = None
@@ -79,6 +81,12 @@ class CodeSession:
         """Return the current cell number used by source and result artifacts."""
         with self._condition:
             return self._cell
+
+    @property
+    def namespace_epoch(self) -> int:
+        """Return the monotonic namespace epoch, incremented on worker restarts."""
+        with self._condition:
+            return self._namespace_epoch
 
     def _start(self, diagnostics_path: Path) -> tuple[subprocess.Popen[bytes], int]:
         # Called under the state lock so cancel cannot miss a newly started worker.
@@ -96,6 +104,10 @@ class CodeSession:
                 env=environment,
             )
         self._process = process
+        if self._started_once:
+            self._namespace_epoch += 1
+        else:
+            self._started_once = True
         return process, offset
 
     def _interrupt(
@@ -175,6 +187,7 @@ class CodeSession:
             startup_offset = None
             if process is None:
                 process, startup_offset = self._start(diagnostics_path)
+            epoch = self._namespace_epoch
             self._state = _State.RUNNING
             self._cell += 1
             cell = self._cell
@@ -273,6 +286,7 @@ class CodeSession:
                 interrupted=interrupted,
                 timed_out=interrupted and timed_out,
                 namespace_reset=interrupted,
+                namespace_epoch=epoch,
                 cell=cell,
                 source_file=filename,
                 elapsed_s=time.monotonic() - started,

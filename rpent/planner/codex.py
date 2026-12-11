@@ -95,6 +95,9 @@ class CodexPlanner(Planner):
         model: str | None = None,
         reasoning_effort: str = "none",
         sandbox: str = "full-access",
+        stateless: bool = False,
+        context_window: int | None = None,
+        no_images: bool = False,
     ):
         """Initialize the Codex SDK backend."""
         self._output_dir = str(output_dir)
@@ -107,6 +110,9 @@ class CodexPlanner(Planner):
         self._api_key = os.environ.get("CODEX_API_KEY", None)
         self._service_tier = os.environ.get("CODEX_SERVICE_TIER", None)
         self._dashboard_events = dashboard_events
+        self._stateless = stateless
+        self._context_window = context_window
+        self._no_images = no_images
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
         if sandbox not in _SANDBOX_MODES:
@@ -150,20 +156,31 @@ class CodexPlanner(Planner):
             if capture_state is not None and capture_state.get_task() is not None
             else None
         )
-        prompt = f"{system_prompt}\n\n{user_message}" if system_prompt else user_message
+        coro = (
+            self._solve_stateless(
+                system_prompt=system_prompt,
+                user_message=user_message,
+                toolkit=toolkit,
+                max_turns=max_turns,
+                trace_root=trace_root,
+            )
+            if self._stateless
+            else self._solve(
+                prompt=(
+                    f"{system_prompt}\n\n{user_message}"
+                    if system_prompt
+                    else user_message
+                ),
+                toolkit=toolkit,
+                max_turns=max_turns,
+                interaction=dashboard_interaction,
+                input_queue=input_queue,
+                trace_root=trace_root,
+            )
+        )
         result = None
         try:
-            result = run_planner_loop(
-                self._solve(
-                    prompt=prompt,
-                    toolkit=toolkit,
-                    max_turns=max_turns,
-                    interaction=dashboard_interaction,
-                    input_queue=input_queue,
-                    trace_root=trace_root,
-                ),
-                cancellation,
-            )
+            result = run_planner_loop(coro, cancellation)
             return result
         finally:
             toolkit.set_tool_budget(None)
@@ -174,6 +191,39 @@ class CodexPlanner(Planner):
                         "sdk_version": openai_codex.__version__,
                         **capture_stats,
                     }
+
+    async def _solve_stateless(
+        self,
+        *,
+        system_prompt: str,
+        user_message: str,
+        toolkit: Toolkit,
+        max_turns: int,
+        trace_root: Path | None = None,
+    ) -> PlannerResult:
+        """Run one stateless Codex session with ephemeral threads per turn."""
+        from rpent.planner.stateless.codex_driver import run_stateless_codex
+
+        return await run_stateless_codex(
+            system_prompt=system_prompt,
+            user_message=user_message,
+            toolkit=toolkit,
+            max_turns=max_turns,
+            output_dir=self._output_dir,
+            dashboard_events=self._dashboard_events,
+            thread_options=self._thread_options,
+            turn_options=self._turn_options,
+            base_url=self._base_url,
+            api_key=self._api_key,
+            cwd=self._repo_root,
+            sandbox=self._sandbox,
+            timeout_s=self._timeout_s,
+            context_window=self._context_window,
+            no_images=self._no_images,
+            output_path=self._output_path,
+            trace_root=trace_root,
+            finalize_trace=False,
+        )
 
     async def _solve(
         self,

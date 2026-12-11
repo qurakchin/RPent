@@ -38,6 +38,7 @@ from robots.robocasa.prompt_bundle import (
     system_prompt,
     user_prompt,
 )
+from rpent.cli.policy import is_code_policy
 from rpent.components.models.backends import (
     add_am_args,
     select_am,
@@ -536,7 +537,7 @@ def _init_runtime(
     # can validate their fixed root before a task is selected.
     if (
         hasattr(args, "memory_profile")
-        and getattr(args, "policy_mode", "tools") != "code"
+        and not is_code_policy(getattr(args, "policy_mode", "tools"))
         and not getattr(args, "explore", False)
         and ("env" in selected or getattr(args, "memory_profile", None) == "local")
     ):

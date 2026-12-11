@@ -33,7 +33,7 @@ from rpent.cli.main import (
     _serialize_messages,
     _with_shared_mcp_servers,
 )
-from rpent.cli.policy import configure_policy, planner_policy
+from rpent.cli.policy import configure_policy, is_code_policy, planner_policy
 from rpent.dashboard.events import RunStartedEvent
 from rpent.dashboard.session import DashboardSessionController, DashboardTaskCancelled
 from rpent.evaluation import RunFinalizationContext
@@ -217,8 +217,10 @@ def _run_dashboard_task(
         setattr(task_args, name, value)
     if task_args.explore and not robot_spec.supports_exploration:
         raise ValueError(f"--explore is not supported for robot {robot_spec.name!r}")
-    if task_args.explore and task_args.policy_mode == "code":
-        raise ValueError("--policy-mode code cannot be used with --explore")
+    if task_args.explore and is_code_policy(task_args.policy_mode):
+        raise ValueError(
+            f"--policy-mode {task_args.policy_mode} cannot be used with --explore"
+        )
     task_args.output_dir = str(claimed.output_dir)
     run_config = _with_shared_mcp_servers(
         robot_spec.parse_config(task_args),
@@ -392,6 +394,7 @@ def _run_dashboard_task(
                         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
                         dashboard_events=state,
                         no_images=args.no_images,
+                        stateless=task_args.policy_mode == "stateless",
                     )
                     session_prompt_vars = {
                         **prompt_vars,

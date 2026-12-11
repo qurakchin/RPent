@@ -364,8 +364,14 @@ def build_planner(
     dashboard_events: DashboardEventSink,
     no_images: bool = False,
     interactive: bool = False,
+    stateless: bool = False,
 ) -> Planner:
     """Build a planner for the given backend, resolving credentials from env vars."""
+    if stateless and planner_type not in ("api", "codex"):
+        raise ValueError(
+            "--policy-mode stateless is only supported for api and codex "
+            f"planners, got {planner_type!r}"
+        )
     # Imports are deferred to avoid a circular import: api_loop / claude_code /
     # codex / gemini_cli / opencode all import from this module (PlannerResult).
     from rpent.planner.check import ACP_PLANNERS
@@ -388,6 +394,7 @@ def build_planner(
             no_images=no_images,
             timeout_s=api_timeout_s,
             interactive=interactive,
+            stateless=stateless,
         )
     if planner_type == "claude_code":
         from rpent.planner.claude_code import ClaudeCodePlanner
@@ -430,6 +437,9 @@ def build_planner(
             dashboard_events=dashboard_events,
             reasoning_effort=reasoning_effort,
             sandbox=codex_sandbox,
+            stateless=stateless,
+            context_window=context_window,
+            no_images=no_images,
         )
     if planner_type in ACP_PLANNERS:
         from rpent.planner.gemini_cli import GeminiCliPlanner

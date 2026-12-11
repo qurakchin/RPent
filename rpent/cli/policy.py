@@ -14,6 +14,8 @@
 
 """Policy setup shared by the CLI and Dashboard."""
 
+from __future__ import annotations
+
 from argparse import Namespace
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,26 +28,47 @@ from rpent.prompt.code_policy import code_policy_api_reference
 from rpent.robots.robot_spec import RobotSpec, RunConfig
 from rpent.tools import Toolkit
 
+POLICY_MODES = ("tools", "code", "stateless")
+
+
+def is_code_policy(mode: str | None) -> bool:
+    """Return whether ``mode`` executes Python code cells."""
+    return mode in ("code", "stateless")
+
 
 def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
     """Check policy capabilities before starting robot services."""
-    if args.policy_mode == "code":
+    if args.policy_mode == "stateless":
+        planner = getattr(args, "planner", None)
+        if planner not in ("api", "codex"):
+            raise ValueError(
+                "--policy-mode stateless is only supported for api and codex "
+                f"planners, got {planner!r}"
+            )
+        if getattr(args, "explore", False):
+            raise ValueError("--policy-mode stateless cannot be used with --explore")
+        if getattr(args, "tui", False) or getattr(args, "interactive", False):
+            raise ValueError(
+                "--policy-mode stateless cannot be used with --tui/--interactive"
+            )
+    if is_code_policy(args.policy_mode):
         nono()
     if not args.no_am:
         return
-    if args.policy_mode != "code":
-        raise ValueError("--no-am requires --policy-mode code")
+    if not is_code_policy(args.policy_mode):
+        raise ValueError("--no-am requires --policy-mode code or stateless")
     if not robot.supports_no_am:
         raise ValueError(f"--no-am is not supported for robot {robot.name!r}")
 
 
 def configure_policy(config: RunConfig, args: Namespace) -> RunConfig:
     """Select the policy prompts and memory configuration."""
-    if args.policy_mode != "code":
+    if not is_code_policy(args.policy_mode):
         return config
     prompt_vars = {
         **config.prompt_vars,
         "policy_mode": "code",
+        "stateless": args.policy_mode == "stateless",
         "no_am": args.no_am,
     }
     for name in ("memory_dir", "memory_inbox"):
@@ -61,13 +84,20 @@ def planner_policy(
     prompt_vars: dict[str, Any],
 ) -> Iterator[tuple[Toolkit, dict[str, Any]]]:
     """Lend a robot toolkit to a planner, wrapping it in Python mode if selected."""
-    if args.policy_mode != "code":
+    if not is_code_policy(args.policy_mode):
         yield toolkit, prompt_vars
         return
 
-    from rpent.code_policy.toolkit import CodePolicyTools
+    if args.policy_mode == "stateless":
+        from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 
-    policy = CodePolicyTools(
+        policy_cls = StatelessCodePolicyTools
+    else:
+        from rpent.code_policy.toolkit import CodePolicyTools
+
+        policy_cls = CodePolicyTools
+
+    policy = policy_cls(
         toolkit,
         output_dir=output_dir,
         timeout_s=args.code_timeout_s,

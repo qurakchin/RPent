@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -37,6 +38,10 @@ MEMORY_TOOLS = frozenset({"read_text_file", "write_text_file", "list_dir"})
 OPERATOR_TOOLS = frozenset({"request_scene_reset", "request_operator_verdict"})
 MAX_IMAGES = 8
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
+
+
+class CodePolicyCallLimitError(RuntimeError):
+    """Raised when a subclass rejects an extra Python cell in the current turn."""
 
 
 class CodePolicyTools(Toolkit):
@@ -60,16 +65,18 @@ class CodePolicyTools(Toolkit):
         timeout_s: float = 120.0,
         max_calls: int = 100,
         include_images: bool = True,
+        exclude_tools: Collection[str] = (),
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("code timeout must be finite and positive")
         if type(max_calls) is not int or max_calls <= 0:
             raise ValueError("code call budget must be a positive integer")
         self._toolkit = toolkit
+        excluded = MEMORY_TOOLS | frozenset(exclude_tools)
         self._declarations = {
             item.name: item
             for item in toolkit.list_tools()
-            if item.name not in MEMORY_TOOLS
+            if item.name not in excluded
         }
         if "python" in self._declarations:
             raise ValueError("Robot tools conflict with the code-policy API")
@@ -110,6 +117,17 @@ class CodePolicyTools(Toolkit):
             if item.name not in OPERATOR_TOOLS
         )
 
+    def _before_python_cell(self, code: str) -> None:
+        """Hook invoked before executing a Python cell."""
+
+    def _after_python_cell(
+        self,
+        code: str,
+        result: dict[str, Any],
+        verdict: dict[str, Any] | None,
+    ) -> None:
+        """Hook invoked after persisting a Python cell result."""
+
     @tool
     def python(self, code: str) -> ToolResult:
         """Execute Python with the robot API `robo` in a persistent session.
@@ -117,6 +135,7 @@ class CodePolicyTools(Toolkit):
         Args:
             code: Python source. Prefer bounded loops with explicit feedback checks.
         """
+        self._before_python_cell(code)
         self._calls = 0
         self._images = []
         self._last_result = None
@@ -134,6 +153,7 @@ class CodePolicyTools(Toolkit):
             json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n",
             encoding="utf-8",
         )
+        self._after_python_cell(code, result, verdict)
         if verdict is not None:
             # Planners end on the finish payload; later cells are rejected.
             self._scheduler.cancel(close=True)

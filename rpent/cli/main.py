@@ -47,7 +47,13 @@ from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 
-from rpent.cli.policy import configure_policy, planner_policy, validate_policy_options
+from rpent.cli.policy import (
+    POLICY_MODES,
+    configure_policy,
+    is_code_policy,
+    planner_policy,
+    validate_policy_options,
+)
 from rpent.dashboard.events import (
     NullDashboardEventSink,
     RunStartedEvent,
@@ -177,9 +183,10 @@ def _build_argparser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--policy-mode",
-        choices=["tools", "code"],
+        choices=POLICY_MODES,
         default="tools",
-        help="Policy execution: direct tool calls or persistent Python cells.",
+        help="Policy execution: direct tool calls, persistent Python cells, "
+        "or stateless single-cell-per-turn Python execution.",
     )
     ap.add_argument(
         "--no-am",
@@ -441,6 +448,7 @@ def _start_continuation_session(
         dashboard_events=dashboard_events,
         no_images=args.no_images,
         interactive=args.tui,
+        stateless=args.policy_mode == "stateless",
     )
     session_message = _handoff_message(
         output_dir,
@@ -573,14 +581,19 @@ def main() -> int:
     if args.context_window is not None:
         if args.context_window < 1:
             parser.error("--context-window must be positive")
-        if args.planner != "api":
+        if args.planner != "api" and not (
+            args.planner == "codex" and args.policy_mode == "stateless"
+        ):
             parser.error(
-                "--context-window applies to the 'api' planner only; "
+                "--context-window applies to the 'api' planner only "
+                "(or 'codex' with --policy-mode stateless); "
                 f"{args.planner} uses its own context configuration instead"
             )
     if args.planner == "flash":
-        if args.policy_mode == "code":
-            parser.error("--policy-mode code cannot be used with --planner flash")
+        if is_code_policy(args.policy_mode):
+            parser.error(
+                f"--policy-mode {args.policy_mode} cannot be used with --planner flash"
+            )
         if args.explore:
             parser.error("Flash Mode is evaluation-only; remove --explore")
         if args.mcp_config is not None:
@@ -607,9 +620,11 @@ def main() -> int:
             parser.error(
                 "Human-interactive exploration requires a TTY for operator reset/verdict feedback"
             )
-    if args.policy_mode == "code":
+    if is_code_policy(args.policy_mode):
         if args.explore:
-            parser.error("--policy-mode code cannot be used with --explore")
+            parser.error(
+                f"--policy-mode {args.policy_mode} cannot be used with --explore"
+            )
         if args.memory_dir or args.memory_repo or args.memory_profile:
             logger.info(
                 "Code policy runs without task memory; memory options are unused."
@@ -696,6 +711,7 @@ def main() -> int:
         dashboard_events=dashboard_events,
         no_images=args.no_images,
         interactive=args.tui,
+        stateless=args.policy_mode == "stateless",
     )
     prompt_vars = {**prompt_vars, "output_dir": output_dir}
     prompt_bundle = robot_spec.prompts

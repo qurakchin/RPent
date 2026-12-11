@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from components.sim.libero.suites import LIBERO_SUITE_NAMES, resolve_libero_type
 from robots.libero.prompt_bundle import code_system_prompt, system_prompt, user_prompt
+from rpent.cli.policy import is_code_policy
 from rpent.components.models.backends import (
     WAM_BACKENDS,
     AMConfig,
@@ -396,7 +397,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     local_eval = (
         not explore
         and memory_profile == "local"
-        and getattr(args, "policy_mode", "tools") != "code"
+        and not is_code_policy(getattr(args, "policy_mode", "tools"))
     )
     if local_eval and wam is None:
         if planner == "flash":

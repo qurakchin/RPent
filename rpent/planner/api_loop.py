@@ -103,6 +103,9 @@ from rpent.planner.base import (
     execute_tool,
     run_planner_loop,
 )
+from rpent.planner.stateless.compaction import StatelessCompaction
+from rpent.planner.stateless.observation import ObservationCollector
+from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 from rpent.prompt.api import (
     API_COMPACTION_SUMMARY_PROMPT,
     API_PLANNER_INSTRUCTIONS,
@@ -138,6 +141,7 @@ class ApiAgentLoop(Planner):
         no_images: bool = False,
         timeout_s: float = 1200,
         interactive: bool = False,
+        stateless: bool = False,
     ) -> None:
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
@@ -153,6 +157,7 @@ class ApiAgentLoop(Planner):
         self.no_images = no_images
         self.timeout_s = timeout_s
         self.interactive = interactive
+        self.stateless = stateless
 
     def solve(
         self,
@@ -194,6 +199,21 @@ class ApiAgentLoop(Planner):
         max_turns: int,
         interaction: DashboardInteractionPort | None,
     ) -> PlannerResult:
+        stateless_compaction: StatelessCompaction | None = None
+        if self.stateless:
+            if not isinstance(toolkit, StatelessCodePolicyTools):
+                raise TypeError(
+                    "ApiAgentLoop(stateless=True) requires a "
+                    "StatelessCodePolicyTools toolkit"
+                )
+            collector = ObservationCollector(toolkit, no_images=self.no_images)
+            stateless_compaction = StatelessCompaction(
+                policy_tools=toolkit,
+                observation_collector=collector,
+                task_prompt=user_message,
+                system_prompt=system_prompt,
+                context_window=self.context_window,
+            )
         toolkit.set_tool_budget(max_turns)
         conversation_id = uuid4().hex
         try:
@@ -210,12 +230,26 @@ class ApiAgentLoop(Planner):
             dashboard_events=self.dashboard_events,
             no_images=self.no_images,
             capture=capture,
+            include_read_image=not self.stateless,
         )
         session = _Session(adapter, conversation_id, interactive=self.interactive)
+        compaction: AbstractCapability = (
+            stateless_compaction
+            if stateless_compaction is not None
+            else _build_compaction(
+                self.model,
+                max_tokens=self.max_tokens,
+                context_window=self.context_window,
+            )
+        )
         agent = Agent(
             capture if capture is not None else self.model,
             name="rpent_api",
-            system_prompt=(API_PLANNER_INSTRUCTIONS, system_prompt),
+            system_prompt=(
+                system_prompt
+                if self.stateless
+                else (API_PLANNER_INSTRUCTIONS, system_prompt)
+            ),
             output_type=adapter.output_types,
             toolsets=[adapter],
             # Accepted finish skips sibling tool calls in the same response.
@@ -223,16 +257,15 @@ class ApiAgentLoop(Planner):
             # Finish refusals consume tool budget too.
             retries={"output": max_turns},
             model_settings=_build_model_settings(
-                self.model, self.max_tokens, self.reasoning_effort
+                self.model,
+                self.max_tokens,
+                self.reasoning_effort,
+                parallel_tool_calls=not self.stateless,
             ),
             capabilities=[
                 # Enforce the tool-call budget before compaction can summarize.
                 session,
-                _build_compaction(
-                    self.model,
-                    max_tokens=self.max_tokens,
-                    context_window=self.context_window,
-                ),
+                compaction,
                 ReportContextUsage(
                     context_window=self.context_window,
                     tokenizer=_estimate_tokens,
@@ -285,9 +318,16 @@ class ApiAgentLoop(Planner):
                 run_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await _wait_for_cleanup(run_task)
+            if stateless_compaction is not None:
+                stateless_compaction.close()
             session.emit_usage()
+        finish_result = adapter.finish_result or (
+            toolkit.finish_result
+            if isinstance(toolkit, StatelessCodePolicyTools)
+            else None
+        )
         return PlannerResult(
-            finish_result=adapter.finish_result,
+            finish_result=finish_result,
             messages=adapter.messages,
             stats={
                 "total_input_tokens": session.usage.input_tokens,
@@ -303,9 +343,13 @@ class ApiAgentLoop(Planner):
 
 
 def _build_model_settings(
-    model: Model, max_tokens: int, reasoning_effort: str | None = None
+    model: Model,
+    max_tokens: int,
+    reasoning_effort: str | None = None,
+    *,
+    parallel_tool_calls: bool = True,
 ) -> ModelSettings:
-    """Enable parallel tool requests and preserve Anthropic prompt caching."""
+    """Configure tool-call parallelism and preserve Anthropic prompt caching."""
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
     from pydantic_ai.profiles.openai import OPENAI_REASONING_EFFORT_MAP
@@ -313,7 +357,7 @@ def _build_model_settings(
     if isinstance(model, AnthropicModel):
         return AnthropicModelSettings(
             max_tokens=max_tokens,
-            parallel_tool_calls=True,
+            parallel_tool_calls=parallel_tool_calls,
             anthropic_cache_instructions=True,
             anthropic_cache_tool_definitions=True,
             anthropic_cache_messages=True,
@@ -321,12 +365,12 @@ def _build_model_settings(
     if isinstance(model, OpenAIChatModel) and reasoning_effort is not None:
         return OpenAIChatModelSettings(
             max_tokens=max_tokens,
-            parallel_tool_calls=True,
+            parallel_tool_calls=parallel_tool_calls,
             openai_reasoning_effort=OPENAI_REASONING_EFFORT_MAP.get(
                 reasoning_effort, reasoning_effort
             ),
         )
-    return ModelSettings(max_tokens=max_tokens, parallel_tool_calls=True)
+    return ModelSettings(max_tokens=max_tokens, parallel_tool_calls=parallel_tool_calls)
 
 
 def _build_summary_model_settings(model: Model, max_tokens: int) -> ModelSettings:
@@ -541,6 +585,7 @@ class _HarnessToolkit(FunctionToolset):
         dashboard_events: DashboardEventSink,
         no_images: bool,
         capture: CapturingModel | None = None,
+        include_read_image: bool = True,
     ) -> None:
         super().__init__(id="rpent")
         self.toolkit = toolkit
@@ -553,7 +598,8 @@ class _HarnessToolkit(FunctionToolset):
         self.stopping = threading.Event()
         self.validators: dict[str, Draft202012Validator] = {}
         self.output_types: list[Any] = [str]
-        self.add_tool(Tool(self.read_image, takes_ctx=True, sequential=True))
+        if include_read_image:
+            self.add_tool(Tool(self.read_image, takes_ctx=True, sequential=True))
         for declaration in toolkit.list_tools():
             spec = {
                 "name": declaration.name,

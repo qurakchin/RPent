@@ -1,0 +1,595 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for stateless Codex planner config and ephemeral turn driver."""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import openai_codex
+import pytest
+from openai_codex import JsonRpcError, TransportClosedError
+
+import rpent.planner.stateless.codex_driver as codex_driver
+from rpent.dashboard.events import NullDashboardEventSink
+from rpent.planner.codex import CodexPlanner
+from rpent.planner.stateless.codex_driver import (
+    build_stateless_codex_config,
+    run_stateless_codex,
+)
+from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.tools import Toolkit, ToolResult, common
+from rpent.tools import tool as declare_tool
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-codex-png"
+SYSTEM_PROMPT = "You are a stateless Codex robot planner."
+TASK_PROMPT = "Stack the blue block."
+
+
+@dataclass
+class _FakeStepRecord:
+    step_idx: int
+    blob: dict[str, Any]
+    artifacts: tuple[str, ...] = ("cam_wrist.png",)
+
+    def to_blob(self) -> dict[str, Any]:
+        return dict(self.blob)
+
+
+class _FakeEnvState:
+    def __init__(self, *, include_image: bool = True) -> None:
+        self._records: list[_FakeStepRecord] = []
+        self._images: dict[tuple[int, str], bytes] = {}
+        self.push_observation({"step": 0, "arm": "idle"}, include_image)
+
+    def push_observation(
+        self, blob: dict[str, Any], include_image: bool = True
+    ) -> None:
+        step_idx = len(self._records)
+        artifacts = ("cam_wrist.png",) if include_image else ()
+        self._records.append(
+            _FakeStepRecord(step_idx=step_idx, blob=blob, artifacts=artifacts)
+        )
+        if include_image:
+            self._images[(step_idx, "cam_wrist.png")] = PNG_BYTES
+
+    def get_task(self) -> Any:
+        return None
+
+    def latest_record(self) -> _FakeStepRecord | None:
+        return self._records[-1] if self._records else None
+
+    def load_bytes(self, name: str, *, step: int) -> bytes:
+        key = (step, name)
+        if key not in self._images:
+            raise FileNotFoundError(name)
+        return self._images[key]
+
+
+class _FakeRobotToolkit(Toolkit):
+    def __init__(self, state: _FakeEnvState | None = None) -> None:
+        super().__init__(
+            dashboard_events=NullDashboardEventSink(),
+            memory=SimpleNamespace(),
+            state=state,
+        )
+
+    def _register_common_tools(self) -> None:
+        self.add_tool(common.CommonTools.finish.with_handler(self.finish))
+        observe_decl = declare_tool(name="observe", readonly=True)(self.observe)
+        self.add_tool(observe_decl.with_handler(self.observe))
+
+    def observe(self) -> ToolResult:
+        return ToolResult(data={"arm": "ready"})
+
+    def finish(self, status: str, summary: str) -> ToolResult:
+        return ToolResult(data={"_finish": True, "status": status, "summary": summary})
+
+
+class _FakeCodeSession:
+    def __init__(
+        self,
+        policy_tools: StatelessCodePolicyTools,
+        state: _FakeEnvState,
+    ) -> None:
+        self._policy_tools = policy_tools
+        self._state = state
+        self.cell = 0
+        self.namespace_epoch = 0
+
+    def execute(self, code: str, *, timeout_s: float) -> dict[str, Any]:
+        del timeout_s
+        self.cell += 1
+        stdout = ""
+        if "robo.observe()" in code:
+            self._policy_tools._dispatch("observe", {})
+            self._state.push_observation({"step": self.cell, "arm": "moved"})
+            stdout = f"observed step {self.cell}\n"
+        elif "robo.finish(" in code:
+            self._policy_tools._dispatch(
+                "finish", {"status": "success", "summary": "block stacked"}
+            )
+            stdout = "finished\n"
+        else:
+            stdout = f"cell {self.cell} ok\n"
+        return {
+            "cell": self.cell,
+            "namespace_epoch": self.namespace_epoch,
+            "stdout": stdout,
+            "stderr": "",
+            "exception": None,
+            "interrupted": False,
+            "timed_out": False,
+            "namespace_reset": False,
+        }
+
+    def cancel(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def resume(self) -> None:
+        return None
+
+
+def _make_stateless_toolkit(
+    tmp_path: Path, *, include_image: bool = True
+) -> tuple[StatelessCodePolicyTools, _FakeEnvState]:
+    state = _FakeEnvState(include_image=include_image)
+    robot = _FakeRobotToolkit(state=state)
+    policy_tools = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        include_images=include_image,
+    )
+    fake_session = _FakeCodeSession(policy_tools, state)
+    policy_tools._session = fake_session  # type: ignore[assignment]
+    return policy_tools, state
+
+
+class _FakeMcpServer:
+    instances: list[_FakeMcpServer] = []
+
+    def __init__(self, toolkit: Any) -> None:
+        self.toolkit = toolkit
+        self.started = False
+        self.stopped = False
+        self.instances.append(self)
+
+    def start(self) -> str:
+        self.started = True
+        return "http://127.0.0.1:0/mcp/"
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+class _ScriptedTurn:
+    def __init__(
+        self,
+        stream_factory: Callable[[], AsyncIterator[dict[str, Any]]],
+        *,
+        interrupt_error: Exception | None = None,
+    ) -> None:
+        self._stream_factory = stream_factory
+        self._interrupt_error = interrupt_error
+        self.interrupt_calls = 0
+
+    def stream(self) -> AsyncIterator[dict[str, Any]]:
+        return self._stream_factory()
+
+    async def interrupt(self) -> None:
+        self.interrupt_calls += 1
+        if self._interrupt_error is not None:
+            raise self._interrupt_error
+
+
+class _ScriptedThread:
+    def __init__(
+        self,
+        handler: Callable[[list[Any], dict[str, Any]], _ScriptedTurn],
+    ) -> None:
+        self._handler = handler
+        self.turns: list[tuple[list[Any], dict[str, Any], _ScriptedTurn]] = []
+
+    async def turn(self, inputs: list[Any], **options: Any) -> _ScriptedTurn:
+        scripted = self._handler(inputs, options)
+        self.turns.append((inputs, options, scripted))
+        return scripted
+
+
+class _ScriptedCodex:
+    instances: list[_ScriptedCodex] = []
+    turn_handler: Callable[[int, list[Any], dict[str, Any]], _ScriptedTurn]
+    thread_starts: list[dict[str, Any]] = []
+    turn_counter: int = 0
+
+    def __init__(self, config: Any) -> None:
+        self.config = config
+        self.closed = False
+        self.instances.append(self)
+
+    async def thread_start(self, **options: Any) -> _ScriptedThread:
+        self.thread_starts.append(options)
+
+        def _make_turn(inputs: list[Any], turn_opts: dict[str, Any]) -> _ScriptedTurn:
+            type(self).turn_counter += 1
+            return type(self).turn_handler(type(self).turn_counter, inputs, turn_opts)
+
+        return _ScriptedThread(_make_turn)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def _reset_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _FakeMcpServer.instances.clear()
+    _ScriptedCodex.instances.clear()
+    _ScriptedCodex.thread_starts.clear()
+    _ScriptedCodex.turn_counter = 0
+    monkeypatch.setattr("rpent.tools.toolkit.substitute", lambda value: value)
+    monkeypatch.setattr(codex_driver, "HttpMcpServer", _FakeMcpServer)
+    monkeypatch.setattr(codex_driver.openai_codex, "AsyncCodex", _ScriptedCodex)
+    monkeypatch.setattr(codex_driver, "_RETRY_BACKOFFS_S", (0.0, 0.0))
+
+
+def _token_usage_event(
+    *, inp: int, cached: int = 0, out: int = 10, reasoning: int = 0
+) -> dict[str, Any]:
+    return {
+        "method": "thread/tokenUsage/updated",
+        "payload": {
+            "token_usage": {
+                "total": {
+                    "input_tokens": inp,
+                    "cached_input_tokens": cached,
+                    "output_tokens": out,
+                    "reasoning_output_tokens": reasoning,
+                }
+            }
+        },
+    }
+
+
+def _mcp_python_completed_event(code: str) -> dict[str, Any]:
+    return {
+        "method": "item/completed",
+        "payload": {
+            "item": {
+                "type": "mcpToolCall",
+                "tool": "mcp__rpent__python",
+                "arguments": {"code": code},
+                "status": "completed",
+                "result": {"content": [{"type": "text", "text": "{}"}]},
+            }
+        },
+    }
+
+
+def _turn_completed_event(status: str = "completed") -> dict[str, Any]:
+    return {
+        "method": "turn/completed",
+        "payload": {"turn": {"status": status}},
+    }
+
+
+def test_build_stateless_codex_config_overrides(tmp_path: Path) -> None:
+    """Verify timeout scaling, MCP python restriction, disabled features, no catalog."""
+    cfg_short = build_stateless_codex_config(
+        mcp_url="http://127.0.0.1:9999/mcp/",
+        base_url="https://example.invalid/v1",
+        api_key="secret-key",
+        cwd=str(tmp_path),
+        code_timeout_s=30.0,
+    )
+    overrides_short = set(cfg_short.config_overrides)
+
+    # Minimum tool timeout is 180s when code_timeout_s + 60 < 180.
+    assert "mcp_servers.rpent.tool_timeout_sec=180" in overrides_short
+    assert 'mcp_servers.rpent.enabled_tools=["python"]' in overrides_short
+    assert 'mcp_servers.rpent.default_tools_approval_mode="approve"' in overrides_short
+    assert "mcp_servers.rpent.required=true" in overrides_short
+
+    # Disabled client-side features and host skill discovery.
+    assert "features.skip_host_skill_discovery=true" in overrides_short
+    for feature in (
+        "shell_tool",
+        "unified_exec",
+        "apps",
+        "plugins",
+        "multi_agent",
+        "hooks",
+        "browser_use",
+        "computer_use",
+        "image_generation",
+        "code_mode",
+        "skill_search",
+        "view_image",
+    ):
+        assert f"features.{feature}=false" in overrides_short
+    assert "tools.view_image=false" in overrides_short
+    assert 'web_search="disabled"' in overrides_short
+    assert "memories.use_memories=false" in overrides_short
+    assert "memories.generate_memories=false" in overrides_short
+
+    # No model_catalog_json pinning.
+    assert not any("model_catalog_json" in item for item in cfg_short.config_overrides)
+
+    # Larger code_timeout_s scales tool_timeout_sec as int(code_timeout_s) + 60.
+    cfg_long = build_stateless_codex_config(
+        mcp_url="http://127.0.0.1:9999/mcp/",
+        base_url=None,
+        api_key=None,
+        cwd=str(tmp_path),
+        code_timeout_s=240.0,
+    )
+    assert "mcp_servers.rpent.tool_timeout_sec=300" in cfg_long.config_overrides
+
+
+def test_codex_stateless_ephemeral_threads_images_interrupt_and_usage(
+    tmp_path: Path,
+) -> None:
+    """Verify ephemeral thread_start, Text+Image inputs, interrupt, finish & usage."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=True)
+    recorded_inputs: list[list[Any]] = []
+    recorded_turns: list[_ScriptedTurn] = []
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_opts
+        recorded_inputs.append(list(inputs))
+        if turn_num == 1:
+            code = "robo.observe()"
+
+            async def stream_turn_1() -> AsyncIterator[dict[str, Any]]:
+                policy_tools.execute_tool("python", {"code": code})
+                yield _token_usage_event(inp=100, cached=20, out=15, reasoning=5)
+                yield _mcp_python_completed_event(code)
+                yield _turn_completed_event("interrupted")
+
+            turn = _ScriptedTurn(stream_turn_1)
+        else:
+            code = "robo.finish(status='success', summary='done')"
+
+            async def stream_turn_2() -> AsyncIterator[dict[str, Any]]:
+                policy_tools.execute_tool("python", {"code": code})
+                yield _token_usage_event(inp=140, cached=30, out=25, reasoning=7)
+                yield _mcp_python_completed_event(code)
+                yield _turn_completed_event("completed")
+
+            # Also verify "no active turn to interrupt" JsonRpcError is ignored.
+            turn = _ScriptedTurn(
+                stream_turn_2,
+                interrupt_error=JsonRpcError(-32600, "no active turn to interrupt"),
+            )
+        recorded_turns.append(turn)
+        return turn
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=False,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=5,
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.error is None
+    assert result.finish_result == {
+        "_finish": True,
+        "status": "success",
+        "summary": "block stacked",
+    }
+
+    # Every turn opens an ephemeral thread with separated base_instructions.
+    assert len(_ScriptedCodex.thread_starts) == 2
+    for opts in _ScriptedCodex.thread_starts:
+        assert opts["ephemeral"] is True
+        assert opts["base_instructions"] == SYSTEM_PROMPT
+        assert opts["developer_instructions"] == ""
+
+    # Each turn receives TextInput + base64 PNG ImageInput.
+    expected_url = (
+        f"data:image/png;base64,{base64.b64encode(PNG_BYTES).decode('ascii')}"
+    )
+    for turn_inputs in recorded_inputs:
+        assert len(turn_inputs) == 2
+        assert isinstance(turn_inputs[0], openai_codex.TextInput)
+        assert isinstance(turn_inputs[1], openai_codex.ImageInput)
+        assert turn_inputs[1].url == expected_url
+
+    # Turn 2 prompt includes Turn 1's execution history.
+    assert "## Execution History" in recorded_inputs[1][0].text
+    assert "robo.observe()" in recorded_inputs[1][0].text
+    assert "observed step 1" in recorded_inputs[1][0].text
+
+    # interrupt() called once per python mcpToolCall completion.
+    assert [t.interrupt_calls for t in recorded_turns] == [1, 1]
+
+    # Cumulative token usage summed across ephemeral threads.
+    assert result.stats["usage_observed"] is True
+    assert result.stats["total_input_tokens"] == 240
+    assert result.stats["total_cached_input_tokens"] == 50
+    assert result.stats["total_output_tokens"] == 40
+    assert result.stats["total_reasoning_output_tokens"] == 12
+    assert result.stats["turns_used"] == 2
+
+
+def test_codex_stateless_no_images_omits_image_inputs(tmp_path: Path) -> None:
+    """When no_images=True, turn_inputs contains only TextInput."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=True)
+    recorded_inputs: list[list[Any]] = []
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, turn_opts
+        recorded_inputs.append(list(inputs))
+        code = "robo.finish(status='success', summary='done')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "completed"
+    assert len(recorded_inputs) == 1
+    assert len(recorded_inputs[0]) == 1
+    assert isinstance(recorded_inputs[0][0], openai_codex.TextInput)
+
+
+def test_codex_stateless_transient_pre_cell_error_retries_and_recreates_codex(
+    tmp_path: Path,
+) -> None:
+    """Transient TransportClosedError with cells_in_turn==0 retries up to 2 times."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del inputs, turn_opts
+        if turn_num <= 2:
+
+            async def fail_stream() -> AsyncIterator[dict[str, Any]]:
+                raise TransportClosedError(f"transport dropped #{turn_num}")
+                yield {}  # pragma: no cover
+
+            return _ScriptedTurn(fail_stream)
+
+        code = "robo.finish(status='success', summary='recovered')"
+
+        async def ok_stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _token_usage_event(inp=50, out=10)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(ok_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.error is None
+    assert result.finish_result is not None
+    # Two failed attempts closed & recreated AsyncCodex, third succeeded.
+    assert len(_ScriptedCodex.instances) == 3
+    assert _ScriptedCodex.instances[0].closed is True
+    assert _ScriptedCodex.instances[1].closed is True
+    assert _ScriptedCodex.instances[2].closed is True
+    assert result.stats["turns_used"] == 1
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_no_code_notes_and_retry_limit(
+    tmp_path: Path,
+) -> None:
+    """No-code assistant text is recorded in HistoryStore and stops at retry limit."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    seen_prompts: list[str] = []
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_opts
+        seen_prompts.append(inputs[0].text)
+
+        async def plain_text_stream() -> AsyncIterator[dict[str, Any]]:
+            yield {
+                "method": "item/completed",
+                "payload": {
+                    "item": {
+                        "type": "agentMessage",
+                        "text": f"planning step {turn_num} without python",
+                    }
+                },
+            }
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(plain_text_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=10,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+        max_no_code_retries=2,
+    )
+
+    # max_no_code_retries=2 -> stops on the 3rd consecutive no-code turn.
+    assert result.stop_reason == "completed"
+    assert result.finish_result is None
+    assert len(seen_prompts) == 3
+    assert "### Turn 1 — Assistant Note" in seen_prompts[1]
+    assert "planning step 1 without python" in seen_prompts[1]
+    assert "### Turn 2 — Assistant Note" in seen_prompts[2]
+    assert "planning step 2 without python" in seen_prompts[2]
