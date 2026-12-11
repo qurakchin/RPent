@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -23,6 +24,12 @@ from rpent.prompt.utils import PromptNode
 
 FULL_FEEDBACK_LAYOUT = "full_feedback.history_first.v1"
 FEEDBACK_POLICY = "structured_no_process_logs.v1"
+
+PYTHON_TOOL_FORMAT_GUIDANCE = """
+Tool call formatting rules:
+- Always respond with a single tool call to `python` with JSON arguments `{"code": "..."}`; do not reply with plain text or markdown code fences instead of calling the tool.
+- Pass valid, self-contained Python source in the `code` string field with no extra keys and no surrounding ```python ... ``` fences.
+""".strip()
 
 TURN_MODEL = f"""
 You operate in a stateless turn loop using the `{FULL_FEEDBACK_LAYOUT}` input
@@ -88,6 +95,11 @@ Call `robo.finish(...)` inside Python when the task is complete or when you
 determine that no further progress can be made. A successful `robo.finish(...)`
 call immediately terminates the cell and the episode, so subsequent lines in
 that cell do not run.
+
+Do not call `robo.finish(status="stuck")` prematurely after a single failed
+grasp, transient primitive error, or recoverable misalignment; attempt
+reasonable recovery strategies and inspect updated observations while cell
+budget remains.
 """
 
 WORKSPACE_AND_LIMITS = """
@@ -98,8 +110,11 @@ directory, and interact with the robot exclusively through `robo`.
 
 Each cell is bounded by both a wall-clock timeout and a per-cell primitive call
 budget (`timeout_s` and `max_act_calls`), which reset for every cell. The
-task-level cell budget (`max_cells`) does not reset across turns. Keep loops
-bounded and avoid busy-waiting or unbounded retries.
+task-level cell budget (`max_cells`) does not reset across turns. Cumulative
+`actions_executed` across prior turns exceeding per-cell `max_act_calls` does
+NOT mean the task budget is exhausted—`max_act_calls` resets at the start of
+every new cell, whereas `task_cells_remaining` tracks the remaining task-level
+cell budget. Keep loops bounded and avoid busy-waiting or unbounded retries.
 """
 
 
@@ -142,3 +157,25 @@ def system_prompt(
         "Completion and verification": COMPLETION_AND_SCORING,
         "Workspace and execution limits": _format_execution_limits(execution_limits),
     }
+
+
+def adapt_stateless_system_prompt(
+    text: str,
+    *,
+    transport: str = "api",
+    python_tool_format: bool = False,
+) -> str:
+    """Adapt the shared stateless system prompt for a specific planner transport."""
+    adapted = text
+    if transport == "codex":
+        adapted = re.sub(
+            r"(?<!tools\.mcp__rpent__)\bpython\(code\b",
+            "tools.mcp__rpent__python(code",
+            adapted,
+        )
+    if python_tool_format and PYTHON_TOOL_FORMAT_GUIDANCE not in adapted:
+        guidance = PYTHON_TOOL_FORMAT_GUIDANCE
+        if transport == "codex":
+            guidance = guidance.replace("`python`", "`tools.mcp__rpent__python`")
+        adapted = adapted.rstrip() + "\n\n" + guidance + "\n"
+    return adapted

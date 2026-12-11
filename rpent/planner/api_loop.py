@@ -116,7 +116,9 @@ from rpent.planner.model_settings import (
     ModelRequestOverrides,
     build_model_settings,
     should_omit_reasoning_effort,
+    validate_reasoning_overrides,
 )
+from rpent.planner.stateless.artifacts import StatelessArtifacts, build_stop_info
 from rpent.planner.stateless.compaction import StatelessCompaction
 from rpent.planner.stateless.history import DEFAULT_MAX_INPUT_TOKENS
 from rpent.planner.stateless.observation import ObservationCollector
@@ -127,8 +129,6 @@ from rpent.planner.stateless.retry import (
     RetryBudget,
     RetryStats,
     WallBudgetExhaustedError,
-    is_transient_exception,
-    wait_with_stop,
 )
 from rpent.prompt.api import (
     API_COMPACTION_SUMMARY_PROMPT,
@@ -211,17 +211,11 @@ class ApiAgentLoop(Planner):
         """Run a conversation and return its transcript for RPent to save."""
         if max_turns < 1:
             raise ValueError("max_turns must be positive")
-        if self.stateless and (
-            input_queue is not None or dashboard_interaction is not None
-        ):
-            raise ValueError(
-                "--policy-mode stateless does not support interactive "
-                "input_queue or dashboard_interaction"
-            )
         if input_queue is not None:
             raise ValueError("api does not use RPent's terminal input queue")
         if self.interactive and dashboard_interaction is not None:
             raise ValueError("clai and Dashboard cannot run together")
+        validate_reasoning_overrides(self.reasoning_effort, self.model_overrides)
         try:
             return run_planner_loop(
                 self._solve(
@@ -249,33 +243,28 @@ class ApiAgentLoop(Planner):
             self.reasoning_effort, self.model_overrides
         )
         effective_reasoning_effort = None if omit_reasoning else self.reasoning_effort
-        if (
-            self.model_overrides is not None
-            and isinstance(self.model_overrides.extra_body, dict)
-            and "reasoning_effort" in self.model_overrides.extra_body
-        ):
-            eb_effort = self.model_overrides.extra_body["reasoning_effort"]
-            if effective_reasoning_effort is None:
-                raise ValueError(
-                    "conflicting reasoning_effort configuration: "
-                    "reasoning_effort is omitted, "
-                    f"while model_overrides sets extra_body.reasoning_effort={eb_effort!r}"
-                )
-            if eb_effort != effective_reasoning_effort:
-                raise ValueError(
-                    "conflicting reasoning_effort configuration: "
-                    f"reasoning_effort resolves to {effective_reasoning_effort!r}, "
-                    f"while model_overrides sets extra_body.reasoning_effort={eb_effort!r}"
-                )
 
         stateless_compaction: StatelessCompaction | None = None
         stateless_policy_tools: StatelessCodePolicyTools | None = None
+        stateless_artifacts: StatelessArtifacts | None = None
+        stateless_output_dir: Path | None = None
         effective_context_window = self.context_window
         if self.stateless:
             if not isinstance(toolkit, StatelessCodePolicyTools):
                 raise TypeError(
                     "ApiAgentLoop(stateless=True) requires a "
                     "StatelessCodePolicyTools toolkit"
+                )
+            if (
+                self.model_overrides is not None
+                and self.model_overrides.tool_choice == "auto"
+            ):
+                from rpent.prompt.stateless_code import adapt_stateless_system_prompt
+
+                system_prompt = adapt_stateless_system_prompt(
+                    system_prompt,
+                    transport="api",
+                    python_tool_format=True,
                 )
             stateless_policy_tools = toolkit
             effective_context_window = (
@@ -286,27 +275,11 @@ class ApiAgentLoop(Planner):
             toolkit_output_dir = getattr(toolkit, "output_dir", None) or getattr(
                 toolkit, "_output_dir", None
             )
-            stateless_output_dir: Path | None = None
             if toolkit_output_dir is not None:
                 out_path = Path(toolkit_output_dir)
                 stateless_output_dir = (
                     out_path.parent if out_path.name == "code_policy" else out_path
                 )
-            collector = ObservationCollector(
-                toolkit,
-                no_images=self.no_images,
-                policy_tools=stateless_policy_tools,
-            )
-            stateless_compaction = StatelessCompaction(
-                policy_tools=stateless_policy_tools,
-                observation_collector=collector,
-                task_prompt=user_message,
-                system_prompt=system_prompt,
-                context_window=effective_context_window,
-                max_turns=max_turns,
-                model_overrides=self.model_overrides,
-                output_dir=stateless_output_dir,
-            )
         toolkit.set_tool_budget(max_turns)
         conversation_id = uuid4().hex
         try:
@@ -329,6 +302,9 @@ class ApiAgentLoop(Planner):
         retry_budget: RetryBudget | None = None
         retrying_model: _StatelessTimeoutModel | None = None
         if self.stateless:
+            assert stateless_policy_tools is not None
+            stateless_artifacts = StatelessArtifacts(stateless_output_dir)
+            stateless_artifacts.save_system_prompt(system_prompt)
             retry_budget = RetryBudget(
                 turn_timeout_s=self.turn_timeout_s,
                 wall_timeout_s=None if self.interactive else self.timeout_s,
@@ -340,15 +316,29 @@ class ApiAgentLoop(Planner):
                 capture if capture is not None else self.model,
                 budget=retry_budget,
             )
+            collector = ObservationCollector(
+                toolkit,
+                no_images=self.no_images,
+                policy_tools=stateless_policy_tools,
+            )
+            stateless_compaction = StatelessCompaction(
+                policy_tools=stateless_policy_tools,
+                observation_collector=collector,
+                task_prompt=user_message,
+                system_prompt=system_prompt,
+                context_window=effective_context_window,
+                max_turns=max_turns,
+                model_overrides=self.model_overrides,
+                output_dir=stateless_output_dir,
+                retry_budget=retry_budget,
+                retry_stats=retry_stats,
+                artifacts=stateless_artifacts,
+            )
         request_limit = max(max_turns * 6 + 10, 20) if self.stateless else None
         session = _Session(
             adapter,
             conversation_id,
             interactive=self.interactive,
-            stateless_compaction=stateless_compaction,
-            stateless_policy_tools=stateless_policy_tools,
-            retry_budget=retry_budget,
-            retry_stats=retry_stats,
             request_limit=request_limit,
         )
         compaction: AbstractCapability = (
@@ -396,7 +386,11 @@ class ApiAgentLoop(Planner):
             # Accepted finish skips sibling tool calls in the same response.
             end_strategy="early",
             # Finish refusals consume tool budget too.
-            retries={"output": max_turns},
+            retries=(
+                {"output": max_turns, "tools": max(max_turns * 4, 20)}
+                if self.stateless
+                else {"output": max_turns}
+            ),
             model_settings=_build_model_settings(
                 self.model,
                 self.max_tokens,
@@ -439,7 +433,15 @@ class ApiAgentLoop(Planner):
                 session.stop_reason = "tool_limit"
             logger.info("%s", exc)
         except WallBudgetExhaustedError as exc:
-            session.stop_reason = "timeout"
+            reason = (
+                "retry_wall_budget_exhausted"
+                if exc.retry_blocked
+                else "wall_budget_exhausted"
+            )
+            session.stop_reason = reason
+            session.stop_info = build_stop_info(
+                reason=reason, category="timeout", detail=exc.detail
+            )
             if exc.detail not in session.diagnostics:
                 session.diagnostics.append(exc.detail)
             logger.warning("%s", exc.detail)
@@ -457,10 +459,18 @@ class ApiAgentLoop(Planner):
             if stateless_compaction is not None:
                 stateless_compaction.close()
             session.emit_usage()
-        finish_result = adapter.finish_result or (
-            toolkit.finish_result
-            if isinstance(toolkit, StatelessCodePolicyTools)
-            else None
+        finish_result = (
+            adapter.finish_result
+            or (
+                toolkit.finish_result
+                if isinstance(toolkit, StatelessCodePolicyTools)
+                else None
+            )
+            or (
+                stateless_compaction.native_finish_result
+                if stateless_compaction is not None
+                else None
+            )
         )
         usage_details = getattr(session.usage, "details", None) or {}
         reasoning_output_tokens = int(
@@ -475,10 +485,73 @@ class ApiAgentLoop(Planner):
             int(getattr(session.usage, "requests", 0) or 0),
             retrying_model.requests if retrying_model is not None else 0,
         )
-        return PlannerResult(
-            finish_result=finish_result,
-            messages=adapter.messages,
-            stats={
+        stop_reason = session.stop_reason
+        stop_info = session.stop_info
+        if stateless_compaction is not None:
+            if (
+                stop_reason
+                not in {"planner_error", "response_truncated", "timeout", "cancelled"}
+                and stateless_compaction.terminal_stop_reason is not None
+            ):
+                stop_reason = stateless_compaction.terminal_stop_reason
+                stop_info = stateless_compaction.terminal_stop_info or build_stop_info(
+                    reason=stop_reason
+                )
+                if (
+                    stop_reason
+                    in {
+                        "wall_budget_exhausted",
+                        "retry_wall_budget_exhausted",
+                        "token_window_exceeded",
+                        "host_error",
+                    }
+                    and stop_info.get("detail")
+                    and not session.diagnostics
+                ):
+                    session.diagnostics.append(str(stop_info["detail"]))
+            elif stop_info is None:
+                stop_info = build_stop_info(
+                    reason=stop_reason,
+                    detail="; ".join(session.diagnostics) or None,
+                )
+
+        error_text = (
+            None
+            if stop_reason == "model_output"
+            else ("; ".join(session.diagnostics) or None)
+        )
+        if stateless_compaction is not None:
+            history_records = stateless_compaction.history.records
+            stats: dict[str, Any] = {
+                "total_input_tokens": session.usage.input_tokens,
+                "total_output_tokens": session.usage.output_tokens,
+                "total_cached_input_tokens": session.usage.cache_read_tokens,
+                "turns_used": stateless_compaction.turn,
+                "cells_executed": len(history_records),
+                "tool_calls": sum(len(r.calls) for r in history_records),
+                "retries_used": retry_stats.retries_used,
+                "capacity_fast_retries": retry_stats.capacity_fast_retries,
+                "requests": requests_count,
+                "reasoning_output_tokens": reasoning_output_tokens,
+            }
+            if stateless_artifacts is not None:
+                stateless_artifacts.save_report(
+                    {
+                        "stop_reason": stop_reason,
+                        "stop_info": stop_info,
+                        "finish_result": finish_result,
+                        "error": error_text,
+                        "elapsed_s": round(time.monotonic() - started, 4),
+                        "stats": stats,
+                        "retry_attempts": list(retry_stats.attempts),
+                        "abnormal_finish_reasons": [
+                            {"turn": turn, "finish_reason": reason}
+                            for turn, reason in stateless_compaction.abnormal_finish_reasons
+                        ],
+                    }
+                )
+        else:
+            stats = {
                 "total_input_tokens": session.usage.input_tokens,
                 "total_output_tokens": session.usage.output_tokens,
                 "total_cached_input_tokens": session.usage.cache_read_tokens,
@@ -487,10 +560,15 @@ class ApiAgentLoop(Planner):
                 "retries_used": retry_stats.retries_used,
                 "requests": requests_count,
                 "reasoning_output_tokens": reasoning_output_tokens,
-            },
-            error="; ".join(session.diagnostics) or None,
-            stop_reason=session.stop_reason,
-            stop_info=session.stop_info,
+            }
+
+        return PlannerResult(
+            finish_result=finish_result,
+            messages=adapter.messages,
+            stats=stats,
+            error=error_text,
+            stop_reason=stop_reason,
+            stop_info=stop_info,
         )
 
 
@@ -503,15 +581,13 @@ def _build_model_settings(
     overrides: ModelRequestOverrides | None = None,
 ) -> ModelSettings:
     """Configure tool-call parallelism, overrides, and Anthropic prompt caching."""
-    settings = build_model_settings(
+    return build_model_settings(
         model,
         max_tokens,
         reasoning_effort,
         overrides=overrides,
+        default_parallel_tool_calls=parallel_tool_calls,
     )
-    if overrides is None or overrides.parallel_tool_calls is None:
-        settings["parallel_tool_calls"] = parallel_tool_calls
-    return settings
 
 
 class _StatelessTimeoutModel(WrapperModel):
@@ -1012,10 +1088,6 @@ class _Session(AbstractCapability):
         conversation_id: str,
         *,
         interactive: bool = False,
-        stateless_compaction: StatelessCompaction | None = None,
-        stateless_policy_tools: StatelessCodePolicyTools | None = None,
-        retry_budget: RetryBudget | None = None,
-        retry_stats: RetryStats | None = None,
         request_limit: int | None = None,
     ) -> None:
         self.toolkit = toolkit
@@ -1023,10 +1095,6 @@ class _Session(AbstractCapability):
         self.limits = UsageLimits(request_limit=request_limit)
         self.usage = RunUsage()
         self.interactive = interactive
-        self._stateless_compaction = stateless_compaction
-        self._stateless_policy_tools = stateless_policy_tools
-        self._retry_budget = retry_budget
-        self._retry_stats = retry_stats
         self.diagnostics: list[str] = []
         self.stop_info: dict[str, Any] | None = None
         self.stop_reason = "stopped"
@@ -1096,7 +1164,11 @@ class _Session(AbstractCapability):
             raise
         except WallBudgetExhaustedError as exc:
             if not self._closing:
-                self.stop_reason = "timeout"
+                self.stop_reason = (
+                    "retry_wall_budget_exhausted"
+                    if exc.retry_blocked
+                    else "wall_budget_exhausted"
+                )
             if exc.detail not in self.diagnostics:
                 self.diagnostics.append(exc.detail)
             raise
@@ -1319,13 +1391,10 @@ class _Session(AbstractCapability):
 
     async def _run_conversation(self, agent: _ConversationAgent, prompt: str) -> None:
         """Run the SDK, then wait for Dashboard follow-ups in the same conversation."""
-        turn_retries = 0
-        last_failed_turn: int | None = None
         while True:
             self.cancellation = CancellationToken()
             self.run_done.clear()
             self.completions = 1
-            retrying_transient = False
             try:
                 await agent.run(
                     prompt,
@@ -1336,71 +1405,6 @@ class _Session(AbstractCapability):
             except RunCancelled:
                 if not self._closing:
                     self.stop_reason = "cancelled"
-            except Exception as exc:
-                if (
-                    self._retry_budget is not None
-                    and self._stateless_compaction is not None
-                    and self._stateless_policy_tools is not None
-                    and not self._closing
-                    and self._stateless_policy_tools.cells_in_turn == 0
-                    and is_transient_exception(exc)
-                ):
-                    current_turn = self._stateless_compaction.turn
-                    if current_turn != last_failed_turn:
-                        turn_retries = 0
-                        last_failed_turn = current_turn
-                    err_text = f"{type(exc).__name__}: {exc}"
-                    attempt_record: dict[str, Any] = {
-                        "turn": current_turn,
-                        "attempt": turn_retries + 1,
-                        "status": "error",
-                        "retryable": True,
-                        "error": err_text,
-                    }
-                    if self._retry_stats is not None:
-                        self._retry_stats.attempts.append(attempt_record)
-                    if turn_retries < self._retry_budget.max_retries:
-                        backoff_s = self._retry_budget.compute_backoff_s(turn_retries)
-                        wall_detail = self._retry_budget.check_retry_wall_budget(
-                            backoff_s, turn=current_turn
-                        )
-                        if wall_detail is not None:
-                            self.stop_reason = "timeout"
-                            self.stop_info = None
-                            self.diagnostics.clear()
-                            self.diagnostics.append(wall_detail)
-                            logger.warning(
-                                "Stateless turn %d stopping cleanly: %s",
-                                current_turn,
-                                wall_detail,
-                            )
-                            return
-                        turn_retries += 1
-                        if self._retry_stats is not None:
-                            self._retry_stats.retries_used += 1
-                        attempt_record["backoff_s"] = round(backoff_s, 3)
-                        logger.warning(
-                            "Stateless turn %d transient failure (%s); "
-                            "retrying in %.1fs (%d/%d retries)",
-                            current_turn,
-                            err_text,
-                            backoff_s,
-                            turn_retries,
-                            self._retry_budget.max_retries,
-                        )
-                        self._stateless_compaction.prepare_transient_retry()
-                        retrying_transient = True
-                        if await wait_with_stop(
-                            backoff_s, self._retry_budget.stop_event
-                        ):
-                            if not self._closing:
-                                self.stop_reason = "cancelled"
-                            return
-                    else:
-                        attempt_record["exhausted"] = True
-                        raise
-                else:
-                    raise
             finally:
                 self.cancellation = None
                 self.run_done.set()
@@ -1408,8 +1412,6 @@ class _Session(AbstractCapability):
                     for pending in self.enqueued.values():
                         self.control.message_discarded(pending.message_id)
                 self.enqueued.clear()
-            if retrying_transient:
-                continue
             if (
                 self._closing
                 or self.toolkit.finish_result is not None

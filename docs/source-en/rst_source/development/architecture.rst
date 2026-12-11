@@ -41,7 +41,9 @@ different robots.
    * - Component
      - Responsibility
    * - Planner
-     - Select tools, manage model interaction, and return ``PlannerResult``. The ``api`` backend uses the native Pydantic AI loop and Harness tiered context compaction; ``claude_code`` and ``codex`` use their respective SDKs, and ``gemini_cli`` and ``opencode`` share the ACP driver in ``rpent/planner/utils/acp.py``. LIBERO Flash executes stored plans.
+     - Select tools, manage model interaction, and return ``PlannerResult``. The ``api`` backend uses the native Pydantic AI loop with Harness tiered context compaction (or the 4-hook ``StatelessCompaction`` capability under ``--policy-mode stateless``); ``claude_code`` and ``codex`` use their respective SDKs (with ``codex`` using the Submit-then-Execute ``codex_driver.py`` under ``--policy-mode stateless``), and ``gemini_cli`` and ``opencode`` share the ACP driver in ``rpent/planner/utils/acp.py``. LIBERO Flash executes stored plans.
+   * - Code policy
+     - Provide policy-mode predicates (``POLICY_MODES``, ``is_code_policy()``) and sandboxed Python cell execution (``CodeSession``, ``CodePolicyTools``) in ``rpent/code_policy/``. Shared stateless planner helpers (``history``, ``observation``, ``policy_tools``, ``retry``, ``artifacts``) live in ``rpent/planner/stateless/``.
    * - Toolkit
      - Define schemas, dispatch calls, record state, and expose results as ``ToolResult`` for the planner.
    * - Environment service
@@ -84,11 +86,14 @@ a source checkout builds isolated environments for ``robots/`` and
 .. code-block:: text
 
    rpent/            # Core: contracts, scheduling, model bases
+     code_policy/    # Policy-mode predicates (is_code_policy) and sandboxed CodeSession runtime
      components/     # Core contracts for services used by robot packages
        env/          # Environment contracts, client, facade, action spec
        models/       # Model contracts, client, facade, backends, platforms
      cli/            # CLI, Dashboard launcher, memory and install commands
-     planner/        # Model backends and Planner base class
+     planner/        # Model backends, request overrides, and Planner base class
+       stateless/    # Stateless PyRUA: StatelessCompaction (4-hook), codex_driver.py (Submit-then-Execute),
+                     # and shared history, observation, policy_tools, retry, and artifacts modules
      prompt/         # Shared prompt construction
      session/        # Session and task lifecycle
      dashboard/      # Web UI and event delivery

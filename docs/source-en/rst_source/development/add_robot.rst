@@ -412,6 +412,12 @@ Variables merge in three steps (later keys override earlier ones):
 
 Undefined placeholders raise ``KeyError`` instead of rendering an empty string.
 
+When ``policy_mode`` is ``"code"`` or ``"stateless"``, ``PromptBundle.render``
+uses the corresponding code-policy base prompt (selecting the stateless base
+prompt under ``"stateless"``) and automatically reuses
+``PromptBundle.code_system`` as the ``Robot operating knowledge`` section in
+both modes.
+
 .. dropdown:: Shared Workflow Sections and Keyword Arguments
 
    ``rpent/prompt/workflow.py`` defines seven sections in order, each paired
@@ -704,9 +710,17 @@ the robot package.
 Add PyRUA Support (Optional)
 ----------------------------
 
-The robot's existing tools work with ``--policy-mode code``. Set
-``PromptBundle.code_system`` to give the planner robot-specific instructions
-in PyRUA Mode.
+The robot's existing tools work with both ``--policy-mode code`` and
+``--policy-mode stateless``. Set ``PromptBundle.code_system`` to give the
+planner robot-specific operating knowledge; ``PromptBundle.render`` reuses
+``code_system`` automatically in both ``code`` and ``stateless`` modes.
+
+When robot hooks (such as ``_parse_config`` or ``_init_runtime``) need to check
+whether a run uses a code policy, call
+``rpent.code_policy.is_code_policy(policy_mode)`` instead of comparing
+``policy_mode == "code"`` so both ``code`` and ``stateless`` modes are handled
+consistently (see ``robots/libero/robot_spec.py`` and
+``robots/robocasa/robot_spec.py``).
 
 Separately, add support for ``--no-am`` if the robot can execute control
 commands and return observations without an action model.

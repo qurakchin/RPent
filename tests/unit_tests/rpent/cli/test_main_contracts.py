@@ -622,7 +622,7 @@ def test_run_cli_rejects_base_url_for_the_backends_that_ignore_it(
         (["--planner", "api", "--context-window", "0"], "must be positive"),
         (
             ["--planner", "codex", "--context-window", "32768"],
-            "applies to the 'api' planner only",
+            "is only supported for the 'api' planner or for 'codex' with --policy-mode stateless",
         ),
     ],
 )

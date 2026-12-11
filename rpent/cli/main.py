@@ -201,13 +201,15 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--code-timeout-s",
         type=float,
         default=120.0,
-        help="Wall-clock limit for each Python cell in code or stateless policy mode.",
+        help="Wall-clock limit in seconds for each Python cell in code or stateless "
+        "policy mode (default: 120; 600 with --policy-mode stateless).",
     )
     ap.add_argument(
         "--code-max-calls",
         type=int,
         default=100,
-        help="Maximum robot tool calls per Python cell in code or stateless policy mode.",
+        help="Maximum robot tool calls per Python cell in code or stateless policy "
+        "mode (default: 100; 32 with --policy-mode stateless).",
     )
     ap.add_argument(
         "--model",
@@ -231,7 +233,8 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--max-turns",
         type=int,
         default=100,
-        help="RPent tool-call budget for the whole task; follow-up input does not reset it.",
+        help="RPent tool-call budget for the whole task; follow-up input does not "
+        "reset it (default: 100; 120 with --policy-mode stateless).",
     )
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument(
@@ -239,7 +242,9 @@ def _build_argparser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Context window override in tokens (api or stateless codex planner). "
-        "Use when the model registry is missing or inaccurate for your endpoint.",
+        "Use when the model registry is missing or inaccurate for your endpoint. "
+        "With --policy-mode stateless, history budget is estimated via "
+        "UTF-8 bytes // 3 and defaults to 300000.",
     )
     ap.add_argument(
         "--reasoning-effort",
@@ -247,8 +252,9 @@ def _build_argparser() -> argparse.ArgumentParser:
         default="none",
         help="Planner reasoning effort; supported levels depend on the backend and model. "
         "Gemini CLI supports up to high. For Gemini CLI and OpenCode, none keeps the CLI configuration. Higher effort may improve "
-        "task success rate but increases runtime. Defaults to high for api "
-        "and none for CLI/SDK planners.",
+        "task success rate but increases runtime. Defaults to high for api, "
+        "high for --policy-mode stateless (both api and codex), and none for "
+        "other CLI/SDK planners.",
     )
     ap.add_argument(
         "--model-settings",
@@ -256,7 +262,8 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Request-parameter overrides for the 'api' planner as a JSON object "
         "or @path/to/file.json (supports parallel_tool_calls, temperature, "
         "top_p, presence_penalty, seed, extra_body, omit_reasoning_effort, "
-        "and tool_choice).",
+        "and tool_choice; tool_choice is only allowed with --policy-mode "
+        "stateless and only accepts 'auto').",
     )
     ap.add_argument(
         "--no-images",
@@ -280,7 +287,8 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--codex-sandbox",
         choices=CODEX_SANDBOX_CHOICES,
         default="full-access",
-        help="Shell sandbox for the Codex planner. Ignored by other planners.",
+        help="Shell sandbox for the Codex planner (default: full-access; "
+        "read-only with --policy-mode stateless). Ignored by other planners.",
     )
     ap.add_argument(
         "--claude-code-max-budget-usd",
@@ -464,9 +472,6 @@ def _start_continuation_session(
         interactive=args.tui,
         stateless=args.policy_mode == "stateless",
         model_overrides=model_overrides,
-        code_timeout_s=args.code_timeout_s,
-        code_max_calls=args.code_max_calls,
-        max_turns=args.max_turns,
     )
     session_message = _handoff_message(
         output_dir,
@@ -592,7 +597,7 @@ def main() -> int:
             )
         if sys.stdin is None or not sys.stdin.isatty():
             parser.error("This robot requires a TTY for operator confirmation.")
-    native_cli = args.tui and args.planner == "api"
+    native_cli = args.tui and args.planner == "api" and args.policy_mode != "stateless"
     if args.base_url and args.planner in EXTERNALLY_CONFIGURED_PLANNERS:
         parser.error(
             "--base-url applies to the 'api' planner only; "
@@ -605,8 +610,8 @@ def main() -> int:
             args.planner == "codex" and args.policy_mode == "stateless"
         ):
             parser.error(
-                "--context-window applies to the 'api' planner only "
-                "(or 'codex' with --policy-mode stateless); "
+                "--context-window is only supported for the 'api' planner or for "
+                "'codex' with --policy-mode stateless; "
                 f"{args.planner} uses its own context configuration instead"
             )
     if args.planner == "flash":
@@ -739,9 +744,6 @@ def main() -> int:
         interactive=args.tui,
         stateless=args.policy_mode == "stateless",
         model_overrides=model_overrides,
-        code_timeout_s=args.code_timeout_s,
-        code_max_calls=args.code_max_calls,
-        max_turns=args.max_turns,
     )
     prompt_vars = {**prompt_vars, "output_dir": output_dir}
     prompt_bundle = robot_spec.prompts

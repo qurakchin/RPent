@@ -402,9 +402,6 @@ def _run_dashboard_task(
                         no_images=args.no_images,
                         stateless=task_args.policy_mode == "stateless",
                         model_overrides=model_overrides,
-                        code_timeout_s=getattr(task_args, "code_timeout_s", None),
-                        code_max_calls=getattr(task_args, "code_max_calls", None),
-                        max_turns=getattr(task_args, "max_turns", None),
                     )
                     session_prompt_vars = {
                         **prompt_vars,

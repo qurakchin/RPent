@@ -87,6 +87,34 @@ API 规划器（直接调用模型 API）
 
 如果模型只支持文本，需加 ``--no-images``。规划器此时只能依赖文本状态，因此可能影响任务表现。
 
+请求参数覆盖（\ ``--model-settings``\ ）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+使用 ``--planner api`` 时，可通过 ``--model-settings`` 传入 JSON 对象或 ``@path/to/file.json`` 覆盖请求参数（其他规划器会拒绝此参数，且未知键会被直接拒绝）：
+
+- ``temperature``\ 、``top_p``\ （范围 ``(0, 1]``）、``presence_penalty``\ ：有限数值。
+- ``seed``\ ：整数。
+- ``parallel_tool_calls``\ ：布尔值。
+- ``omit_reasoning_effort``\ ：布尔值；为 ``true`` 时省略发送给服务方的顶层推理强度/思考参数。
+- ``tool_choice``\ ：仅允许在 ``--policy-mode stateless`` 下使用，且仅接受 ``"auto"``\ （不能写在 ``extra_body`` 内）。
+- ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。若设置 ``extra_body.reasoning_effort``\ ，会与 ``--reasoning-effort`` 冲突，必须同时设置 ``omit_reasoning_effort: true``\ （或通过其他方式省略顶层推理参数，例如将 ``extra_body.chat_template_kwargs.enable_thinking`` 设为 ``false``）。
+
+行内 JSON 示例（在无状态模式下通过 ``extra_body`` 传递 ``reasoning_effort`` 并启用 ``tool_choice: "auto"``）：
+
+.. code-block:: bash
+
+   rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
+     --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
+     --model-settings '{"temperature": 0.2, "tool_choice": "auto", "omit_reasoning_effort": true, "extra_body": {"reasoning_effort": "medium"}}'
+
+也可以从 JSON 文件读取相同配置：
+
+.. code-block:: bash
+
+   rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
+     --planner api --model openai-chat:glm-5.2 \
+     --model-settings @./model_settings.json
+
 .. _planner-claude-code:
 
 Claude Code 规划器
@@ -205,6 +233,13 @@ Codex 独立配置与登录
 
 独立配置目录不会隔离工作区或迁移旧会话；任务记忆仍由 ``--memory-dir`` 选择。另外，不要将凭据或配置目录提交到版本库。
 
+**Codex 无状态模式隔离与宿主机 MCP 拦截：** 运行 ``--planner codex --policy-mode stateless`` 时，RPent 每轮都在临时 Codex 线程中执行，并禁用客户端内置能力（shell、exec、浏览器、插件、记忆、网页搜索与宿主机 skills），仅暴露 RPent 的单 cell ``python`` MCP 提交服务（``mcp_servers.rpent``）。启动前，RPent 会检查 ``$CODEX_HOME/config.toml``\ 、当前目录及父目录中的 ``.codex/config.toml``\ 、``/etc/codex/config.toml`` 以及 ``/etc/codex/managed_config.toml``\ 。若任一文件满足以下情况，启动会被拒绝：
+
+- 声明了 ``[mcp_servers.rpent]``\ （即使设置了 ``enabled = false``\ ，也会覆盖 RPent 的提交服务）；或
+- 配置了任何未显式关闭（``enabled = false``）的额外 ``mcp_servers``\ 。
+
+遇到该报错时，请移除 ``[mcp_servers.rpent]`` 并删除或禁用额外的 ``mcp_servers``\ ，或按上文配置干净的独立 ``CODEX_HOME``\ 。
+
 .. _planner-gemini-cli:
 
 Gemini CLI 规划器
@@ -304,8 +339,8 @@ RPent 需要 OpenCode 的 ``acp`` 子命令支持 ``--pure``，已测试版本�
      - 不加载用户和项目的 Claude Code 配置。
      - RPent 工具，以及默认开放的 Bash、Read、Write、Glob、Grep。
    * - Codex
-     - 不加载项目开发指令，并禁用 RPent 仓库中的 skills。
-     - RPent 工具和 Codex 原生工具；原生工具的权限受 ``--codex-sandbox`` 限制。
+     - 不加载项目开发指令，并禁用 RPent 仓库中的 skills。在 ``--policy-mode stateless`` 下，还会禁用宿主机 skills 与 Codex 记忆。
+     - RPent 工具和 Codex 原生工具；原生工具的权限受 ``--codex-sandbox`` 限制。在 ``--policy-mode stateless`` 下，会禁用客户端内置功能、仅暴露 RPent 的 ``python`` MCP 工具，并拦截冲突的宿主机 ``mcp_servers``\ （见 :ref:`planner-codex-isolation`\ ）。
    * - Gemini CLI
      - 不加载项目开发指令，禁用 skills。
      - 只开放 RPent 工具，禁用扩展。
@@ -331,15 +366,15 @@ RPent 需要 OpenCode 的 ``acp`` 子命令支持 ``--pure``，已测试版本�
    * - 参数
      - 用途
    * - ``--max-turns``
-     - 整个任务的 RPent 工具调用上限，默认 ``100``。追加消息和中断均不重置额度。
+     - 整个任务的 RPent 工具调用上限，默认 ``100``\ （``--policy-mode stateless`` 下为 ``120``）。追加消息和中断均不重置额度。
    * - ``--planner-timeout-s``
      - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。默认按优先级取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``。
    * - ``--max-tokens``
      - 仅 ``api``：单次回复 token 上限，默认 ``8192``。
    * - ``--context-window``
-     - 仅 ``api``：上下文窗口上限（整数 token 数），占用达 80% 时触发压缩。默认识别模型的上下文长度，无法获取时回退到 200K token；其他规划器会拒绝此参数。
+     - 适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝此参数）。有状态 ``api`` 下占用达 80% 时触发压缩，默认识别模型上下文长度或回退到 200K token；``stateless`` 下默认 ``300000``\ （按 ``UTF-8 字节数 // 3`` 估算）。
    * - ``--reasoning-effort``
-     - 可选 ``none``、``low``、``medium``、``high``、``xhigh``，实际支持取决于后端和模型。API 默认 ``high``，其余默认 ``none``。
+     - 可选 ``none``、``low``、``medium``、``high``、``xhigh``，实际支持取决于后端和模型。``api`` 默认 ``high``，``--policy-mode stateless``\ （``api`` 与 ``codex``）默认 ``high``，其他 CLI/SDK 规划器默认 ``none``。
 
 Gemini CLI 的推理强度最高支持 ``high``；OpenCode 使用所选模型提供的档位。这两个后端的 ``none`` 表示沿用 CLI 配置。
 

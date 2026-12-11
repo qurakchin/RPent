@@ -3,23 +3,29 @@
 PyRUA Mode
 ==========
 
-Add ``--policy-mode code`` to enable PyRUA Mode so the planner can submit
-a Python cell that calls multiple robot tools, inspects each result, and
-branches or loops before returning. Variables persist across cells until a
-timeout or cancellation clears them. In contrast, the default ``tools`` mode
-can issue multiple calls in one turn, but cannot keep Python state or branch
-on one call's result before issuing the next. For the method, see the
-`PyRUA-Lean paper <https://arxiv.org/abs/2610.01939>`_.
+Add ``--policy-mode code`` or ``--policy-mode stateless`` to enable PyRUA Mode
+so the planner can submit a Python cell that calls multiple robot tools,
+inspects each result, and branches or loops before returning. Variables persist
+across cells until a timeout, crash, or cancellation clears them. In contrast,
+the default ``tools`` mode can issue multiple calls in one turn, but cannot
+keep Python state or branch on one call's result before issuing the next. For
+the method, see the `PyRUA-Lean paper <https://arxiv.org/abs/2610.01939>`_.
 
-The CLI and :doc:`Dashboard <dashboard>` support PyRUA with ``api``,
-``claude_code``, ``codex``, ``gemini_cli``, and ``opencode``.
+- ``--policy-mode code`` runs persistent Python cells inside a stateful LLM
+  conversation. The CLI and :doc:`Dashboard <dashboard>` support it with
+  ``api``, ``claude_code``, ``codex``, ``gemini_cli``, and ``opencode``.
+- ``--policy-mode stateless`` runs one Python cell per turn with persistent
+  Python variables while rebuilding the LLM context history-first on every
+  turn. The CLI, ``--tui``, and :doc:`Dashboard <dashboard>` support it with
+  ``api`` and ``codex``. See :ref:`pyrua-stateless`.
 
-PyRUA Mode does not support task memory, action sequence export,
-``--explore``, or ``--planner flash``; use the default ``tools`` mode when
-you need those features.
+Neither ``code`` nor ``stateless`` supports task memory, action sequence
+export, ``--explore``, or ``--planner flash``; use the default ``tools`` mode
+when you need those features.
 
 Tool images are returned in cell replies by default; pass ``--no-images`` to
-omit them. See the :doc:`CLI reference <cli>` for all options.
+omit them (and in ``stateless`` mode, also skip attaching per-turn observation
+images). See the :doc:`CLI reference <cli>` for all options.
 
 .. _pyrua-sandbox:
 
@@ -99,14 +105,106 @@ The ``code_policy/`` directory contains the Python execution records.
       if result.get("terminated"):
           robo.finish(status="success", summary="Task completed.")
 
+.. _pyrua-stateless:
+
+Stateless PyRUA Mode (``--policy-mode stateless``)
+--------------------------------------------------
+
+``--policy-mode stateless`` keeps the same persistent ``nono``-sandboxed Python
+namespace across cells as ``--policy-mode code``, but replaces the growing
+multi-turn LLM conversation with a deterministic, history-first prompt rebuilt
+from scratch on every turn.
+
+Key differences from ``--policy-mode code``:
+
+- **Supported planners:** ``api`` and ``codex`` only (passing ``stateless``
+  with ``claude_code``, ``gemini_cli``, ``opencode``, or ``flash`` is an
+  error). Both ``--tui`` and ``--dashboard`` are supported.
+- **One cell per turn:** Only the ``python`` tool is exposed, and at most one
+  ``python(code=...)`` cell is accepted per turn; additional calls in the same
+  turn are rejected. For ``codex``, each turn runs on an ephemeral Codex thread
+  with client-side Codex tools and host skills disabled (see
+  :ref:`planner-codex-isolation`).
+- **Single-copy history rewriting (``full_feedback.history_first.v1``):** Each
+  turn renders a fresh prompt containing ``TASK``, all prior cells with their
+  complete structured ``robo.*`` ACT receipts (using
+  ``single_copy_cells_and_acts.v1`` and ``structured_no_process_logs.v1``,
+  which omits raw ``stdout``/``stderr`` logs and repeated state/image blobs),
+  and ``CURRENT_CONTEXT`` (latest observation, ``namespace_epoch``, execution
+  limits, remaining cell budget, and current observation images unless
+  ``--no-images`` is set). When the estimated prompt size (``UTF-8 bytes // 3``
+  plus ``1200`` tokens per attached image) exceeds ``--context-window``
+  (default ``300000``), older entries are compacted and dropped before failing
+  closed with ``token_window_exceeded``.
+- **Namespace persistence and resets:** Normal Python exceptions keep the
+  Python namespace intact for the next turn. If a cell times out, crashes, or
+  is cancelled, the worker restarts, ``namespace_reset`` becomes ``true``, and
+  ``namespace_epoch`` increments while completed robot actions remain in
+  effect.
+
+``--policy-mode stateless`` overrides several CLI defaults before parsing
+(explicit flags still take precedence):
+
+.. list-table:: Stateless mode default overrides
+   :header-rows: 1
+   :widths: 30 25 45
+
+   * - Option
+     - Standard default
+     - ``--policy-mode stateless`` default
+   * - ``--max-turns``
+     - ``100``
+     - ``120``
+   * - ``--code-timeout-s``
+     - ``120``
+     - ``600``
+   * - ``--code-max-calls``
+     - ``100``
+     - ``32``
+   * - ``--reasoning-effort``
+     - ``high`` (``api``), ``none`` (``codex``)
+     - ``high`` (both ``api`` and ``codex``)
+   * - ``--codex-sandbox``
+     - ``full-access``
+     - ``read-only``
+   * - ``--context-window``
+     - Model length / 200K (``api`` only)
+     - ``300000`` (both ``api`` and ``codex``)
+
+Example command on LIBERO-PRO with Codex:
+
+.. code-block:: bash
+
+   rpent --robot libero --libero-type pro \
+     --suite libero_object_swap --task 2 --seed 0 \
+     --planner codex --policy-mode stateless \
+     --output-dir ./runs/pyrua-stateless
+
+For the ``api`` planner, you can also pass ``--model-settings`` (including
+``tool_choice: "auto"`` when required by an endpoint); see :ref:`planner-api`.
+
+In addition to ``code_policy/``, stateless runs write per-turn artifacts under
+``<output_dir>/stateless/``:
+
+- ``stateless/system_prompt.txt``: adapted stateless system prompt.
+- ``stateless/input-images/``: per-turn observation images
+  (``turn_NNNN_II_<label>.<ext>``).
+- ``stateless/submissions/turn_NNNN.{py,json}``: submitted Python source,
+  arguments, and acceptance receipt for each turn.
+- ``stateless/turn_NNNN.json``: per-turn execution summary, history metadata,
+  and token usage.
+- ``stateless/report.json``: final run report including ``stop_info`` and
+  cumulative usage.
+
 .. _pyrua-no-am:
 
 Run Without an Action Model
 ---------------------------
 
-Pass ``--policy-mode code --no-am`` to skip starting the action model and
-hide action-model tools (such as ``pi0_pick`` and ``pi0_doubled`` on LIBERO)
-while keeping perception and native controls available.
+Pass ``--policy-mode code --no-am`` or ``--policy-mode stateless --no-am`` to
+skip starting the action model and hide action-model tools (such as
+``pi0_pick`` and ``pi0_doubled`` on LIBERO) while keeping perception and native
+controls available.
 
 ``--no-am`` works across RPent simulators and real robots—follow each
 backend's guide for environment, perception, operator, and safety setup:
@@ -153,9 +251,26 @@ Troubleshoot a Run
 - **Python sandbox fails to start.** Check ``code_policy/worker.stderr.log`` for
   startup errors and run ``nono --version`` to confirm ``nono`` is installed
   and on ``PATH`` on the RPent host.
-- **A cell times out or exceeds its call limit.** Check ``code_policy/cell_*.json``.
-  The defaults are 120 seconds, including tool calls, and 100 robot calls
-  per cell. Set ``--code-timeout-s`` or ``--code-max-calls`` to adjust them.
+- **A cell times out or exceeds its call limit.** Check ``code_policy/cell_*.json``
+  (and ``stateless/turn_*.json`` in stateless mode). The defaults are 120
+  seconds and 100 robot calls per cell in ``code`` mode, or 600 seconds and 32
+  robot calls per cell in ``stateless`` mode (both including tool calls). Set
+  ``--code-timeout-s`` or ``--code-max-calls`` to adjust them.
+- **Codex stateless mode refuses to start because of host ``mcp_servers``.**
+  Stateless Codex rejects host or project ``config.toml`` files that declare
+  ``[mcp_servers.rpent]`` or any active extra ``mcp_servers``. Remove or
+  disable conflicting entries, or isolate RPent with a separate ``CODEX_HOME``
+  (see :ref:`planner-codex-isolation`).
+- **Stateless run stops with ``token_window_exceeded``.** Even after compacting
+  and dropping older history entries, the rendered
+  ``full_feedback.history_first.v1`` prompt exceeded the token budget (default
+  ``300000``, estimated via ``UTF-8 bytes // 3``). Increase ``--context-window``
+  if your model supports a larger window, or pass ``--no-images`` to reduce
+  per-turn image tokens.
+- **Stateless run ends with ``model_returned_without_code`` or rejects extra
+  tool calls.** Stateless mode accepts at most one ``python(code=...)`` call
+  per turn. For API endpoints that need an explicit tool-choice setting, pass
+  ``--model-settings '{"tool_choice": "auto"}'`` (see :ref:`planner-api`).
 
 If a cell times out or is cancelled, RPent stops the Python process,
 clears its variables, and waits for active robot calls to end. Completed

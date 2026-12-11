@@ -72,6 +72,12 @@ The Dashboard supports the ``api``, ``claude_code``, ``codex``, ``gemini_cli``, 
 Configure ``--planner`` and ``--model`` on the command line as for a normal
 run; see :doc:`configure_planner`.
 
+``--dashboard`` can also be combined with ``--policy-mode stateless`` when
+using the ``api`` or ``codex`` planner (for example,
+``rpent --robot libero --dashboard --planner codex --policy-mode stateless`` or
+``rpent --robot libero --dashboard --planner api --model anthropic:claude-opus-4-8 --policy-mode stateless``).
+See :ref:`pyrua-stateless` for stateless mode defaults and requirements.
+
 Start a Session and Submit a Task
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

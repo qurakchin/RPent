@@ -165,13 +165,6 @@ class CodexPlanner(Planner):
         cancellation: PlannerCancellation | None = None,
     ) -> PlannerResult:
         """Run one or more Codex SDK turns for the given prompt."""
-        if self._stateless and (
-            input_queue is not None or dashboard_interaction is not None
-        ):
-            raise ValueError(
-                "--policy-mode stateless does not support interactive "
-                "input_queue or dashboard_interaction"
-            )
         if input_queue is not None and dashboard_interaction is not None:
             raise ValueError(
                 "input_queue and dashboard_interaction cannot be used together"
@@ -191,6 +184,8 @@ class CodexPlanner(Planner):
                 user_message=user_message,
                 toolkit=toolkit,
                 max_turns=max_turns,
+                dashboard_interaction=dashboard_interaction,
+                input_queue=input_queue,
                 trace_root=trace_root,
             )
             if self._stateless
@@ -231,6 +226,8 @@ class CodexPlanner(Planner):
         user_message: str,
         toolkit: Toolkit,
         max_turns: int,
+        dashboard_interaction: DashboardInteractionPort | None = None,
+        input_queue: queue.Queue[str | None] | None = None,
         trace_root: Path | None = None,
     ) -> PlannerResult:
         """Run one stateless Codex session with ephemeral threads per turn."""
@@ -255,6 +252,8 @@ class CodexPlanner(Planner):
             output_path=self._output_path,
             trace_root=trace_root,
             finalize_trace=False,
+            dashboard_interaction=dashboard_interaction,
+            input_queue=input_queue,
         )
 
     async def _solve(

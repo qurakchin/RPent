@@ -54,12 +54,18 @@ class _HostPolicyStub:
         self,
         *,
         state: Any = None,
+        has_observe: bool = False,
+        observe_result: ToolResult | None = None,
         has_view: bool = True,
         view_result: ToolResult | None = None,
+        execution_uncertain: bool = False,
     ) -> None:
         self._state = state
+        self._has_observe = has_observe
+        self._observe_result = observe_result
         self._has_view = has_view
         self._view_result = view_result
+        self.execution_uncertain = execution_uncertain
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     @property
@@ -67,10 +73,17 @@ class _HostPolicyStub:
         return self._state
 
     def has_underlying_tool(self, name: str) -> bool:
-        return self._has_view and name == "view_env_state"
+        if name == "observe":
+            return self._has_observe
+        if name == "view_env_state":
+            return self._has_view
+        return False
 
     def execute_host_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         self.calls.append((name, dict(arguments)))
+        if name == "observe":
+            assert self._observe_result is not None
+            return self._observe_result
         assert self._view_result is not None
         return self._view_result
 
@@ -258,7 +271,7 @@ def test_collect_prefers_view_env_state_and_matches_camera_names_by_bytes() -> N
     assert env_state.write_calls == []
 
 
-def test_collect_falls_back_to_latest_record_when_view_env_state_errors_or_missing() -> (
+def test_collect_returns_error_on_view_env_state_failure_and_falls_back_when_missing() -> (
     None
 ):
     record = _FakeRecord(
@@ -271,18 +284,23 @@ def test_collect_falls_back_to_latest_record_when_view_env_state_errors_or_missi
     failing_policy = _HostPolicyStub(
         state=env_state,
         has_view=True,
-        view_result=ToolResult(data={"error": "sensor busy"}),
+        view_result=ToolResult(
+            data={"error": "sensor busy"},
+            execution_uncertain=True,
+        ),
     )
-    snap_err_fallback = ObservationCollector(
+    snap_err = ObservationCollector(
         _StubToolkit(env_state),  # type: ignore[arg-type]
         policy_tools=failing_policy,  # type: ignore[arg-type]
     ).collect()
     assert failing_policy.calls == [("view_env_state", {})]
-    assert snap_err_fallback.step_index == 3
-    assert snap_err_fallback.state == {"step_idx": 3, "state": {"from_record": True}}
-    assert len(snap_err_fallback.images) == 1
-    assert snap_err_fallback.images[0].label == "Current camera: cam"
-    assert snap_err_fallback.images[0].media_type == "image/jpeg"
+    assert snap_err.is_error is True
+    assert snap_err.error == "sensor busy"
+    assert snap_err.state == {}
+    assert snap_err.summary == "sensor busy"
+    assert snap_err.images == ()
+    assert snap_err.step_idx is None
+    assert snap_err.execution_uncertain is True
 
     missing_view_policy = _HostPolicyStub(state=env_state, has_view=False)
     snap_missing = ObservationCollector(
@@ -290,6 +308,7 @@ def test_collect_falls_back_to_latest_record_when_view_env_state_errors_or_missi
         policy_tools=missing_view_policy,  # type: ignore[arg-type]
     ).collect()
     assert missing_view_policy.calls == []
+    assert snap_missing.is_error is False
     assert snap_missing.step_index == 3
     assert snap_missing.state == {"step_idx": 3, "state": {"from_record": True}}
 
@@ -518,3 +537,87 @@ def test_strip_images_safely_serializes_bytes_and_ndarray_like_objects() -> None
         {"buf": "<bytes len=2>", "arr": "<ndarray shape=(10, 10) dtype=float32>"}
     ]
     assert json.loads(snap.text) == snap.state
+
+
+def test_collect_prefers_observe_handles_native_finish_and_errors() -> None:
+    img = _PNG_HEADER + b"live-frame"
+    record = _FakeRecord(step_idx=1, blob={"step_idx": 1, "stale": True})
+    env_state = _FakeState(record)
+
+    # 1) observe is preferred over view_env_state and propagates native_finish.
+    finish_payload = {
+        "_finish": True,
+        "status": "success",
+        "step": 2,
+        "images": [
+            {
+                "camera": "front",
+                "observation_id": "obs_42",
+                "image_width": 640,
+                "image_height": 480,
+            }
+        ],
+    }
+    policy = _HostPolicyStub(
+        state=env_state,
+        has_observe=True,
+        observe_result=ToolResult(data=finish_payload, images=[img]),
+        has_view=True,
+        view_result=ToolResult(data={"state": {"should_not_be_called": True}}),
+    )
+    snap = ObservationCollector(
+        policy,  # type: ignore[arg-type]
+        include_pixel_source=True,
+    ).collect()
+    assert policy.calls == [("observe", {})]
+    assert snap.is_error is False
+    assert snap.native_finish == finish_payload
+    assert len(snap.images) == 1
+    assert snap.images[0].meta["observation_id"] == "obs_42"
+    assert snap.images[0].meta["image_width"] == 640
+    assert snap.images[0].meta["image_height"] == 480
+    assert "observation_id=obs_42" in snap.images[0].label
+    assert "image_width=640" in snap.images[0].label
+    assert "image_height=480" in snap.images[0].label
+    assert "pixel_xy=[column,row]" in snap.images[0].label
+
+    # 2) observe error returns is_error=True without falling back to stale record.
+    err_policy = _HostPolicyStub(
+        state=env_state,
+        has_observe=True,
+        observe_result=ToolResult(data={"error": "camera timeout"}),
+        has_view=True,
+        view_result=ToolResult(data={"state": {"should_not_be_called": True}}),
+        execution_uncertain=True,
+    )
+    err_snap = ObservationCollector(
+        err_policy,  # type: ignore[arg-type]
+    ).collect()
+    assert err_policy.calls == [("observe", {})]
+    assert err_snap.is_error is True
+    assert err_snap.error == "camera timeout"
+    assert err_snap.state == {}
+    assert err_snap.images == ()
+    assert err_snap.step_idx is None
+    assert err_snap.execution_uncertain is True
+
+
+def test_extract_observation_preserves_metadata_when_env_state_has_no_record() -> None:
+    img = _PNG_HEADER + b"no-disk-record"
+    empty_env_state = _FakeState(None)
+    view_res = ToolResult(
+        data={
+            "state": {"ok": True},
+            "images": [{"label": "Custom Front Label", "camera": "front_cam"}],
+        },
+        images=[img],
+    )
+    _, turn_images, step_idx = extract_observation(
+        view_res,
+        no_images=False,
+        env_state=empty_env_state,
+    )
+    assert step_idx is None
+    assert len(turn_images) == 1
+    assert turn_images[0].label == "Custom Front Label"
+    assert turn_images[0].meta["camera"] == "front_cam"

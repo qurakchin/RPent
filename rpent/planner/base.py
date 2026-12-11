@@ -20,9 +20,9 @@ import asyncio
 import os
 import queue
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
@@ -215,14 +215,41 @@ class PlannerCancellation:
     def __init__(self) -> None:
         self._lock = Lock()
         self._requested = False
-        self._cancel: Callable[[], None] | None = None
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def requested(self) -> bool:
+        """Whether cancellation has been requested."""
+        with self._lock:
+            return self._requested
 
     def cancel(self) -> None:
         """Request cancellation before or during the planner loop."""
         with self._lock:
-            if not self._requested and self._cancel is not None:
-                self._cancel()
+            if self._requested:
+                return
             self._requested = True
+            callbacks = list(self._callbacks)
+        for callback in callbacks:
+            callback()
+
+    @contextmanager
+    def bind(self, callback: Callable[[], None]) -> Iterator[None]:
+        """Register ``callback`` while active; invoke immediately if already cancelled."""
+        with self._lock:
+            already_requested = self._requested
+            if not already_requested:
+                self._callbacks.append(callback)
+        if already_requested:
+            callback()
+        try:
+            yield
+        finally:
+            with self._lock:
+                for idx in range(len(self._callbacks) - 1, -1, -1):
+                    if self._callbacks[idx] is callback:
+                        del self._callbacks[idx]
+                        break
 
     async def _run(self, solve: Coroutine[Any, Any, PlannerResult]) -> PlannerResult:
         loop, task = asyncio.get_running_loop(), asyncio.current_task()
@@ -230,12 +257,14 @@ class PlannerCancellation:
         with self._lock:
             if self._requested:
                 raise asyncio.CancelledError
-            self._cancel = lambda: loop.call_soon_threadsafe(task.cancel)
-        try:
+
+        def _cancel_task() -> None:
+            loop.call_soon_threadsafe(task.cancel)
+
+        with self.bind(_cancel_task):
+            if self.requested:
+                raise asyncio.CancelledError
             return await solve
-        finally:
-            with self._lock:
-                self._cancel = None
 
 
 def run_planner_loop(
@@ -368,9 +397,6 @@ def build_planner(
     interactive: bool = False,
     stateless: bool = False,
     model_overrides: ModelRequestOverrides | None = None,
-    code_timeout_s: float | None = None,
-    code_max_calls: int | None = None,
-    max_turns: int | None = None,
     cwd: str | Path | None = None,
 ) -> Planner:
     """Build a planner for the given backend, resolving credentials from env vars."""
@@ -425,8 +451,6 @@ def build_planner(
             reasoning_effort=reasoning_effort,
         )
     if planner_type == "codex":
-        import inspect
-
         from rpent.planner.codex import CodexPlanner
 
         cx_timeout_s = planner_timeout_s
@@ -445,33 +469,21 @@ def build_planner(
         effective_repo_root = (
             cwd if cwd is not None else (None if stateless else get_repo_root())
         )
-        codex_kwargs: dict[str, Any] = {
-            "output_dir": output_dir,
-            "repo_root": effective_repo_root,
-            "model": model,
-            "timeout_s": cx_timeout_s,
-            "extra_dirs": memory_dirs,
-            "output_path": Path(output_dir) / f"codex_{recipe_tag}.txt",
-            "dashboard_events": dashboard_events,
-            "reasoning_effort": reasoning_effort,
-            "sandbox": effective_sandbox,
-            "stateless": stateless,
-            "context_window": context_window,
-            "no_images": no_images,
-        }
-        if base_url:
-            codex_kwargs["base_url"] = base_url
-        codex_params = inspect.signature(CodexPlanner.__init__).parameters
-        optional_codex = {
-            "code_timeout_s": code_timeout_s,
-            "code_max_calls": code_max_calls,
-            "max_turns": max_turns,
-            "cwd": str(cwd) if cwd is not None else None,
-        }
-        for key, value in optional_codex.items():
-            if key in codex_params and (value is not None or key == "cwd"):
-                codex_kwargs[key] = value
-        return CodexPlanner(**codex_kwargs)
+        return CodexPlanner(
+            output_dir=output_dir,
+            repo_root=effective_repo_root,
+            model=model,
+            base_url=base_url,
+            timeout_s=cx_timeout_s,
+            extra_dirs=memory_dirs,
+            output_path=Path(output_dir) / f"codex_{recipe_tag}.txt",
+            dashboard_events=dashboard_events,
+            reasoning_effort=reasoning_effort,
+            sandbox=effective_sandbox,
+            stateless=stateless,
+            context_window=context_window,
+            no_images=no_images,
+        )
     if planner_type in ACP_PLANNERS:
         from rpent.planner.gemini_cli import GeminiCliPlanner
         from rpent.planner.opencode import OpenCodePlanner

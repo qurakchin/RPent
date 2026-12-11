@@ -29,7 +29,19 @@ from rpent.code_policy.runtime import CodeSession
 from rpent.code_policy.toolkit import OPERATOR_TOOLS, CodePolicyCallLimitError
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.planner.stateless.history import CellRecord
-from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.stateless.policy_tools import (
+    StatelessCodePolicyTools,
+    _derive_stop_reason,
+)
+from rpent.planner.utils.http_mcp_server import HttpMcpServer
+from rpent.planner.utils.sdk import status_field
+from rpent.prompt.stateless_code import (
+    PYTHON_TOOL_FORMAT_GUIDANCE,
+    adapt_stateless_system_prompt,
+)
+from rpent.prompt.stateless_code import (
+    system_prompt as stateless_system_prompt,
+)
 from rpent.session import EnvState
 from rpent.tools import Toolkit, ToolResult, tool
 from rpent.utils import logging as logging_module
@@ -76,6 +88,8 @@ _MINI_WORKER_SCRIPT = textwrap.dedent(
 
 
 class _DemoToolkit(Toolkit):
+    _capture_observations = False
+
     def __init__(self, root: Path) -> None:
         super().__init__(
             dashboard_events=NullDashboardEventSink(),
@@ -84,6 +98,7 @@ class _DemoToolkit(Toolkit):
         )
         self.add_tools(
             (
+                self.observe,
                 self.sense,
                 self.move,
                 self.secret_tool,
@@ -93,6 +108,10 @@ class _DemoToolkit(Toolkit):
             )
         )
         self.add_tool(self.finish, replace=True)
+
+    @tool(readonly=True)
+    def observe(self) -> ToolResult:
+        return ToolResult(data={"observed": True})
 
     @tool(readonly=True)
     def sense(self) -> ToolResult:
@@ -377,7 +396,7 @@ def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
         assert rec.calls[1]["tool"] == "move"
         assert policy.last_cell_record == rec
 
-        policy.set_on_cell_record(received_replaced.append)
+        policy.set_cell_callback(received_replaced.append)
         policy.begin_turn(5)
         policy.execute_tool("python", {"code": "while True: pass"})
         assert len(received_init) == 1
@@ -480,10 +499,13 @@ def test_cancel_active_and_wait_and_namespace_epoch_increments(
         assert not t.is_alive()
         assert len(cell_out) == 1
         assert cell_out[0].data["interrupted"] is True
+        assert cell_out[0].data["namespace_epoch"] == 1
+        assert policy.namespace_epoch == 1
+        assert records[-1].epoch == 1
         assert records[-1].stop_reason == "interrupted"
         assert records[-1].namespace_reset is True
 
-        # Resume and run a new cell: fresh worker increments namespace_epoch.
+        # Resume and run a new cell: fresh worker keeps the incremented namespace_epoch.
         policy.resume_calls()
         policy.begin_turn(2)
         r3 = policy.execute_tool("python", {"code": "assert 'x' not in globals()"})
@@ -525,7 +547,8 @@ def test_code_session_namespace_epoch_increments_on_worker_restart(
         assert r3["interrupted"] is True
         assert r3["timed_out"] is True
         assert r3["namespace_reset"] is True
-        assert r3["namespace_epoch"] == 0
+        assert r3["namespace_epoch"] == 1
+        assert session.namespace_epoch == 1
 
         session.resume()
         r4 = session.execute("print('x' in globals())", timeout_s=5)
@@ -535,6 +558,7 @@ def test_code_session_namespace_epoch_increments_on_worker_restart(
         assert session.namespace_epoch == 1
 
         session.cancel()
+        assert session.namespace_epoch == 2
         session.resume()
         r5 = session.execute("print('restarted')", timeout_s=5)
         assert r5["exception"] is None
@@ -599,3 +623,208 @@ def test_prestart_execute_exception_records_error_and_does_not_lock_state(
         assert records[2].stop_reason == "completed"
     finally:
         policy.close()
+
+
+def test_default_excludes_observe_and_keeps_host_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        robot_tool_names = {decl.name for decl in policy.robot_tools()}
+        assert "observe" not in robot_tool_names
+        assert policy.has_underlying_tool("observe") is True
+        assert not hasattr(policy, "set_on_cell_record")
+        assert callable(policy.set_cell_callback)
+    finally:
+        policy.close()
+
+
+def test_dispatch_call_limit_error_and_stop_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path, max_calls=1)
+    try:
+        assert policy._dispatch("sense", {}) == {"ok": True}
+        with pytest.raises(CodePolicyCallLimitError, match="Primitive call budget"):
+            policy._dispatch("sense", {})
+        assert policy.execution_uncertain is False
+
+        assert (
+            _derive_stop_reason(
+                {
+                    "exception": {
+                        "type": "CodePolicyCallLimitError",
+                        "message": "Primitive call budget exhausted for this cell",
+                    }
+                },
+                None,
+            )
+            == "act_call_limit"
+        )
+        assert (
+            _derive_stop_reason(
+                {
+                    "exception": {
+                        "type": "RuntimeError",
+                        "message": "CodePolicyCallLimitError: Primitive call budget exhausted for this cell",
+                    }
+                },
+                None,
+            )
+            == "act_call_limit"
+        )
+        assert (
+            _derive_stop_reason(
+                {
+                    "exception": {
+                        "type": "RuntimeError",
+                        "message": "act_call_limit_reached",
+                    }
+                },
+                None,
+            )
+            == "act_call_limit"
+        )
+    finally:
+        policy.close()
+
+
+def test_terminal_episode_blocks_motion_tools_and_allows_readonly_and_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        with robot.state.record_step(
+            state={"done": True},
+            terminated=True,
+            truncated=False,
+        ):
+            pass
+        with pytest.raises(RuntimeError, match=r"terminated.*robo\.finish"):
+            policy._dispatch("move", {"dx": 0.1})
+        assert policy.execution_uncertain is False
+
+        # Readonly and finish tools remain allowed in terminal state.
+        assert policy._dispatch("sense", {}) == {"ok": True}
+        assert policy._dispatch("finish", {"success": True}) is None
+
+        # Truncated episodes are also blocked for motion tools.
+        with robot.state.record_step(
+            state={"timeout": True},
+            terminated=False,
+            truncated=True,
+        ):
+            pass
+        with pytest.raises(RuntimeError, match=r"truncated.*robo\.finish"):
+            policy._dispatch("move", {"dx": 0.1})
+    finally:
+        policy.close()
+
+
+def test_execution_uncertain_tracks_non_readonly_failures_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        assert policy.execution_uncertain is False
+
+        def _failing_execute(name: str, arguments: dict[str, Any]) -> ToolResult:
+            del arguments
+            if name == "sense":
+                raise RuntimeError("sensor read glitch")
+            raise RuntimeError("actuator communication lost")
+
+        monkeypatch.setattr(robot, "execute_tool", _failing_execute)
+
+        # Readonly failure does not mark execution_uncertain.
+        with pytest.raises(RuntimeError, match="sensor read glitch"):
+            policy._dispatch("sense", {})
+        assert policy.execution_uncertain is False
+
+        # Non-readonly failure marks execution_uncertain=True.
+        with pytest.raises(RuntimeError, match="actuator communication lost"):
+            policy._dispatch("move", {"dx": 0.1})
+        assert policy.execution_uncertain is True
+    finally:
+        policy.close()
+
+
+def test_http_mcp_server_stop_returns_false_and_retains_refs_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    server = HttpMcpServer(robot)
+
+    class _FakeServer:
+        def __init__(self) -> None:
+            self.should_exit = False
+
+    class _HangingThread:
+        def __init__(self, alive: bool) -> None:
+            self._alive = alive
+            self.join_timeouts: list[float | None] = []
+
+        def join(self, timeout: float | None = None) -> None:
+            self.join_timeouts.append(timeout)
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+    fake_srv = _FakeServer()
+    hanging_thread = _HangingThread(alive=True)
+    server._server = fake_srv  # type: ignore[assignment]
+    server._thread = hanging_thread  # type: ignore[assignment]
+
+    assert server.stop(timeout_s=0.1) is False
+    assert fake_srv.should_exit is True
+    assert server._server is fake_srv
+    assert server._thread is hanging_thread
+
+    exited_thread = _HangingThread(alive=False)
+    server._thread = exited_thread  # type: ignore[assignment]
+    assert server.stop(timeout_s=0.1) is True
+    assert server._server is None
+    assert server._thread is None
+
+
+def test_sdk_status_field_and_stateless_prompt_adaptation() -> None:
+    import enum
+
+    class _Status(enum.Enum):
+        COMPLETED = " Completed "
+
+    assert status_field(None) == ""
+    assert status_field(_Status.COMPLETED) == "completed"
+    assert status_field("  IN_PROGRESS\n") == "in_progress"
+
+    sections = stateless_system_prompt({"timeout_s": 60, "max_act_calls": 10})
+    combined = "\n".join(str(v) for v in sections.values())
+    assert 'robo.finish(status="stuck")' in combined
+    assert "actions_executed" in combined
+    assert "max_act_calls" in combined
+
+    codex_adapted = adapt_stateless_system_prompt(
+        "Call `python(code=...)` or `python(code)` once.",
+        transport="codex",
+        python_tool_format=True,
+    )
+    assert "tools.mcp__rpent__python(code=...)" in codex_adapted
+    assert "tools.mcp__rpent__python(code)" in codex_adapted
+    assert "`tools.mcp__rpent__python`" in codex_adapted
+
+    api_adapted = adapt_stateless_system_prompt(
+        "Call `python(code=...)` once.",
+        transport="api",
+        python_tool_format=True,
+    )
+    assert "python(code=...)" in api_adapted
+    assert PYTHON_TOOL_FORMAT_GUIDANCE in api_adapted

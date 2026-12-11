@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -51,6 +52,31 @@ _BASE_NON_RETRYABLE_PATTERNS: tuple[str, ...] = (
     "access denied",
     "invalid_request_error",
     "billing hard limit",
+    "unauthorized",
+    "forbidden",
+    "quota exceeded",
+    "usage limit exceeded",
+    "hit your usage limit",
+    "spend limit exceeded",
+)
+
+_NON_RETRYABLE_HTTP_RE = re.compile(
+    r"(?:^\s*(401|403)\s*$"
+    r"|(?:http(?:\s+status)?|status(?:\s+code)?|unexpected\s+status"
+    r"|http_status_code|httpstatuscode|error\s+code|code)\s*[:=]?\s*(401|403)\b"
+    r"|\b(401|403)\s+(?:unauthorized|forbidden)\b)",
+    re.IGNORECASE,
+)
+
+_TRANSIENT_HTTP_RE = re.compile(
+    r"(?:^\s*(408|429|500|502|503|504)\s*$"
+    r"|(?:http(?:\s+status)?|status(?:\s+code)?|unexpected\s+status"
+    r"|http_status_code|httpstatuscode|error\s+code|code)\s*[:=]?\s*"
+    r"(408|429|500|502|503|504)\b"
+    r"|\b(408|429|500|502|503|504)\s+(?:request\s+timeout|too\s+many\s+requests"
+    r"|internal\s+server\s+error|bad\s+gateway|service\s+unavailable"
+    r"|gateway\s+timeout)\b)",
+    re.IGNORECASE,
 )
 
 _BASE_TRANSIENT_PATTERNS: tuple[str, ...] = (
@@ -192,6 +218,14 @@ def _walk_codex_error(
         for key in _STATUS_KEYS:
             if type(raw := get_field(val, key)) is int:
                 statuses.add(raw)
+        resp = getattr(val, "response", None)
+        if resp is not None:
+            for key in _STATUS_KEYS:
+                if type(raw := get_field(resp, key)) is int:
+                    statuses.add(raw)
+        cause = getattr(val, "__cause__", None)
+        if cause is not None and cause is not val:
+            _walk_codex_error(cause, codes, statuses, texts, depth + 1)
         return
     if not isinstance(val, Mapping) and (unwrapped := unwrap(val)) is not val:
         _walk_codex_error(unwrapped, codes, statuses, texts, depth + 1)
@@ -210,7 +244,9 @@ def _walk_codex_error(
 
 def _classify_base_error(items: tuple[Any, ...], texts: list[str]) -> ErrorKind:
     lower_texts = [t.lower() for t in texts if t]
-    if any(p in txt for txt in lower_texts for p in _BASE_NON_RETRYABLE_PATTERNS):
+    if any(
+        p in txt for txt in lower_texts for p in _BASE_NON_RETRYABLE_PATTERNS
+    ) or any(_NON_RETRYABLE_HTTP_RE.search(txt) for txt in texts if txt):
         return "non_retryable"
     for item in items:
         if isinstance(
@@ -228,7 +264,9 @@ def _classify_base_error(items: tuple[Any, ...], texts: list[str]) -> ErrorKind:
             with contextlib.suppress(Exception):
                 if openai_codex.is_retryable_error(item):
                     return "transient"
-    if any(p in txt for txt in lower_texts for p in _BASE_TRANSIENT_PATTERNS):
+    if any(p in txt for txt in lower_texts for p in _BASE_TRANSIENT_PATTERNS) or any(
+        _TRANSIENT_HTTP_RE.search(txt) for txt in texts if txt
+    ):
         return "transient"
     return "unknown"
 

@@ -17,9 +17,8 @@
 from __future__ import annotations
 
 import json
-import re
+import time
 from collections.abc import Sequence
-from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -28,24 +27,44 @@ from pydantic_ai import (
     BinaryContent,
     CallToolsNode,
     ModelRequestNode,
+    ModelRetry,
     ModelSettings,
     RunContext,
     TextPart,
     ToolCallPart,
 )
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
+from pydantic_ai.capabilities.abstract import (
+    AgentNode,
+    NodeResult,
+    ValidatedToolArgs,
+    WrapModelRequestHandler,
+    WrapNodeRunHandler,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.exceptions import UnexpectedModelBehavior
-from pydantic_ai.messages import ModelRequest, SystemPromptPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    SystemPromptPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.result import FinalResult
+from pydantic_ai.tools import ToolDefinition
 from pydantic_graph import End
 
-from rpent.code_policy.runtime import MAX_SOURCE_BYTES
-from rpent.planner.model_settings import ModelRequestOverrides
+from rpent.planner.model_settings import (
+    ModelRequestOverrides,
+    apply_model_request_overrides,
+)
+from rpent.planner.stateless.artifacts import StatelessArtifacts, build_stop_info
 from rpent.planner.stateless.history import (
     DEFAULT_MAX_INPUT_TOKENS,
     CellRecord,
+    ContextBudgetExceededError,
     HistoryStore,
     render_history_first_prompt,
 )
@@ -53,7 +72,16 @@ from rpent.planner.stateless.observation import (
     ObservationCollector,
     ObservationSnapshot,
 )
-from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.stateless.policy_tools import (
+    StatelessCodePolicyTools,
+    validate_program,
+)
+from rpent.planner.stateless.retry import (
+    RetryBudget,
+    RetryStats,
+    WallBudgetExhaustedError,
+    run_with_transient_retries,
+)
 from rpent.utils.logging import get_logger
 
 logger = get_logger("stateless")
@@ -64,48 +92,6 @@ _NO_CODE_RETRY_PROMPT = (
     "No Python cell was executed. Call the python tool to take action "
     "or call robo.finish(status=..., summary=...) inside Python."
 )
-
-
-def _validate_program(value: Any) -> str:
-    """Validate one ``python(code=...)`` submission payload without executing it.
-
-    Checks:
-    1. ``value`` is a dict with strictly one key ``"code"`` (no extra fields).
-    2. ``code`` is a non-empty ``str`` whose UTF-8 encoding is at most 64 KiB.
-    3. ``compile(code, "<python_cell>", "exec")`` succeeds cleanly.
-    """
-    if not isinstance(value, dict):
-        raise ValueError("python tool arguments must be a JSON object")
-    keys = set(value.keys())
-    if "code" not in keys:
-        raise ValueError("missing required field: code")
-    extra = sorted(keys - {"code"})
-    if extra:
-        raise ValueError(f"unexpected argument(s): {', '.join(extra)}")
-    code = value["code"]
-    if not isinstance(code, str):
-        raise TypeError("code must be a string")
-    if len(code) < 1:
-        raise ValueError("code must be a non-empty string")
-    if len(code.encode("utf-8")) > MAX_SOURCE_BYTES:
-        raise ValueError("Python source must be no larger than 64 KiB")
-    compile(code, "<python_cell>", "exec")
-    return code
-
-
-def _parse_tool_call_args(call: ToolCallPart) -> dict[str, Any]:
-    raw_args = call.args
-    if isinstance(raw_args, dict):
-        return raw_args
-    if isinstance(raw_args, str):
-        try:
-            parsed = json.loads(raw_args)
-        except json.JSONDecodeError as exc:
-            raise ValueError("arguments must be a valid JSON object") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError("python tool arguments must be a JSON object")
-        return parsed
-    raise ValueError("python tool arguments must be a JSON object")
 
 
 def _extract_response_text(parts: Sequence[Any]) -> str:
@@ -130,15 +116,19 @@ def _extract_plain_text(node: AgentNode[Any], result: End[FinalResult[Any]]) -> 
 
 
 class StatelessCompaction(AbstractCapability[Any]):
-    """Rebuild each model request from deterministic history and fresh observation.
+    """4-hook stateless compaction, validation, retry, and artifact capability.
 
-    Each turn increments the turn counter, resets per-turn cell admission on
-    ``StatelessCodePolicyTools``, collects a read-only observation snapshot,
-    and replaces ``request_context.messages`` with a single system+user request
-    containing the history-first Markdown prompt and labeled camera images.
-    Before ``CallToolsNode`` runs, responses are validated on the host so that
-    abnormal finish reasons, multi-tool or non-python responses, and invalid
-    Python submissions are rejected with zero side effects.
+    Hooks:
+    - ``wrap_node_run``: deterministic turn progression, wall-budget / tool-limit /
+      context-window gating, response structure checks, turn artifact persistence,
+      and finish/budget short-circuiting.
+    - ``wrap_model_request``: in-place single-request transient retry via
+      ``run_with_transient_retries`` without restarting ``agent.run()``.
+    - ``wrap_tool_execute``: zero-side-effect ``validate_program`` pre-check with
+      in-turn ``ModelRetry`` repair and submission artifact persistence.
+    - ``before_model_request``: single-copy JSONL history-first prompt replacement
+      across turns, while preserving the current turn's broken code +
+      ``RetryPromptPart`` tail during in-turn repair.
     """
 
     def __init__(
@@ -149,14 +139,18 @@ class StatelessCompaction(AbstractCapability[Any]):
         system_prompt: str = "",
         *,
         context_window: int | None = None,
-        max_turns: int = 120,
+        max_turns: int | None = 120,
         max_no_code_retries: int = 3,
         max_repair_attempts: int = 3,
         model_overrides: ModelRequestOverrides | None = None,
         output_dir: Path | str | None = None,
         history: HistoryStore | None = None,
+        retry_budget: RetryBudget | None = None,
+        retry_stats: RetryStats | None = None,
+        artifacts: StatelessArtifacts | None = None,
+        fail_closed: bool = False,
     ) -> None:
-        if max_turns < 1:
+        if max_turns is not None and max_turns < 1:
             raise ValueError("max_turns must be positive")
         if max_no_code_retries < 0:
             raise ValueError("max_no_code_retries must be non-negative")
@@ -174,16 +168,33 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._max_repair_attempts = max_repair_attempts
         self._model_overrides = model_overrides
         self._output_dir = Path(output_dir) if output_dir is not None else None
+        self._artifacts = (
+            artifacts if artifacts is not None else StatelessArtifacts(self._output_dir)
+        )
         self._history = history if history is not None else HistoryStore()
+        self._retry_budget = retry_budget
+        self._retry_stats = retry_stats
+        self._fail_closed = fail_closed
+
         self._turn = 0
+        self._turn_started: float | None = None
         self._no_code_retries = 0
         self._repair_attempts = 0
-        self._pending_repair = False
-        self._pending_transient_retry = False
+        self._in_repair = False
+        self._repair_exhausted_msg: str | None = None
         self._pending_instruction: str | None = None
         self._last_snapshot: ObservationSnapshot | None = None
         self._last_observation_summary = ""
+        self._prepared_turn_messages: list[ModelMessage] | None = None
+        self._turn_base_messages: list[ModelMessage] | None = None
+        self._turn_request_text = ""
+        self._turn_image_paths: list[str] = []
+        self._turn_submission_attempts: list[dict[str, Any]] = []
         self._abnormal_finish_reasons: list[tuple[int, str]] = []
+        self._terminal_stop_reason: str | None = None
+        self._terminal_stop_info: dict[str, Any] | None = None
+        self._native_finish_result: dict[str, Any] | None = None
+        self._model_request_retries_exhausted = False
         self._policy_tools.set_cell_callback(self._on_cell_record)
 
     @property
@@ -201,10 +212,30 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Return ``(turn, finish_reason)`` pairs observed on abnormal responses."""
         return tuple(self._abnormal_finish_reasons)
 
-    def prepare_transient_retry(self) -> None:
-        """Keep the current turn and observation snapshot on the next retry request."""
-        if self._turn > 0:
-            self._pending_transient_retry = True
+    @property
+    def terminal_stop_reason(self) -> str | None:
+        """Return the deterministic terminal stop reason recorded by the capability."""
+        return self._terminal_stop_reason
+
+    @property
+    def terminal_stop_info(self) -> dict[str, Any] | None:
+        """Return the structured ``stop_info`` dict recorded by the capability."""
+        return self._terminal_stop_info
+
+    @property
+    def native_finish_result(self) -> dict[str, Any] | None:
+        """Return the native task-success payload captured from an observation snapshot."""
+        return self._native_finish_result
+
+    @property
+    def artifacts(self) -> StatelessArtifacts:
+        """Return the stateless artifact writer."""
+        return self._artifacts
+
+    @property
+    def max_repair_attempts(self) -> int:
+        """Return the configured per-turn compile/schema repair limit."""
+        return self._max_repair_attempts
 
     def close(self) -> None:
         """Detach the cell-record callback from the underlying policy toolkit."""
@@ -214,64 +245,77 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Persist a completed cell record into the deterministic history store."""
         self._history.append_cell(record)
 
-    def _save_input_images(self, images: Sequence[Any]) -> None:
-        if self._output_dir is None or not images:
-            return
-        img_dir = self._output_dir / "input-images"
-        img_dir.mkdir(parents=True, exist_ok=True)
-        for idx, img in enumerate(images):
-            media_type = getattr(img, "media_type", "image/png")
-            ext = ".jpg" if media_type == "image/jpeg" else ".png"
-            raw_label = str(getattr(img, "label", "") or f"image_{idx}")
-            safe_label = (
-                re.sub(r"[^A-Za-z0-9._-]+", "_", raw_label).strip("_") or f"image_{idx}"
-            )
-            img_bytes = img.data if hasattr(img, "data") else img.image_bytes
-            path = img_dir / f"turn_{self._turn:04d}_{idx:02d}_{safe_label}{ext}"
-            path.write_bytes(img_bytes)
-
-    def _save_submission(
-        self, code: str, args: dict[str, Any], tool_call_id: str | None
+    def _set_terminal_stop(
+        self,
+        reason: str,
+        *,
+        detail: str | None = None,
+        category: str | None = None,
+        execution_certain: bool = True,
     ) -> None:
-        if self._output_dir is None:
-            return
-        sub_dir = self._output_dir / "submissions"
-        sub_dir.mkdir(parents=True, exist_ok=True)
-        (sub_dir / f"turn_{self._turn:04d}.py").write_text(code, encoding="utf-8")
-        receipt = {
-            "accepted": True,
-            "planner_turn": self._turn,
-            "tool_call_id": tool_call_id,
-            "motion_attempted": False,
-        }
-        (sub_dir / f"turn_{self._turn:04d}.json").write_text(
-            json.dumps(
-                {"arguments": args, "receipt": receipt},
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        self._terminal_stop_reason = reason
+        self._terminal_stop_info = build_stop_info(
+            reason=reason,
+            category=category,
+            detail=detail,
+            execution_certain=execution_certain,
         )
 
-    def _apply_model_overrides(self, request_context: ModelRequestContext) -> None:
-        settings = dict(request_context.model_settings or {})
-        overrides = self._model_overrides
-        if overrides is not None:
-            for field_name in ("temperature", "top_p", "presence_penalty"):
-                value = getattr(overrides, field_name)
-                if value is not None:
-                    settings[field_name] = float(value)
-            if overrides.seed is not None:
-                settings["seed"] = overrides.seed
-            if overrides.extra_body is not None:
-                settings["extra_body"] = deepcopy(overrides.extra_body)
-            settings["parallel_tool_calls"] = (
-                False
-                if overrides.parallel_tool_calls is None
-                else overrides.parallel_tool_calls
+    def _tool_limit_reached(self) -> bool:
+        if self._max_turns is None:
+            return False
+        return (
+            self._policy_tools.tool_calls_used >= self._max_turns
+            or len(self._history.records) >= self._max_turns
+        )
+
+    def _render_turn_messages(
+        self,
+        snapshot: ObservationSnapshot,
+        *,
+        extra_instruction: str | None = None,
+    ) -> tuple[list[ModelMessage], str]:
+        display_max_turns = self._max_turns if self._max_turns is not None else 120
+        execution_limits = {
+            **self._policy_tools.execution_limits,
+            "max_cells": display_max_turns,
+        }
+        prompt_text = render_history_first_prompt(
+            task_prompt=self._task_prompt,
+            history=self._history,
+            observation=snapshot,
+            turn=self._turn,
+            max_turns=display_max_turns,
+            namespace_epoch=self._policy_tools.namespace_epoch,
+            execution_limits=execution_limits,
+            context_window=self._context_window,
+            system_prompt=self._system_prompt,
+            extra_instruction=extra_instruction,
+            fail_closed=self._fail_closed,
+        )
+        user_parts: list[Any] = [prompt_text]
+        for img in snapshot.images:
+            if img.label:
+                user_parts.append(img.label)
+            img_bytes = img.data if hasattr(img, "data") else img.image_bytes
+            user_parts.append(BinaryContent(data=img_bytes, media_type=img.media_type))
+        messages: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart(content=self._system_prompt),
+                    UserPromptPart(content=user_parts),
+                ]
             )
-        else:
+        ]
+        return messages, prompt_text
+
+    def _apply_model_overrides(self, request_context: ModelRequestContext) -> None:
+        overrides = self._model_overrides
+        settings = apply_model_request_overrides(
+            request_context.model_settings or {},
+            overrides,
+        )
+        if overrides is None or overrides.parallel_tool_calls is None:
             settings["parallel_tool_calls"] = False
 
         allow_text_output = overrides is not None and overrides.tool_choice == "auto"
@@ -289,74 +333,168 @@ class StatelessCompaction(AbstractCapability[Any]):
         ctx: RunContext[Any],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Replace message history with a fresh history-first stateless prompt."""
+        """Replace message history with a single-copy prompt or preserve repair tail."""
         del ctx
-        reusing_turn = self._pending_repair or self._pending_transient_retry
-        self._pending_repair = False
-        self._pending_transient_retry = False
+        if self._in_repair and self._turn_base_messages is not None:
+            tail_start: int | None = None
+            for idx in range(len(request_context.messages) - 1, -1, -1):
+                msg = request_context.messages[idx]
+                if isinstance(msg, ModelRequest) and any(
+                    isinstance(part, RetryPromptPart) for part in msg.parts
+                ):
+                    if idx > 0 and isinstance(
+                        request_context.messages[idx - 1], ModelResponse
+                    ):
+                        tail_start = idx - 1
+                        break
+            if tail_start is None:
+                for idx in range(len(request_context.messages) - 1, -1, -1):
+                    if isinstance(request_context.messages[idx], ModelResponse):
+                        tail_start = idx
+                        break
+            if tail_start is not None:
+                repair_tail = list(request_context.messages[tail_start:])
+                request_context.messages = [*self._turn_base_messages, *repair_tail]
+            else:
+                request_context.messages = list(self._turn_base_messages)
+            self._apply_model_overrides(request_context)
+            return request_context
 
-        if reusing_turn and self._last_snapshot is not None:
-            snapshot = self._last_snapshot
-        else:
-            self._turn += 1
-            self._repair_attempts = 0
-            self._policy_tools.begin_turn(self._turn)
-            snapshot = self._observation_collector.collect()
-            self._last_snapshot = snapshot
-            self._last_observation_summary = snapshot.summary
-            self._save_input_images(snapshot.images)
+        if self._prepared_turn_messages is not None:
+            messages = self._prepared_turn_messages
+            self._prepared_turn_messages = None
+            request_context.messages = list(messages)
+            self._apply_model_overrides(request_context)
+            return request_context
+
+        # Fallback path when before_model_request is invoked directly without wrap_node_run.
+        self._turn += 1
+        self._turn_started = time.monotonic()
+        self._repair_attempts = 0
+        self._in_repair = False
+        self._repair_exhausted_msg = None
+        self._turn_submission_attempts = []
+        self._policy_tools.begin_turn(self._turn)
+        snapshot = self._observation_collector.collect()
+        self._last_snapshot = snapshot
+        self._last_observation_summary = snapshot.summary
+        saved_imgs = self._artifacts.save_input_images(self._turn, snapshot.images)
+        self._turn_image_paths = [str(path) for path in saved_imgs]
 
         extra_instruction = self._pending_instruction
         self._pending_instruction = None
-
-        execution_limits = {
-            **self._policy_tools.execution_limits,
-            "max_cells": self._max_turns,
-        }
-        prompt_text = render_history_first_prompt(
-            task_prompt=self._task_prompt,
-            history=self._history,
-            observation=snapshot,
-            turn=self._turn,
-            max_turns=self._max_turns,
-            namespace_epoch=self._policy_tools.namespace_epoch,
-            execution_limits=execution_limits,
-            context_window=self._context_window,
-            system_prompt=self._system_prompt,
-            extra_instruction=extra_instruction,
+        messages, prompt_text = self._render_turn_messages(
+            snapshot, extra_instruction=extra_instruction
         )
-
-        user_parts: list[Any] = [prompt_text]
-        for img in snapshot.images:
-            if img.label:
-                user_parts.append(img.label)
-            img_bytes = img.data if hasattr(img, "data") else img.image_bytes
-            user_parts.append(BinaryContent(data=img_bytes, media_type=img.media_type))
-
-        request_context.messages = [
-            ModelRequest(
-                parts=[
-                    SystemPromptPart(content=self._system_prompt),
-                    UserPromptPart(content=user_parts),
-                ]
-            )
-        ]
-
+        self._turn_request_text = prompt_text
+        self._turn_base_messages = messages
+        request_context.messages = list(messages)
         self._apply_model_overrides(request_context)
         return request_context
+
+    async def wrap_model_request(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: ModelRequestContext,
+        handler: WrapModelRequestHandler,
+    ) -> ModelResponse:
+        """Retry transient single-request failures in-place without restarting the run."""
+        del ctx
+        if self._retry_budget is None:
+            return await handler(request_context)
+        self._model_request_retries_exhausted = False
+        try:
+            return await run_with_transient_retries(
+                lambda _attempt_timeout_s: handler(request_context),
+                budget=self._retry_budget,
+                stats=self._retry_stats,
+                turn=self._turn,
+                can_retry=lambda: self._policy_tools.cells_in_turn == 0,
+            )
+        except Exception:
+            self._model_request_retries_exhausted = True
+            raise
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Validate ``python`` submissions with zero side effects before execution."""
+        del ctx, tool_def
+        if call.tool_name != PYTHON_TOOL_NAME:
+            return await handler(args)
+
+        try:
+            code = validate_program(args)
+        except (ValueError, TypeError, SyntaxError) as exc:
+            err_detail = f"{type(exc).__name__}: {exc}"
+            self._turn_submission_attempts.append(
+                {
+                    "attempt": len(self._turn_submission_attempts) + 1,
+                    "accepted": False,
+                    "error": err_detail,
+                    "tool_call_id": call.tool_call_id,
+                }
+            )
+            if self._repair_attempts < self._max_repair_attempts:
+                self._repair_attempts += 1
+                self._in_repair = True
+                raise ModelRetry(
+                    f"Python submission rejected before execution ({err_detail}). "
+                    "No cell was executed and no budget was consumed. Fix the code "
+                    f"and call python(code=...) again (repair attempt "
+                    f"{self._repair_attempts}/{self._max_repair_attempts})."
+                ) from exc
+            self._repair_attempts = 0
+            self._in_repair = False
+            exhausted_msg = (
+                f"model did not submit valid source after "
+                f"{self._max_repair_attempts} repair attempt(s): {err_detail}"
+            )
+            self._history.append_note(self._turn, exhausted_msg)
+            self._repair_exhausted_msg = exhausted_msg
+            return json.dumps({"error": exhausted_msg, "code": "validation_exhausted"})
+
+        self._repair_attempts = 0
+        self._in_repair = False
+        self._turn_submission_attempts.append(
+            {
+                "attempt": len(self._turn_submission_attempts) + 1,
+                "accepted": True,
+                "error": None,
+                "tool_call_id": call.tool_call_id,
+            }
+        )
+        self._artifacts.save_submission(
+            turn=self._turn,
+            code=code,
+            arguments=args,
+            cell_id=f"cell_{self._turn:04d}",
+            tool_call_id=call.tool_call_id,
+        )
+        return await handler(args)
 
     def _retry_or_end_no_code(
         self, *, hint: str, fallback_output: str
     ) -> NodeResult[Any]:
+        self._in_repair = False
+        self._repair_attempts = 0
         if self._no_code_retries < self._max_no_code_retries:
             self._no_code_retries += 1
             self._pending_instruction = hint
             return ModelRequestNode(
                 request=ModelRequest(parts=[UserPromptPart(content=hint)])
             )
+        self._set_terminal_stop("model_output", detail=fallback_output)
         return End(FinalResult(output=fallback_output))
 
-    def _validate_before_tool_call(
+    def _validate_model_response_node(
         self, result: CallToolsNode[Any, Any]
     ) -> NodeResult[Any]:
         response = result.model_response
@@ -376,6 +514,8 @@ class StatelessCompaction(AbstractCapability[Any]):
                 self._history.append_note(self._turn, text)
             if self._no_code_retries < self._max_no_code_retries:
                 self._no_code_retries += 1
+                self._in_repair = False
+                self._repair_attempts = 0
                 hint = (
                     f"Previous response ended abnormally ({err_msg}). "
                     "No tool call was executed. Call the python tool with a "
@@ -408,72 +548,189 @@ class StatelessCompaction(AbstractCapability[Any]):
                 )
             return self._retry_or_end_no_code(hint=hint, fallback_output=text or hint)
 
-        call = tool_calls[0]
-        try:
-            parsed_args = _parse_tool_call_args(call)
-            code = _validate_program(parsed_args)
-        except (ValueError, TypeError, SyntaxError) as exc:
-            err_detail = f"{type(exc).__name__}: {exc}"
-            if self._repair_attempts < self._max_repair_attempts:
-                self._repair_attempts += 1
-                self._pending_repair = True
-                hint = (
-                    f"Python submission rejected before execution ({err_detail}). "
-                    "No cell was executed and no budget was consumed. Fix the code "
-                    f"and call python(code=...) again (repair attempt "
-                    f"{self._repair_attempts}/{self._max_repair_attempts})."
-                )
-                self._pending_instruction = hint
-                return ModelRequestNode(
-                    request=ModelRequest(parts=[UserPromptPart(content=hint)])
-                )
-            self._repair_attempts = 0
-            exhausted_msg = (
-                f"model did not submit valid source after "
-                f"{self._max_repair_attempts} repair attempt(s): {err_detail}"
-            )
-            self._history.append_note(self._turn, exhausted_msg)
-            return self._retry_or_end_no_code(
-                hint=(f"{exhausted_msg}. Call the python tool with valid Python code."),
-                fallback_output=exhausted_msg,
-            )
-
-        self._repair_attempts = 0
-        self._pending_repair = False
-        self._save_submission(code, parsed_args, call.tool_call_id)
+        # Single `python` tool call: hand off to CallToolsNode so wrap_tool_execute
+        # performs zero-side-effect validation and in-turn ModelRetry repair.
         return result
 
-    async def after_node_run(
+    async def _run_model_request_node(
+        self,
+        node: ModelRequestNode[Any, Any],
+        handler: WrapNodeRunHandler[Any],
+    ) -> NodeResult[Any]:
+        if self._retry_budget is None:
+            return await handler(node)
+
+        first_attempt = True
+
+        async def _attempt(_attempt_timeout_s: float | None) -> NodeResult[Any]:
+            nonlocal first_attempt
+            self._model_request_retries_exhausted = False
+            if first_attempt:
+                first_attempt = False
+                return await handler(node)
+            if not self._in_repair and self._turn_base_messages is not None:
+                self._prepared_turn_messages = self._turn_base_messages
+            return await handler(ModelRequestNode(request=node.request))
+
+        return await run_with_transient_retries(
+            _attempt,
+            budget=self._retry_budget,
+            stats=self._retry_stats,
+            turn=self._turn,
+            can_retry=lambda: (
+                not self._model_request_retries_exhausted
+                and self._policy_tools.cells_in_turn == 0
+            ),
+        )
+
+    async def wrap_node_run(
         self,
         ctx: RunContext[Any],
         *,
         node: AgentNode[Any],
-        result: NodeResult[Any],
+        handler: WrapNodeRunHandler[Any],
     ) -> NodeResult[Any]:
-        """Validate model outputs before tool execution and short-circuit on finish."""
+        """Enforce deterministic turn gating, response checks, artifacts, and stops."""
         del ctx
+        if isinstance(node, ModelRequestNode) and not self._in_repair:
+            if self._retry_budget is not None:
+                _, wall_detail = self._retry_budget.compute_attempt_timeout_s(
+                    turn=self._turn + 1, attempt_index=1
+                )
+                if wall_detail is not None:
+                    self._set_terminal_stop(
+                        "wall_budget_exhausted",
+                        category="timeout",
+                        detail=wall_detail,
+                    )
+                    return End(FinalResult(output=wall_detail))
+
+            if self._tool_limit_reached():
+                detail = f"Tool call limit reached ({self._max_turns})"
+                self._set_terminal_stop("tool_limit", detail=detail)
+                return End(FinalResult(output="Tool call limit reached"))
+
+            self._turn += 1
+            self._turn_started = time.monotonic()
+            self._repair_attempts = 0
+            self._in_repair = False
+            self._repair_exhausted_msg = None
+            self._turn_submission_attempts = []
+            self._turn_request_text = ""
+            self._turn_image_paths = []
+            self._policy_tools.begin_turn(self._turn)
+            snapshot = self._observation_collector.collect()
+            self._last_snapshot = snapshot
+            self._last_observation_summary = snapshot.summary
+            native_finish = getattr(snapshot, "native_finish", None)
+            if native_finish is not None:
+                self._native_finish_result = native_finish
+                self._set_terminal_stop(
+                    "native_task_success",
+                    detail=(
+                        str(native_finish.get("summary"))
+                        if isinstance(native_finish, dict)
+                        and native_finish.get("summary")
+                        else None
+                    ),
+                )
+                return End(FinalResult(output=native_finish))
+            if getattr(snapshot, "is_error", False):
+                err_detail = getattr(snapshot, "error", None) or "observation failed"
+                execution_uncertain = bool(
+                    getattr(snapshot, "execution_uncertain", False)
+                )
+                self._set_terminal_stop(
+                    "host_error",
+                    detail=str(err_detail),
+                    execution_certain=not execution_uncertain,
+                )
+                return End(FinalResult(output=err_detail))
+            saved_imgs = self._artifacts.save_input_images(self._turn, snapshot.images)
+            self._turn_image_paths = [str(path) for path in saved_imgs]
+
+            extra_instruction = self._pending_instruction
+            self._pending_instruction = None
+            try:
+                messages, prompt_text = self._render_turn_messages(
+                    snapshot, extra_instruction=extra_instruction
+                )
+            except ContextBudgetExceededError as exc:
+                detail = str(exc)
+                self._set_terminal_stop("token_window_exceeded", detail=detail)
+                return End(FinalResult(output=detail))
+            self._turn_request_text = prompt_text
+            self._prepared_turn_messages = messages
+            self._turn_base_messages = messages
+
+        try:
+            if isinstance(node, ModelRequestNode):
+                result = await self._run_model_request_node(node, handler)
+            else:
+                result = await handler(node)
+        except WallBudgetExhaustedError as exc:
+            reason = (
+                "retry_wall_budget_exhausted"
+                if exc.retry_blocked
+                else "wall_budget_exhausted"
+            )
+            self._set_terminal_stop(reason, category="timeout", detail=exc.detail)
+            return End(FinalResult(output=exc.detail))
+
         if isinstance(node, ModelRequestNode) and isinstance(result, CallToolsNode):
-            return self._validate_before_tool_call(result)
+            return self._validate_model_response_node(result)
 
         if isinstance(node, CallToolsNode):
+            elapsed_s = (
+                round(time.monotonic() - self._turn_started, 4)
+                if self._turn_started is not None
+                else 0.0
+            )
+            self._artifacts.save_turn(
+                self._turn,
+                {
+                    "turn": self._turn,
+                    "request_text": self._turn_request_text,
+                    "images": list(self._turn_image_paths),
+                    "submission_attempts": list(self._turn_submission_attempts),
+                    "cells_in_turn": self._policy_tools.cells_in_turn,
+                    "elapsed_s": elapsed_s,
+                },
+            )
+            if self._repair_exhausted_msg is not None:
+                exhausted_msg = self._repair_exhausted_msg
+                self._repair_exhausted_msg = None
+                return self._retry_or_end_no_code(
+                    hint=(
+                        f"{exhausted_msg}. Call the python tool with valid Python code."
+                    ),
+                    fallback_output=exhausted_msg,
+                )
             if self._policy_tools.cells_in_turn > 0:
                 self._no_code_retries = 0
+                self._repair_attempts = 0
+                self._in_repair = False
             if self._policy_tools.finish_result is not None:
+                self._set_terminal_stop("finish")
                 return End(FinalResult(output=self._policy_tools.finish_result))
+            if self._tool_limit_reached():
+                detail = f"Tool call limit reached ({self._max_turns})"
+                self._set_terminal_stop("tool_limit", detail=detail)
+                return End(FinalResult(output="Tool call limit reached"))
 
         if isinstance(result, End):
             if self._policy_tools.finish_result is not None:
+                if self._terminal_stop_reason is None:
+                    self._set_terminal_stop("finish")
                 return End(FinalResult(output=self._policy_tools.finish_result))
+            if self._terminal_stop_reason is not None:
+                return result
             text = _extract_plain_text(node, result)
             if text:
                 self._history.append_note(self._turn, text)
-            if self._no_code_retries < self._max_no_code_retries:
-                self._no_code_retries += 1
-                self._pending_instruction = _NO_CODE_RETRY_PROMPT
-                return ModelRequestNode(
-                    request=ModelRequest(
-                        parts=[UserPromptPart(content=_NO_CODE_RETRY_PROMPT)]
-                    )
-                )
+            return self._retry_or_end_no_code(
+                hint=_NO_CODE_RETRY_PROMPT,
+                fallback_output=text or _NO_CODE_RETRY_PROMPT,
+            )
 
         return result

@@ -36,7 +36,9 @@ RPent 将任务规划、工具执行和环境运行分开：规划器选择工�
    * - 组件
      - 职责
    * - Planner
-     - 选择工具、维护模型交互并返回 ``PlannerResult``。``api`` 使用 Pydantic AI 原生循环，并通过 Harness 的分级上下文压缩管理历史；``claude_code`` 和 ``codex`` 使用各自的 SDK，``gemini_cli`` 和 ``opencode`` 复用 ``rpent/planner/utils/acp.py`` 中的 ACP 驱动。LIBERO Flash 执行保存的计划。
+     - 选择工具、维护模型交互并返回 ``PlannerResult``。``api`` 使用 Pydantic AI 原生循环，并通过 Harness 的分级上下文压缩管理历史（``--policy-mode stateless`` 下改用 4-hook ``StatelessCompaction`` capability）；``claude_code`` 和 ``codex`` 使用各自的 SDK（``codex`` 在 ``--policy-mode stateless`` 下使用 Submit-then-Execute 的 ``codex_driver.py``），``gemini_cli`` 和 ``opencode`` 复用 ``rpent/planner/utils/acp.py`` 中的 ACP 驱动。LIBERO Flash 执行保存的计划。
+   * - Code policy
+     - 位于 ``rpent/code_policy/``，提供策略模式判定（``POLICY_MODES``、``is_code_policy()``）与沙箱 Python cell 运行期（``CodeSession``、``CodePolicyTools``）。无状态规划器共享组件（``history``、``observation``、``policy_tools``、``retry``、``artifacts``）位于 ``rpent/planner/stateless/``。
    * - Toolkit
      - 定义工具参数、分发调用、保存状态，并将工具返回值转换为供规划器读取的 ``ToolResult``。
    * - Environment service
@@ -64,11 +66,14 @@ RPent 将任务规划、工具执行和环境运行分开：规划器选择工�
 .. code-block:: text
 
    rpent/            # 核心：契约、调度、模型基类
+     code_policy/    # 策略模式判定（is_code_policy）与沙箱运行期 CodeSession
      components/     # 机器人包所对接服务的核心契约
        env/          # 环境契约、client、facade、动作规格
        models/       # 模型契约、client、facade、后端注册、平台助手
      cli/            # CLI、Dashboard 启动器、记忆与安装命令
-     planner/        # 模型后端与 Planner 基类
+     planner/        # 模型后端、请求参数覆写与 Planner 基类
+       stateless/    # 无状态 PyRUA：StatelessCompaction（4-hook）、codex_driver.py（Submit-then-Execute），
+                     # 以及共享的 history、observation、policy_tools、retry 与 artifacts 模块
      prompt/         # 共享提示词拼装
      session/        # Session 与任务生命周期
      dashboard/      # Web UI 与事件投递

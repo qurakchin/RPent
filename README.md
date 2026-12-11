@@ -47,6 +47,7 @@ RPent is built for four kinds of users:
 
 ## What's NEW!
 
+- [2026/12] 🔥 Added stateless PyRUA Mode (`--policy-mode stateless`) for `api` and `codex` planners with single-cell-per-turn history-first execution, plus `--model-settings` for overriding API planner request parameters. See the [PyRUA guide](https://rpent.readthedocs.io/en/latest/rst_source/guides/pyrua.html) and [API planner guide](https://rpent.readthedocs.io/en/latest/rst_source/guides/configure_planner.html#planner-api).
 - [2026/12] 🔥 Added tiered context compaction for the API planner (`--planner api`): once context usage reaches 80% of the context window, the planner trims oversized messages, deduplicates repeated file reads, and clears older tool outputs; it summarizes earlier turns only if usage remains above that threshold. See the [API planner guide](https://rpent.readthedocs.io/en/latest/rst_source/guides/configure_planner.html#planner-api).
 - [2026/12] 🔥 In PyRUA Mode (`--policy-mode code`), the planner writes Python to choose the next robot action from tool results, and `--no-am` enables direct control without an action model on supported robots. With DeepSeek V4.1 Flash, the API planner reached **83.50% (668/800)** on LIBERO-PRO. See the [PyRUA guide](https://rpent.readthedocs.io/en/latest/rst_source/guides/pyrua.html).
 - [2026/12] 🔥 Unified RoboTwin 2.0, LIBERO / LIBERO-PRO, and RoboCasa365 onto a shared planner prompt workflow, cutting combined prompt length by **82.5%** and mean solved-episode runtime by **18.5%** while maintaining task success (38/60 vs. 37/60 across 20 cells per benchmark with the API planner and DeepSeek V4.1 Flash). See the [developer prompt guide](https://rpent.readthedocs.io/en/latest/rst_source/development/add_robot.html#add-robot-prompts).
@@ -91,6 +92,7 @@ RPent is built for four kinds of users:
           <li><b>Policy Mode</b>
             <ul>
               <li><a href="https://rpent.readthedocs.io/en/latest/rst_source/guides/pyrua.html">PyRUA Mode (<code>--policy-mode code</code>)</a> (composable with the planners above) ✅</li>
+              <li><a href="https://rpent.readthedocs.io/en/latest/rst_source/guides/pyrua.html">Stateless PyRUA Mode (<code>--policy-mode stateless</code>)</a> (<code>api</code> &amp; <code>codex</code>) ✅</li>
             </ul>
           </li>
         </ul>
@@ -199,7 +201,7 @@ rpent --robot libero --libero-type pro --suite libero_object_swap --task 2 --see
   --planner claude_code --model claude-opus-4-8
 ```
 
-See the [planner docs](https://rpent.readthedocs.io/en/latest/rst_source/guides/configure_planner.html) to configure other planners (`api`, `codex`, `gemini_cli`, `opencode`) and model providers.
+See the [planner docs](https://rpent.readthedocs.io/en/latest/rst_source/guides/configure_planner.html) to configure other planners (`api`, `codex`, `gemini_cli`, `opencode`), model providers, and API request overrides (`--model-settings`).
 For the exploration workflow and local-memory evaluation, see [LIBERO exploration mode](https://rpent.readthedocs.io/en/latest/rst_source/simulators/libero.html#libero-exploration).
 
 ### Interactive CLI mode

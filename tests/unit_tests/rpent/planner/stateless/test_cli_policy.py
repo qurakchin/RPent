@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 from argparse import Namespace
 from pathlib import Path
@@ -197,21 +198,23 @@ def test_validate_policy_options_parses_and_validates_model_settings(
             _stub_robot(),
         )
 
-    # extra_body.reasoning_effort conflicts with --reasoning-effort high unless omitted.
-    with pytest.raises(ValueError, match="extra_body.reasoning_effort conflicts"):
-        cli_policy.validate_policy_options(
-            Namespace(
-                policy_mode="stateless",
-                planner="api",
-                reasoning_effort="high",
-                model_settings='{"extra_body": {"reasoning_effort": "low"}}',
-                explore=False,
-                tui=False,
-                interactive=False,
-                no_am=False,
-            ),
-            _stub_robot(),
-        )
+    # extra_body.reasoning_effort conflicts with --reasoning-effort high unless omitted,
+    # both in stateless and non-stateless (tools / code) modes.
+    for policy_mode in ("tools", "code", "stateless"):
+        with pytest.raises(ValueError, match="extra_body.reasoning_effort conflicts"):
+            cli_policy.validate_policy_options(
+                Namespace(
+                    policy_mode=policy_mode,
+                    planner="api",
+                    reasoning_effort="high",
+                    model_settings='{"extra_body": {"reasoning_effort": "low"}}',
+                    explore=False,
+                    tui=False,
+                    interactive=False,
+                    no_am=False,
+                ),
+                _stub_robot(),
+            )
 
     # Valid @file.json with tool_choice="auto" and omit_reasoning_effort=true succeeds.
     cfg_path = tmp_path / "settings.json"
@@ -267,38 +270,43 @@ def test_validate_policy_options_rejects_unsupported_planners(
         cli_policy.validate_policy_options(args, _stub_robot())
 
 
-@pytest.mark.parametrize(
-    ("overrides", "expected_msg"),
-    [
-        ({"explore": True}, "--policy-mode stateless cannot be used with --explore"),
-        (
-            {"dashboard": True},
-            "--policy-mode stateless cannot be used with --dashboard",
-        ),
-        ({"interactive": True}, "--policy-mode stateless cannot be used with --tui"),
-        ({"tui": True}, "--policy-mode stateless cannot be used with --tui"),
-    ],
-)
-def test_validate_policy_options_rejects_explore_dashboard_tui_and_interactive(
-    overrides: dict[str, bool], expected_msg: str, monkeypatch: pytest.MonkeyPatch
+def test_validate_policy_options_rejects_explore_and_allows_dashboard_and_tui(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(cli_policy, "nono", lambda: "/usr/bin/nono")
-    kwargs: dict[str, Any] = {
-        "policy_mode": "stateless",
-        "planner": "api",
-        "explore": False,
-        "dashboard": False,
-        "tui": False,
-        "interactive": False,
-        "no_am": False,
-        **overrides,
-    }
-    args = Namespace(**kwargs)
+    explore_args = Namespace(
+        policy_mode="stateless",
+        planner="api",
+        explore=True,
+        dashboard=False,
+        tui=False,
+        interactive=False,
+        no_am=False,
+    )
+    with pytest.raises(
+        ValueError, match="^--policy-mode stateless cannot be used with --explore$"
+    ):
+        cli_policy.validate_policy_options(explore_args, _stub_robot())
 
-    with pytest.raises(ValueError) as exc_info:
-        cli_policy.validate_policy_options(args, _stub_robot())
-    assert str(exc_info.value) == expected_msg
-    assert "--interactive" not in str(exc_info.value)
+    for allowed_overrides in (
+        {"dashboard": True},
+        {"tui": True},
+        {"interactive": True},
+    ):
+        kwargs: dict[str, Any] = {
+            "policy_mode": "stateless",
+            "planner": "api",
+            "explore": False,
+            "dashboard": False,
+            "tui": False,
+            "interactive": False,
+            "no_am": False,
+            **allowed_overrides,
+        }
+        assert (
+            cli_policy.validate_policy_options(Namespace(**kwargs), _stub_robot())
+            is None
+        )
 
 
 def test_configure_policy_injects_execution_limits_and_handles_modes(
@@ -486,3 +494,50 @@ def test_build_planner_stateless_defaults_codex_sandbox_and_cwd(
                 dashboard_events=NullDashboardEventSink(),
                 stateless=True,
             )
+
+    sig_params = inspect.signature(planner_base.build_planner).parameters
+    assert "cwd" in sig_params
+    for dead_param in ("code_timeout_s", "code_max_calls", "max_turns"):
+        assert dead_param not in sig_params
+
+
+def test_planner_cancellation_bind_invokes_callbacks_and_handles_precancelled() -> None:
+    # Synchronous callback triggered while bound, and unregistered on exit.
+    cancellation = planner_base.PlannerCancellation()
+    events: list[str] = []
+
+    with cancellation.bind(lambda: events.append("exited")):
+        pass
+    assert events == []
+
+    with (
+        cancellation.bind(lambda: events.append("first")),
+        cancellation.bind(lambda: events.append("second")),
+    ):
+        cancellation.cancel()
+        # Repeated cancel() is a no-op.
+        cancellation.cancel()
+    assert events == ["first", "second"]
+
+    # Already-cancelled instance invokes callback immediately upon entering bind().
+    immediate: list[str] = []
+    with cancellation.bind(lambda: immediate.append("now")):
+        assert immediate == ["now"]
+    assert immediate == ["now"]
+
+
+def test_cli_help_documents_stateless_defaults_and_constraints() -> None:
+    parser = cli_main._build_argparser()
+    help_by_opt = {
+        opt: action.help or ""
+        for action in parser._actions
+        for opt in action.option_strings
+    }
+    assert "600 with --policy-mode stateless" in help_by_opt["--code-timeout-s"]
+    assert "32 with --policy-mode stateless" in help_by_opt["--code-max-calls"]
+    assert "120 with --policy-mode stateless" in help_by_opt["--max-turns"]
+    assert "read-only with --policy-mode stateless" in help_by_opt["--codex-sandbox"]
+    assert "UTF-8 bytes // 3" in help_by_opt["--context-window"]
+    assert "300000" in help_by_opt["--context-window"]
+    assert "high for --policy-mode stateless" in help_by_opt["--reasoning-effort"]
+    assert "only accepts 'auto'" in help_by_opt["--model-settings"]

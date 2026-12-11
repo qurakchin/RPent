@@ -253,7 +253,9 @@ class CodePolicyTools(Toolkit):
         if not self._declarations[name].readonly:
             self._images = []
         if self._calls >= self._max_calls:
-            raise RuntimeError("Primitive call budget exhausted for this cell")
+            raise CodePolicyCallLimitError(
+                "Primitive call budget exhausted for this cell"
+            )
         self._calls += 1
         started = time.perf_counter()
         entry: dict[str, Any] = {

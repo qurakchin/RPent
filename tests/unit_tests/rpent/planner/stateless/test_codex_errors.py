@@ -285,3 +285,87 @@ def test_unknown_error_retry_count_behavior() -> None:
         retryable=True,
         retry_kind="timeout_or_other",
     )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "401",
+        "403",
+        "HTTP 401",
+        "HTTP status 403",
+        "status code: 403",
+        "unexpected status 401",
+        "403 Forbidden",
+        "401 Unauthorized",
+    ],
+)
+def test_plain_text_non_retryable_http_status_regex(text: str) -> None:
+    """Plain-text HTTP 401/403 messages classify as non_retryable."""
+    assert classify_codex_error(text) == ("non_retryable", False)
+    assert classify_codex_failure(text, retry_count=2).retryable is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "408",
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "HTTP 503",
+        "status_code=429",
+        "status code: 504",
+        "503 Service Unavailable",
+        "429 Too Many Requests",
+    ],
+)
+def test_plain_text_transient_http_status_regex(text: str) -> None:
+    """Plain-text HTTP 408/429/5xx messages classify as transient."""
+    assert classify_codex_error(text) == ("transient", False)
+    assert classify_codex_failure(text).retryable is True
+
+
+def test_exception_response_status_code_extraction() -> None:
+    """httpx/requests-style exceptions carrying exc.response.status_code are classified."""
+
+    class _WrappedHttpError(RuntimeError):
+        def __init__(self, msg: str, status_code: int) -> None:
+            super().__init__(msg)
+            self.response = SimpleNamespace(status_code=status_code)
+
+    assert classify_codex_error(_WrappedHttpError("request failed", 403)) == (
+        "non_retryable",
+        False,
+    )
+    assert classify_codex_error(_WrappedHttpError("request failed", 401)) == (
+        "non_retryable",
+        False,
+    )
+    assert classify_codex_error(_WrappedHttpError("request failed", 503)) == (
+        "transient",
+        False,
+    )
+    assert classify_codex_error(_WrappedHttpError("request failed", 429)) == (
+        "transient",
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Request unauthorized for workspace",
+        "403 access forbidden by policy",
+        "Monthly quota exceeded for account",
+        "Account usage limit exceeded",
+        "You have hit your usage limit for today",
+        "Organization spend limit exceeded",
+    ],
+)
+def test_non_retryable_text_tokens(text: str) -> None:
+    """Quota, usage/spend limit, unauthorized, and forbidden texts are non_retryable."""
+    assert classify_codex_error(text) == ("non_retryable", False)
+    assert classify_codex_failure(text, retry_count=3).retryable is False

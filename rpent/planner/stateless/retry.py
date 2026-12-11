@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import random
 import re
 import threading
@@ -249,6 +250,8 @@ class RetryBudget:
     wall_timeout_s: float | None = None
     started: float = field(default_factory=time.monotonic)
     max_retries: int = DEFAULT_TURN_RETRIES
+    max_capacity_retries: int | None = None
+    capacity_backoff_s: float = 0.25
     backoffs_s: tuple[float, ...] = DEFAULT_RETRY_BACKOFFS_S
     jitter: bool = True
     stop_event: asyncio.Event | threading.Event | None = None
@@ -322,6 +325,7 @@ class RetryStats:
     """Retry and attempt counters accumulated across a turn or run."""
 
     retries_used: int = 0
+    capacity_fast_retries: int = 0
     attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -364,9 +368,13 @@ async def run_with_transient_retries(
     stats: RetryStats | None = None,
     turn: int | None = None,
     can_retry: Callable[[], bool] | None = None,
+    is_retryable: Callable[[Exception], bool] | None = None,
+    is_capacity_error: Callable[[Exception], bool] | None = None,
+    on_retry: Callable[[Exception, int, float], Awaitable[None] | None] | None = None,
 ) -> T:
     """Run ``operation(attempt_timeout_s)`` with bounded transient-error retries."""
     turn_retries = 0
+    capacity_retries = 0
     attempt = 0
     while True:
         if budget.is_stopped():
@@ -402,16 +410,23 @@ async def run_with_transient_retries(
             raise
         except Exception as exc:
             elapsed_s = round(time.monotonic() - started, 4)
+            capacity_err = (
+                is_capacity_error(exc) if is_capacity_error is not None else False
+            )
+            classifier = (
+                is_retryable if is_retryable is not None else is_transient_exception
+            )
             retryable = (
                 not budget.is_stopped()
                 and (can_retry() if can_retry is not None else True)
-                and is_transient_exception(exc)
+                and (capacity_err or classifier(exc))
             )
             record: dict[str, Any] = {
                 "turn": turn,
                 "attempt": attempt,
                 "status": "error",
                 "retryable": retryable,
+                "capacity": capacity_err,
                 "error": f"{type(exc).__name__}: {exc}",
                 "elapsed_s": elapsed_s,
             }
@@ -419,11 +434,20 @@ async def run_with_transient_retries(
                 stats.attempts.append(record)
             if not retryable:
                 raise
-            if turn_retries >= budget.max_retries:
-                record["exhausted"] = True
-                raise
+            if capacity_err:
+                if (
+                    budget.max_capacity_retries is not None
+                    and capacity_retries >= budget.max_capacity_retries
+                ):
+                    record["exhausted"] = True
+                    raise
+                backoff_s = budget.capacity_backoff_s
+            else:
+                if turn_retries >= budget.max_retries:
+                    record["exhausted"] = True
+                    raise
+                backoff_s = budget.compute_backoff_s(turn_retries)
 
-            backoff_s = budget.compute_backoff_s(turn_retries)
             wall_retry_detail = budget.check_retry_wall_budget(backoff_s, turn=turn)
             if wall_retry_detail is not None:
                 logger.warning("Stateless turn stopping cleanly: %s", wall_retry_detail)
@@ -431,20 +455,27 @@ async def run_with_transient_retries(
                     wall_retry_detail, retry_blocked=True
                 ) from exc
 
-            turn_retries += 1
+            if capacity_err:
+                capacity_retries += 1
+                if stats is not None:
+                    stats.capacity_fast_retries += 1
+            else:
+                turn_retries += 1
             if stats is not None:
                 stats.retries_used += 1
             record["backoff_s"] = round(backoff_s, 3)
             logger.warning(
-                "Stateless turn%s transient failure on attempt %d (%s); "
-                "retrying in %.1fs (%d/%d retries)",
+                "Stateless turn%s %s failure on attempt %d (%s); retrying in %.2fs",
                 f" {turn}" if turn is not None else "",
+                "capacity" if capacity_err else "transient",
                 attempt,
                 record["error"],
                 backoff_s,
-                turn_retries,
-                budget.max_retries,
             )
+            if on_retry is not None:
+                maybe_coro = on_retry(exc, attempt, backoff_s)
+                if inspect.isawaitable(maybe_coro):
+                    await maybe_coro
             if await wait_with_stop(backoff_s, budget.stop_event):
                 raise asyncio.CancelledError from exc
             continue

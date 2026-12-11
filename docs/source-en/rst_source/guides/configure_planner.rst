@@ -105,6 +105,43 @@ endpoint has a different limit.
 If the model supports only text, add ``--no-images``. The planner must then rely
 on textual state, which may reduce task performance.
 
+Request-Parameter Overrides (``--model-settings``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``--planner api``, pass ``--model-settings`` as a JSON object or
+``@path/to/file.json`` to override request parameters (other planners reject
+this flag; unknown keys are rejected fail-closed):
+
+- ``temperature``, ``top_p`` (in ``(0, 1]``), ``presence_penalty``: finite numbers.
+- ``seed``: integer.
+- ``parallel_tool_calls``: boolean.
+- ``omit_reasoning_effort``: boolean; omits the top-level reasoning-effort /
+  thinking parameter from provider requests.
+- ``tool_choice``: only allowed with ``--policy-mode stateless`` and only
+  accepts ``"auto"`` (must not be set inside ``extra_body``).
+- ``extra_body``: JSON object merged into provider-specific request fields.
+  Setting ``extra_body.reasoning_effort`` conflicts with ``--reasoning-effort``
+  unless ``omit_reasoning_effort`` is ``true`` (or reasoning effort is
+  otherwise omitted, such as ``extra_body.chat_template_kwargs.enable_thinking``
+  set to ``false``).
+
+Inline JSON example (passing provider-specific ``reasoning_effort`` via
+``extra_body`` and enabling ``tool_choice: "auto"`` in stateless mode):
+
+.. code-block:: bash
+
+   rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
+     --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
+     --model-settings '{"temperature": 0.2, "tool_choice": "auto", "omit_reasoning_effort": true, "extra_body": {"reasoning_effort": "medium"}}'
+
+Or load the same settings from a JSON file:
+
+.. code-block:: bash
+
+   rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
+     --planner api --model openai-chat:glm-5.2 \
+     --model-settings @./model_settings.json
+
 .. _planner-claude-code:
 
 The Claude Code Planner
@@ -244,6 +281,25 @@ A separate configuration directory does not isolate the workspace or migrate old
 sessions; task memory is still selected with ``--memory-dir``. Also keep credentials
 and this directory out of version control.
 
+**Codex stateless mode isolation and host MCP checks:** When running
+``--planner codex --policy-mode stateless``, RPent runs each turn on an
+ephemeral Codex thread with client-side Codex features (shell, exec, browser,
+plugins, memories, web search, and host skills) disabled so only RPent's
+single-cell ``python`` MCP submission server (``mcp_servers.rpent``) is
+exposed. Before starting, RPent checks ``$CODEX_HOME/config.toml``,
+``.codex/config.toml`` in the working directory and parent directories,
+``/etc/codex/config.toml``, and ``/etc/codex/managed_config.toml``. It refuses
+to start if any of these files:
+
+- declares ``[mcp_servers.rpent]`` (even with ``enabled = false``, because it
+  overrides RPent's submission server), or
+- configures any active extra ``mcp_servers`` (any entry without
+  ``enabled = false``).
+
+To resolve this error, remove any ``[mcp_servers.rpent]`` entry and remove or
+disable extra ``mcp_servers``, or run RPent with a clean, separate
+``CODEX_HOME`` as shown above.
+
 .. _planner-gemini-cli:
 
 The Gemini CLI Planner
@@ -366,8 +422,8 @@ the instructions and tools loaded automatically in planner sessions:
      - Does not load user or project Claude Code configuration.
      - RPent tools plus Bash, Read, Write, Glob, and Grep by default.
    * - Codex
-     - Does not load project development instructions; disables skills in the RPent repository.
-     - RPent tools and native Codex tools; native tool permissions depend on ``--codex-sandbox``.
+     - Does not load project development instructions; disables skills in the RPent repository. In ``--policy-mode stateless``, also disables host skills and Codex memories.
+     - RPent tools and native Codex tools; native tool permissions depend on ``--codex-sandbox``. In ``--policy-mode stateless``, disables client-side Codex features, exposes only RPent's ``python`` MCP tool, and rejects conflicting host ``mcp_servers`` (see :ref:`planner-codex-isolation`).
    * - Gemini CLI
      - Does not load project development instructions; disables skills.
      - RPent tools only; extensions are disabled.
@@ -394,15 +450,15 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - Option
      - Purpose
    * - ``--max-turns``
-     - RPent tool-call budget for the whole task, default ``100``. Follow-up messages and interrupts do not reset it.
+     - RPent tool-call budget for the whole task, default ``100`` (``120`` with ``--policy-mode stateless``). Follow-up messages and interrupts do not reset it.
    * - ``--planner-timeout-s``
      - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``.
    * - ``--max-tokens``
      - ``api`` only: token limit per response, default ``8192``.
    * - ``--context-window``
-     - ``api`` only: context window limit in tokens used to trigger compaction (at 80%). Defaults to the model's context length, or 200K tokens when unavailable; other planners reject this flag.
+     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable); ``stateless`` defaults to ``300000`` (estimated via ``UTF-8 bytes // 3``).
    * - ``--reasoning-effort``
-     - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. API defaults to ``high``; others to ``none``.
+     - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. Defaults to ``high`` for ``api``, ``high`` for ``--policy-mode stateless`` (``api`` and ``codex``), and ``none`` for other CLI/SDK planners.
 
 Gemini CLI supports reasoning levels up to ``high``; OpenCode uses the selected
 model's advertised levels. For these two backends, ``none`` keeps the CLI configuration.

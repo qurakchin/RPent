@@ -20,6 +20,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from rpent.planner.stateless.artifacts import StatelessArtifacts, build_stop_info
     from rpent.planner.stateless.codex_driver import (
         build_stateless_codex_config,
         run_stateless_codex,
@@ -43,7 +44,10 @@ if TYPE_CHECKING:
         extract_observation,
         infer_image_media_type,
     )
-    from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+    from rpent.planner.stateless.policy_tools import (
+        StatelessCodePolicyTools,
+        validate_program,
+    )
 
 __all__ = [
     "CellRecord",
@@ -55,18 +59,23 @@ __all__ = [
     "HistoryStore",
     "ObservationCollector",
     "ObservationSnapshot",
+    "StatelessArtifacts",
     "StatelessCodePolicyTools",
     "StatelessCompaction",
     "TurnImage",
     "build_stateless_codex_config",
+    "build_stop_info",
     "estimate_tokens",
     "extract_observation",
     "infer_image_media_type",
     "render_history_first_prompt",
     "run_stateless_codex",
+    "validate_program",
 ]
 
 _EXPORTS: dict[str, str] = {
+    "StatelessArtifacts": "rpent.planner.stateless.artifacts",
+    "build_stop_info": "rpent.planner.stateless.artifacts",
     "CellRecord": "rpent.planner.stateless.history",
     "ContextBudgetExceededError": "rpent.planner.stateless.history",
     "DEFAULT_MAX_INPUT_TOKENS": "rpent.planner.stateless.history",
@@ -82,6 +91,7 @@ _EXPORTS: dict[str, str] = {
     "extract_observation": "rpent.planner.stateless.observation",
     "infer_image_media_type": "rpent.planner.stateless.observation",
     "StatelessCodePolicyTools": "rpent.planner.stateless.policy_tools",
+    "validate_program": "rpent.planner.stateless.policy_tools",
     "StatelessCompaction": "rpent.planner.stateless.compaction",
     "build_stateless_codex_config": "rpent.planner.stateless.codex_driver",
     "run_stateless_codex": "rpent.planner.stateless.codex_driver",

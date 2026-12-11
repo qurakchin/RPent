@@ -29,9 +29,13 @@ import pytest
 from pydantic_ai import (
     BinaryContent,
     ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
     SystemPromptPart,
+    ToolCallPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
 import rpent.planner.api_loop as api_loop_module
@@ -39,9 +43,17 @@ from rpent.dashboard.events import NullDashboardEventSink
 from rpent.planner.api_loop import ApiAgentLoop
 from rpent.planner.base import PlannerCancellation
 from rpent.planner.model_settings import ModelRequestOverrides
-from rpent.planner.stateless.compaction import _NO_CODE_RETRY_PROMPT
+from rpent.planner.stateless.compaction import (
+    _NO_CODE_RETRY_PROMPT,
+    StatelessCompaction,
+)
 from rpent.planner.stateless.history import FULL_FEEDBACK_LAYOUT
+from rpent.planner.stateless.observation import (
+    ObservationCollector,
+    ObservationSnapshot,
+)
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.stateless.retry import RetryBudget, RetryStats
 from rpent.tools import Toolkit, ToolResult, common
 from rpent.tools import tool as declare_tool
 
@@ -103,10 +115,10 @@ class _FakeRobotToolkit(Toolkit):
 
     def _register_common_tools(self) -> None:
         self.add_tool(common.CommonTools.finish.with_handler(self.finish))
-        observe_decl = declare_tool(name="observe", readonly=True)(self.observe)
-        self.add_tool(observe_decl.with_handler(self.observe))
+        read_pose_decl = declare_tool(name="read_pose", readonly=True)(self.read_pose)
+        self.add_tool(read_pose_decl.with_handler(self.read_pose))
 
-    def observe(self) -> ToolResult:
+    def read_pose(self) -> ToolResult:
         return ToolResult(data={"position": [0.1, 0.2, 0.3]})
 
     def finish(self, status: str, summary: str) -> ToolResult:
@@ -135,8 +147,10 @@ class _FakeCodeSession:
         del timeout_s
         self.cell += 1
         self.executed_code.append(code)
-        if "robo.observe()" in code:
-            self._policy_tools._dispatch("observe", {})
+        if "robo.observe()" in code or "robo.read_pose()" in code:
+            count = code.count("robo.observe()") + code.count("robo.read_pose()")
+            for _ in range(count):
+                self._policy_tools._dispatch("read_pose", {})
             self._state.push_observation(
                 {"step": self.cell, "gripper": "moved", "cell": self.cell}
             )
@@ -301,7 +315,7 @@ def test_stateless_multi_turn_request_shape_tools_and_images(tmp_path: Path) -> 
     assert isinstance(turn2_prompt, str)
     assert "cell_000001" in turn2_prompt
     assert "robo.observe()" in turn2_prompt
-    assert '"primitive": "observe"' in turn2_prompt
+    assert '"primitive": "read_pose"' in turn2_prompt
     assert "[0.1, 0.2, 0.3]" in turn2_prompt
     turn2_ctx = _parse_current_context(turn2_prompt)
     assert turn2_ctx["turn"] == 2
@@ -310,14 +324,19 @@ def test_stateless_multi_turn_request_shape_tools_and_images(tmp_path: Path) -> 
     assert isinstance(turn2_parts[2], BinaryContent)
     assert turn2_parts[2].data == PNG_BYTES
 
-    # Input images and accepted submissions persisted under output_dir.
-    saved_images = sorted((tmp_path / "input-images").glob("*.png"))
+    # Input images, submissions, system prompt, turns, and report persisted under stateless/.
+    stateless_dir = tmp_path / "stateless"
+    assert (stateless_dir / "system_prompt.txt").read_text(
+        encoding="utf-8"
+    ) == SYSTEM_PROMPT
+
+    saved_images = sorted((stateless_dir / "input-images").glob("*.png"))
     assert len(saved_images) == 2
     assert saved_images[0].name.startswith("turn_0001_00_")
     assert saved_images[1].name.startswith("turn_0002_00_")
     assert all(path.read_bytes() == PNG_BYTES for path in saved_images)
 
-    sub_dir = tmp_path / "submissions"
+    sub_dir = stateless_dir / "submissions"
     assert (sub_dir / "turn_0001.py").read_text(encoding="utf-8") == (
         "robo.observe()\nprint('turn1')"
     )
@@ -327,6 +346,20 @@ def test_stateless_multi_turn_request_shape_tools_and_images(tmp_path: Path) -> 
     receipt = json.loads((sub_dir / "turn_0001.json").read_text(encoding="utf-8"))
     assert receipt["receipt"]["accepted"] is True
     assert receipt["receipt"]["planner_turn"] == 1
+
+    turn1_artifact = json.loads(
+        (stateless_dir / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn1_artifact["turn"] == 1
+    assert turn1_artifact["cells_in_turn"] == 1
+    assert len(turn1_artifact["images"]) == 1
+    assert len(turn1_artifact["submission_attempts"]) == 1
+    assert turn1_artifact["submission_attempts"][0]["accepted"] is True
+
+    report = json.loads((stateless_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["stop_reason"] == "finish"
+    assert report["stats"]["cells_executed"] == 2
+    assert report["stats"]["tool_calls"] == 2
 
 
 def test_stateless_no_images_omits_binary_content(tmp_path: Path) -> None:
@@ -362,7 +395,7 @@ def test_stateless_no_images_omits_binary_content(tmp_path: Path) -> None:
     assert ctx["turn"] == 1
     assert "attached_images" not in ctx
     assert images == []
-    assert not (tmp_path / "input-images").exists()
+    assert not (tmp_path / "stateless" / "input-images").exists()
 
 
 def test_stateless_early_stop_zero_extra_llm_calls_after_finish(
@@ -451,20 +484,21 @@ def test_stateless_no_code_retry_records_notes_and_injects_retry_prompt(
 def test_stateless_syntax_repair_loop_no_execution_no_budget_and_persists_submission(
     tmp_path: Path,
 ) -> None:
-    """Invalid Python syntax is repaired in-turn with zero execution and no budget loss."""
+    """Invalid Python syntax is repaired in-turn with broken code + RetryPromptPart, then next turn restores single-copy."""
     policy_tools, _, fake_session, robot = _make_stateless_toolkit(
         tmp_path, include_image=False
     )
-    seen_prompts: list[str] = []
+    seen_messages: list[list[Any]] = []
 
     async def respond(
         messages: list[Any], info: AgentInfo
     ) -> AsyncIterator[dict[int, DeltaToolCall]]:
         del info
-        text, _ = _extract_user_text_and_images(messages[0])
-        seen_prompts.append(text)
-        if len(seen_prompts) == 1:
+        seen_messages.append(list(messages))
+        if len(seen_messages) == 1:
             yield _python_delta("def broken(:\n    pass")
+        elif len(seen_messages) == 2:
+            yield _python_delta("robo.observe()")
         else:
             yield _python_delta("robo.finish(status='success', summary='repaired')")
 
@@ -481,38 +515,67 @@ def test_stateless_syntax_repair_loop_no_execution_no_budget_and_persists_submis
         max_turns=5,
     )
 
-    assert len(seen_prompts) == 2
+    assert len(seen_messages) == 3
     assert result.finish_result is not None
     assert result.error is None
+    assert result.stop_reason == "finish"
 
-    # Repair stays within Turn 1 and does not consume cell budget.
-    ctx1 = _parse_current_context(seen_prompts[0])
-    ctx2 = _parse_current_context(seen_prompts[1])
+    # Attempt 1 (Turn 1): single-copy ModelRequest.
+    assert len(seen_messages[0]) == 1
+    prompt1, _ = _extract_user_text_and_images(seen_messages[0][0])
+    ctx1 = _parse_current_context(prompt1)
     assert ctx1["turn"] == 1
+
+    # Attempt 2 (Turn 1 repair): preserves base prompt + ModelResponse(broken code) + RetryPromptPart.
+    repair_msgs = seen_messages[1]
+    assert len(repair_msgs) == 3
+    prompt2, _ = _extract_user_text_and_images(repair_msgs[0])
+    ctx2 = _parse_current_context(prompt2)
     assert ctx2["turn"] == 1
     assert ctx2["budget"]["task_cells_executed"] == 0
-    assert "INSTRUCTION:\n" in seen_prompts[1]
-    assert "SyntaxError" in seen_prompts[1]
-    assert "repair attempt 1/3" in seen_prompts[1]
+    assert isinstance(repair_msgs[1], ModelResponse)
+    broken_calls = [p for p in repair_msgs[1].parts if isinstance(p, ToolCallPart)]
+    assert len(broken_calls) == 1
+    assert "def broken(:" in str(broken_calls[0].args)
+    assert isinstance(repair_msgs[2], ModelRequest)
+    retry_parts = [p for p in repair_msgs[2].parts if isinstance(p, RetryPromptPart)]
+    assert len(retry_parts) == 1
+    assert "SyntaxError" in str(retry_parts[0].content)
+    assert "repair attempt 1/3" in str(retry_parts[0].content)
 
-    # Worker and robot only executed the repaired valid submission.
+    # Turn 2: restored to single-copy ModelRequest containing cell_000001.
+    assert len(seen_messages[2]) == 1
+    prompt3, _ = _extract_user_text_and_images(seen_messages[2][0])
+    ctx3 = _parse_current_context(prompt3)
+    assert ctx3["turn"] == 2
+    assert "cell_000001" in prompt3
+    assert "def broken(:" not in prompt3
+
+    # Worker and robot only executed the repaired valid submissions.
     assert fake_session.executed_code == [
-        "robo.finish(status='success', summary='repaired')"
+        "robo.observe()",
+        "robo.finish(status='success', summary='repaired')",
     ]
-    assert [name for name, _ in robot.calls] == ["finish"]
-    assert result.stats["turns_used"] == 1
+    assert [name for name, _ in robot.calls] == ["read_pose", "finish"]
+    assert result.stats["turns_used"] == 2
+    assert result.stats["cells_executed"] == 2
+    assert result.stats["tool_calls"] == 2
 
-    # Valid submission persisted under submissions/.
-    sub_py = tmp_path / "submissions" / "turn_0001.py"
-    sub_json = tmp_path / "submissions" / "turn_0001.json"
-    assert sub_py.read_text(encoding="utf-8") == (
-        "robo.finish(status='success', summary='repaired')"
-    )
+    # Valid submission persisted under stateless/submissions/.
+    sub_py = tmp_path / "stateless" / "submissions" / "turn_0001.py"
+    sub_json = tmp_path / "stateless" / "submissions" / "turn_0001.json"
+    assert sub_py.read_text(encoding="utf-8") == "robo.observe()"
     payload = json.loads(sub_json.read_text(encoding="utf-8"))
     assert payload["receipt"]["accepted"] is True
-    assert payload["arguments"] == {
-        "code": "robo.finish(status='success', summary='repaired')"
-    }
+    assert payload["arguments"] == {"code": "robo.observe()"}
+
+    # Turn artifact records both the rejected attempt and the accepted attempt.
+    turn1_data = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert len(turn1_data["submission_attempts"]) == 2
+    assert turn1_data["submission_attempts"][0]["accepted"] is False
+    assert turn1_data["submission_attempts"][1]["accepted"] is True
 
 
 def test_stateless_multi_tool_call_rejected_with_zero_side_effects(
@@ -719,17 +782,10 @@ def test_no_code_retry_prompt_mentions_robo_finish_not_bare_finish() -> None:
     assert re.search(r"(?<!\.)\bfinish\(", _NO_CODE_RETRY_PROMPT) is None
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"input_queue": object()},
-        {"dashboard_interaction": object()},
-    ],
-)
-def test_stateless_rejects_interactive_input_queue_and_dashboard_interaction(
-    tmp_path: Path, kwargs: dict[str, Any]
+def test_stateless_rejects_input_queue_and_allows_dashboard_interaction(
+    tmp_path: Path,
 ) -> None:
-    """stateless=True raises ValueError when input_queue or dashboard_interaction is given."""
+    """stateless=True still rejects terminal input_queue, but allows dashboard_interaction."""
     policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
 
     async def respond(messages: list[Any], info: AgentInfo) -> AsyncIterator[str]:
@@ -743,15 +799,14 @@ def test_stateless_rejects_interactive_input_queue_and_dashboard_interaction(
     )
     with pytest.raises(
         ValueError,
-        match=r"--policy-mode stateless does not support interactive "
-        r"input_queue or dashboard_interaction",
+        match=r"api does not use RPent's terminal input queue",
     ):
         planner.solve(
             system_prompt=SYSTEM_PROMPT,
             user_message=TASK_PROMPT,
             toolkit=policy_tools,
             max_turns=3,
-            **kwargs,
+            input_queue=object(),
         )
 
 
@@ -803,3 +858,638 @@ def test_stateless_omits_report_context_usage_and_sets_finite_request_limit(
     request_limit = sessions[0].limits.request_limit
     assert isinstance(request_limit, int)
     assert request_limit == max(max_turns * 6 + 10, 20)
+
+
+def test_stateless_wall_budget_exhausted_short_circuits_with_zero_model_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """wrap_node_run short-circuits with End and zero model requests when wall budget is exhausted."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    model_calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    monkeypatch.setattr(
+        RetryBudget,
+        "compute_attempt_timeout_s",
+        lambda self, *, turn=None, attempt_index=1: (
+            None,
+            f"episode wall budget exhausted before turn {turn} attempt {attempt_index}",
+        ),
+    )
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        timeout_s=10.0,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert model_calls == 0
+    assert fake_session.executed_code == []
+    assert result.finish_result is None
+    assert result.stop_reason == "wall_budget_exhausted"
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "wall_budget_exhausted"
+    assert result.stop_info["category"] == "timeout"
+    assert result.stats["turns_used"] == 0
+    assert result.stats["cells_executed"] == 0
+
+    report = json.loads(
+        (tmp_path / "stateless" / "report.json").read_text(encoding="utf-8")
+    )
+    assert report["stop_reason"] == "wall_budget_exhausted"
+
+
+def test_stateless_retry_wall_budget_exhausted_stops_cleanly(tmp_path: Path) -> None:
+    """When transient retry backoff exceeds remaining wall budget, stops with retry_wall_budget_exhausted."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    attempts = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal attempts
+        attempts += 1
+        raise ConnectionResetError("503 Service Unavailable")
+        yield  # pragma: no cover
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        timeout_s=5.0,
+        retry_backoffs_s=(60.0,),
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert attempts == 1
+    assert fake_session.executed_code == []
+    assert result.finish_result is None
+    assert result.stop_reason == "retry_wall_budget_exhausted"
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "retry_wall_budget_exhausted"
+    assert result.stop_info["category"] == "timeout"
+
+
+def test_stateless_context_budget_exceeded_short_circuits_with_zero_model_requests(
+    tmp_path: Path,
+) -> None:
+    """wrap_node_run short-circuits with token_window_exceeded and zero model requests."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    model_calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        context_window=10,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert model_calls == 0
+    assert fake_session.executed_code == []
+    assert result.finish_result is None
+    assert result.stop_reason == "token_window_exceeded"
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "token_window_exceeded"
+    assert result.stop_info["category"] == "budget"
+
+
+def test_stateless_transient_retry_in_place_does_not_restart_agent_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient API failures retry in-place inside capabilities without restarting agent.run()."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    agent_run_calls = 0
+    orig_run = api_loop_module._ConversationAgent.run
+
+    async def _spy_run(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal agent_run_calls
+        agent_run_calls += 1
+        return await orig_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(api_loop_module._ConversationAgent, "run", _spy_run)
+
+    attempts = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise ConnectionResetError(f"503 Service Unavailable (attempt {attempts})")
+        yield _python_delta("robo.finish(status='success', summary='recovered')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        retry_backoffs_s=(0.0, 0.0),
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert agent_run_calls == 1
+    assert attempts == 3
+    assert result.finish_result is not None
+    assert result.stop_reason == "finish"
+    assert result.stats["retries_used"] == 2
+    assert result.stats["cells_executed"] == 1
+    assert len(fake_session.executed_code) == 1
+
+
+def test_stateless_wrap_model_request_retries_transient_error_in_place(
+    tmp_path: Path,
+) -> None:
+    """StatelessCompaction.wrap_model_request retries transient failures via run_with_transient_retries."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    collector = ObservationCollector(
+        policy_tools, no_images=True, policy_tools=policy_tools
+    )
+    retry_budget = RetryBudget(
+        turn_timeout_s=30.0,
+        max_retries=3,
+        backoffs_s=(0.0, 0.0),
+        jitter=False,
+    )
+    retry_stats = RetryStats()
+    compaction = StatelessCompaction(
+        policy_tools=policy_tools,
+        observation_collector=collector,
+        task_prompt=TASK_PROMPT,
+        system_prompt=SYSTEM_PROMPT,
+        retry_budget=retry_budget,
+        retry_stats=retry_stats,
+    )
+    calls = 0
+
+    async def _flaky_handler(_req_ctx: ModelRequestContext) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise ConnectionResetError(f"503 Service Unavailable #{calls}")
+        return ModelResponse(parts=[])
+
+    req_ctx = ModelRequestContext(
+        model=FunctionModel(lambda _m, _i: ModelResponse(parts=[])),
+        messages=[],
+        model_settings={},
+        model_request_parameters=ModelRequestParameters(),
+    )
+
+    response = asyncio.run(
+        compaction.wrap_model_request(
+            SimpleNamespace(),  # type: ignore[arg-type]
+            request_context=req_ctx,
+            handler=_flaky_handler,
+        )
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert calls == 3
+    assert retry_stats.retries_used == 2
+    assert len(retry_stats.attempts) == 3
+    compaction.close()
+
+
+def test_stateless_stats_cells_executed_and_underlying_robo_tool_calls(
+    tmp_path: Path,
+) -> None:
+    """stats separates cells_executed from underlying robo.* tool_calls and tracks retry counters."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    turn_idx = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal turn_idx
+        turn_idx += 1
+        if turn_idx == 1:
+            yield _python_delta("robo.observe()\nrobo.observe()")
+        else:
+            yield _python_delta("robo.finish(status='success', summary='done')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=5,
+    )
+
+    assert result.stop_reason == "finish"
+    assert result.stats["turns_used"] == 2
+    assert result.stats["cells_executed"] == 2
+    assert result.stats["tool_calls"] == 3
+    assert result.stats["retries_used"] == 0
+    assert result.stats["capacity_fast_retries"] == 0
+    assert result.stats["requests"] >= 2
+
+
+def test_stateless_tool_limit_short_circuits_after_max_turns(tmp_path: Path) -> None:
+    """Reaching max_turns short-circuits cleanly with stop_reason='tool_limit'."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    model_calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        yield _python_delta("robo.observe()")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+
+    assert model_calls == 2
+    assert len(fake_session.executed_code) == 2
+    assert result.finish_result is None
+    assert result.stop_reason == "tool_limit"
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "tool_limit"
+    assert result.stop_info["category"] == "budget"
+    assert result.stats["cells_executed"] == 2
+    assert result.stats["tool_calls"] == 2
+
+
+def test_stateless_direct_before_model_request_fallback_and_extra_body_merge(
+    tmp_path: Path,
+) -> None:
+    """before_model_request works standalone without wrap_node_run and merges extra_body dicts."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=True)
+    collector = ObservationCollector(
+        policy_tools, no_images=False, policy_tools=policy_tools
+    )
+    compaction = StatelessCompaction(
+        policy_tools=policy_tools,
+        observation_collector=collector,
+        task_prompt=TASK_PROMPT,
+        system_prompt=SYSTEM_PROMPT,
+        model_overrides=ModelRequestOverrides(extra_body={"override_key": 2}),
+        output_dir=tmp_path,
+    )
+    req_ctx = ModelRequestContext(
+        model=FunctionModel(lambda _m, _i: ModelResponse(parts=[])),
+        messages=[],
+        model_settings={"extra_body": {"existing_key": 1}},  # type: ignore[arg-type]
+        model_request_parameters=ModelRequestParameters(),
+    )
+
+    updated = asyncio.run(
+        compaction.before_model_request(
+            SimpleNamespace(),  # type: ignore[arg-type]
+            req_ctx,
+        )
+    )
+
+    assert compaction.turn == 1
+    assert len(updated.messages) == 1
+    assert updated.model_settings is not None
+    assert updated.model_settings["extra_body"] == {
+        "existing_key": 1,
+        "override_key": 2,
+    }
+    saved_images = list((tmp_path / "stateless" / "input-images").glob("*.png"))
+    assert len(saved_images) == 1
+    compaction.close()
+
+
+def test_stateless_omit_reasoning_effort_with_extra_body_reasoning_effort_succeeds(
+    tmp_path: Path,
+) -> None:
+    """omit_reasoning_effort=True + extra_body.reasoning_effort succeeds end-to-end; False rejects."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    seen_infos: list[AgentInfo] = []
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages
+        seen_infos.append(info)
+        yield _python_delta("robo.finish(status='success', summary='reasoning ok')")
+
+    allowed_overrides = ModelRequestOverrides(
+        omit_reasoning_effort=True,
+        extra_body={"reasoning_effort": "high"},
+    )
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        reasoning_effort="low",
+        stateless=True,
+        no_images=True,
+        model_overrides=allowed_overrides,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.finish_result is not None
+    assert result.stop_reason == "finish"
+    assert len(seen_infos) == 1
+    assert seen_infos[0].model_settings is not None
+    assert seen_infos[0].model_settings.get("extra_body") == {
+        "reasoning_effort": "high"
+    }
+    assert "thinking" not in seen_infos[0].model_settings
+    assert "openai_reasoning_effort" not in seen_infos[0].model_settings
+
+    # When omit_reasoning_effort=False, extra_body.reasoning_effort conflicts and raises ValueError.
+    policy_tools2, _, _, _ = _make_stateless_toolkit(
+        tmp_path / "conflict", include_image=False
+    )
+    conflicting_overrides = ModelRequestOverrides(
+        omit_reasoning_effort=False,
+        extra_body={"reasoning_effort": "high"},
+    )
+    conflicting_planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        reasoning_effort="high",
+        stateless=True,
+        no_images=True,
+        model_overrides=conflicting_overrides,
+    )
+    with pytest.raises(ValueError, match="extra_body.reasoning_effort conflicts"):
+        conflicting_planner.solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools2,
+            max_turns=3,
+        )
+
+
+def test_stateless_native_finish_short_circuits_with_zero_model_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ObservationSnapshot(native_finish=...) short-circuits with 0 model requests."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    model_calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    native_payload = {"_finish": True, "status": "success"}
+    monkeypatch.setattr(
+        ObservationCollector,
+        "collect",
+        lambda self: ObservationSnapshot(
+            state=None,
+            text="",
+            native_finish=native_payload,
+        ),
+    )
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert model_calls == 0
+    assert fake_session.executed_code == []
+    assert result.stop_reason == "native_task_success"
+    assert result.finish_result == native_payload
+    assert result.error is None
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "native_task_success"
+    assert result.stop_info["category"] == "finish"
+
+
+def test_stateless_observation_error_short_circuits_with_host_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ObservationSnapshot(is_error=True, error=...) short-circuits with stop_reason='host_error'."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    model_calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    monkeypatch.setattr(
+        ObservationCollector,
+        "collect",
+        lambda self: ObservationSnapshot(
+            state=None,
+            text="",
+            is_error=True,
+            error="camera offline",
+            execution_uncertain=True,
+        ),
+    )
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert model_calls == 0
+    assert fake_session.executed_code == []
+    assert result.finish_result is None
+    assert result.stop_reason == "host_error"
+    assert result.error == "camera offline"
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "host_error"
+    assert result.stop_info["category"] == "error"
+    assert result.stop_info["detail"] == "camera offline"
+    assert result.stop_info["execution_certain"] is False
+
+
+def test_stateless_compaction_delegates_to_apply_model_request_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """StatelessCompaction._apply_model_overrides delegates extra_body merging to apply_model_request_overrides."""
+    import rpent.planner.stateless.compaction as compaction_module
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    collector = ObservationCollector(
+        policy_tools, no_images=True, policy_tools=policy_tools
+    )
+    calls: list[tuple[Any, Any]] = []
+    real_apply = compaction_module.apply_model_request_overrides
+
+    def _spy_apply(settings: Any, overrides: Any) -> dict[str, Any]:
+        calls.append((dict(settings), overrides))
+        return real_apply(settings, overrides)
+
+    monkeypatch.setattr(compaction_module, "apply_model_request_overrides", _spy_apply)
+
+    overrides = ModelRequestOverrides(
+        temperature=0.3,
+        extra_body={"override_key": "yes"},
+    )
+    compaction = StatelessCompaction(
+        policy_tools=policy_tools,
+        observation_collector=collector,
+        task_prompt=TASK_PROMPT,
+        system_prompt=SYSTEM_PROMPT,
+        model_overrides=overrides,
+    )
+    req_ctx = ModelRequestContext(
+        model=FunctionModel(lambda _m, _i: ModelResponse(parts=[])),
+        messages=[],
+        model_settings={"extra_body": {"base_key": 1}},  # type: ignore[arg-type]
+        model_request_parameters=ModelRequestParameters(),
+    )
+
+    updated = asyncio.run(
+        compaction.before_model_request(
+            SimpleNamespace(),  # type: ignore[arg-type]
+            req_ctx,
+        )
+    )
+
+    assert len(calls) == 1
+    assert calls[0][1] == overrides
+    assert updated.model_settings is not None
+    assert updated.model_settings["temperature"] == 0.3
+    assert updated.model_settings["parallel_tool_calls"] is False
+    assert updated.model_settings["extra_body"] == {
+        "base_key": 1,
+        "override_key": "yes",
+    }
+    compaction.close()
+
+
+def test_stateless_tool_choice_auto_adapts_system_prompt(tmp_path: Path) -> None:
+    """tool_choice='auto' calls adapt_stateless_system_prompt(transport='api', python_tool_format=True)."""
+    from rpent.prompt.stateless_code import adapt_stateless_system_prompt
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    seen_system_prompts: list[str] = []
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del info
+        sys_parts = [p for p in messages[0].parts if isinstance(p, SystemPromptPart)]
+        assert len(sys_parts) == 1
+        seen_system_prompts.append(sys_parts[0].content)
+        yield _python_delta("robo.finish(status='success', summary='auto prompt ok')")
+
+    expected_prompt = adapt_stateless_system_prompt(
+        SYSTEM_PROMPT, transport="api", python_tool_format=True
+    )
+    assert expected_prompt != SYSTEM_PROMPT
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        model_overrides=ModelRequestOverrides(tool_choice="auto"),
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.finish_result is not None
+    assert seen_system_prompts == [expected_prompt]
+    saved_prompt = (tmp_path / "stateless" / "system_prompt.txt").read_text(
+        encoding="utf-8"
+    )
+    assert saved_prompt == expected_prompt

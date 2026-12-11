@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -62,6 +62,7 @@ class TurnImage:
     label: str
     data: bytes
     media_type: str = "image/png"
+    meta: dict[str, Any] = field(default_factory=dict)
 
     @property
     def image_bytes(self) -> bytes:
@@ -77,6 +78,10 @@ class ObservationSnapshot:
     text: str
     images: tuple[TurnImage, ...] = ()
     step_index: int | None = None
+    is_error: bool = False
+    error: str | None = None
+    native_finish: dict[str, Any] | None = None
+    execution_uncertain: bool = False
 
     @property
     def summary(self) -> str:
@@ -140,18 +145,42 @@ def _strip_image_fields(value: Any) -> Any:
     return deepcopy(value)
 
 
-def _format_camera_label(meta: Mapping[str, Any], index: int) -> str:
+def _format_camera_label(
+    meta: Mapping[str, Any],
+    index: int,
+    *,
+    include_pixel_source: bool = False,
+) -> str:
     custom_label = meta.get("label")
     if isinstance(custom_label, str) and custom_label.strip():
-        return custom_label
-    camera = str(meta.get("camera") or f"camera_{index}")
-    robot_camera = meta.get("robot_camera")
-    display_camera = (
-        f"{camera} ({robot_camera})"
-        if isinstance(robot_camera, str) and robot_camera and robot_camera != camera
-        else camera
-    )
-    return f"Current camera: {display_camera}"
+        base = custom_label
+    else:
+        camera = str(meta.get("camera") or f"camera_{index}")
+        robot_camera = meta.get("robot_camera")
+        display_camera = (
+            f"{camera} ({robot_camera})"
+            if isinstance(robot_camera, str) and robot_camera and robot_camera != camera
+            else camera
+        )
+        base = f"Current camera: {display_camera}"
+    if not include_pixel_source:
+        return base
+    parts: list[str] = []
+    obs_id = meta.get("observation_id")
+    if obs_id is not None and str(obs_id).strip():
+        parts.append(f"observation_id={obs_id}")
+    width = meta.get("image_width")
+    if width is None:
+        width = meta.get("width")
+    height = meta.get("image_height")
+    if height is None:
+        height = meta.get("height")
+    if width is not None:
+        parts.append(f"image_width={width}")
+    if height is not None:
+        parts.append(f"image_height={height}")
+    parts.append("pixel_xy=[column,row]")
+    return f"{base} ({', '.join(parts)})"
 
 
 def _match_image_artifacts_by_bytes(
@@ -208,6 +237,7 @@ def extract_observation(
     env_state: Any | None = None,
     max_images: int = 8,
     max_total_image_bytes: int = 16 * 1024 * 1024,
+    include_pixel_source: bool = False,
 ) -> tuple[dict[str, Any], list[TurnImage], int | None]:
     """Extract normalized state dict, labeled turn images, and step index from a tool result."""
     data = result.data if isinstance(result.data, Mapping) else {}
@@ -252,7 +282,14 @@ def extract_observation(
                 and isinstance(raw_meta_list[index], Mapping)
                 else {}
             )
-            if byte_matched is not None:
+            top_obs_id = data.get("observation_id")
+            if (
+                top_obs_id is not None
+                and "observation_id" not in meta
+                and str(top_obs_id).strip()
+            ):
+                meta["observation_id"] = top_obs_id
+            if byte_matched:
                 matched = byte_matched[index] if index < len(byte_matched) else {}
                 matched_stem = matched.get("camera")
                 meta.pop("label", None)
@@ -268,13 +305,16 @@ def extract_observation(
                 else:
                     meta.pop("camera", None)
                     meta.pop("robot_camera", None)
-            label = _format_camera_label(meta, index)
+            label = _format_camera_label(
+                meta, index, include_pixel_source=include_pixel_source
+            )
             total_bytes += len(img_bytes)
             turn_images.append(
                 TurnImage(
                     label=label,
                     data=img_bytes,
                     media_type=infer_image_media_type(img_bytes),
+                    meta=meta,
                 )
             )
     return obs_state, turn_images, step_idx
@@ -291,11 +331,13 @@ class ObservationCollector:
         max_images: int = 8,
         max_total_image_bytes: int = 16 * 1024 * 1024,
         policy_tools: StatelessCodePolicyTools | None = None,
+        include_pixel_source: bool = False,
     ) -> None:
         self._toolkit = toolkit
         self._no_images = no_images
         self._max_images = max_images
         self._max_total_image_bytes = max_total_image_bytes
+        self._include_pixel_source = include_pixel_source
         if policy_tools is not None:
             self._policy_tools: Any | None = policy_tools
         elif hasattr(toolkit, "has_underlying_tool") and hasattr(
@@ -306,36 +348,68 @@ class ObservationCollector:
             self._policy_tools = None
 
     def collect(self) -> ObservationSnapshot:
-        """Read live observation via ``view_env_state`` or fall back to ``toolkit.state``."""
+        """Read live observation via ``observe`` / ``view_env_state`` or fall back to ``toolkit.state``."""
         try:
             env_state = self._toolkit.state
         except RuntimeError:
             env_state = None
 
-        if self._policy_tools is not None and self._policy_tools.has_underlying_tool(
-            "view_env_state"
-        ):
-            view_result = self._policy_tools.execute_host_tool("view_env_state", {})
-            if not view_result.is_error:
-                obs_state, turn_images, step_idx = extract_observation(
-                    view_result,
-                    no_images=self._no_images,
-                    env_state=env_state,
-                    max_images=self._max_images,
-                    max_total_image_bytes=self._max_total_image_bytes,
-                )
-                text = json.dumps(
-                    obs_state,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    default=str,
-                )
+        obs_tool: str | None = None
+        if self._policy_tools is not None:
+            if self._policy_tools.has_underlying_tool("observe"):
+                obs_tool = "observe"
+            elif self._policy_tools.has_underlying_tool("view_env_state"):
+                obs_tool = "view_env_state"
+
+        if obs_tool is not None:
+            obs_result = self._policy_tools.execute_host_tool(obs_tool, {})
+            uncertain = bool(
+                getattr(obs_result, "execution_uncertain", False)
+                or getattr(self._policy_tools, "execution_uncertain", False)
+            )
+            if obs_result.is_error:
+                raw_error = getattr(obs_result, "error", None)
+                if raw_error is None and isinstance(obs_result.data, Mapping):
+                    raw_error = obs_result.data.get("error")
+                error_msg = str(raw_error or "observation failed")
                 return ObservationSnapshot(
-                    state=obs_state,
-                    text=text,
-                    images=tuple(turn_images),
-                    step_index=step_idx,
+                    state={},
+                    text=error_msg,
+                    images=(),
+                    step_index=None,
+                    is_error=True,
+                    error=error_msg,
+                    execution_uncertain=uncertain,
                 )
+            native_finish = (
+                dict(obs_result.data)
+                if obs_tool == "observe"
+                and isinstance(obs_result.data, Mapping)
+                and obs_result.data.get("_finish") is True
+                else None
+            )
+            obs_state, turn_images, step_idx = extract_observation(
+                obs_result,
+                no_images=self._no_images,
+                env_state=env_state,
+                max_images=self._max_images,
+                max_total_image_bytes=self._max_total_image_bytes,
+                include_pixel_source=self._include_pixel_source,
+            )
+            text = json.dumps(
+                obs_state,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+            return ObservationSnapshot(
+                state=obs_state,
+                text=text,
+                images=tuple(turn_images),
+                step_index=step_idx,
+                native_finish=native_finish,
+                execution_uncertain=uncertain,
+            )
 
         if env_state is None:
             return ObservationSnapshot(
@@ -382,9 +456,14 @@ class ObservationCollector:
                 meta = {"camera": Path(name).stem}
                 images.append(
                     TurnImage(
-                        label=_format_camera_label(meta, len(images)),
+                        label=_format_camera_label(
+                            meta,
+                            len(images),
+                            include_pixel_source=self._include_pixel_source,
+                        ),
                         data=raw,
                         media_type=infer_image_media_type(raw, fallback_name=name),
+                        meta=meta,
                     )
                 )
 
@@ -393,4 +472,7 @@ class ObservationCollector:
             text=text,
             images=tuple(images),
             step_index=record.step_idx,
+            execution_uncertain=bool(
+                getattr(self._policy_tools, "execution_uncertain", False)
+            ),
         )

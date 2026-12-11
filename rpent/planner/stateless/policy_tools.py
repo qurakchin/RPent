@@ -24,6 +24,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from rpent.code_policy.runtime import MAX_SOURCE_BYTES
 from rpent.code_policy.toolkit import (
     OPERATOR_TOOLS,
     CodePolicyCallLimitError,
@@ -35,6 +36,33 @@ from rpent.tools.toolkit import Toolkit
 
 _ONE_CELL_ERROR = "Only one python cell is allowed per turn in stateless mode"
 _FINISHED_ERROR = "Task already finished; no further python cells allowed"
+
+
+def validate_program(value: Any) -> str:
+    """Validate one ``python(code=...)`` submission payload without executing it.
+
+    Checks:
+    1. ``value`` is a dict with strictly one key ``"code"`` (no extra fields).
+    2. ``code`` is a non-empty ``str`` whose UTF-8 encoding is at most 64 KiB.
+    3. ``compile(code, "<python_cell>", "exec")`` succeeds cleanly.
+    """
+    if not isinstance(value, dict):
+        raise ValueError("python tool arguments must be a JSON object")
+    keys = set(value.keys())
+    if "code" not in keys:
+        raise ValueError("missing required field: code")
+    extra = sorted(keys - {"code"})
+    if extra:
+        raise ValueError(f"unexpected argument(s): {', '.join(extra)}")
+    code = value["code"]
+    if not isinstance(code, str):
+        raise TypeError("code must be a string")
+    if len(code) < 1:
+        raise ValueError("code must be a non-empty string")
+    if len(code.encode("utf-8")) > MAX_SOURCE_BYTES:
+        raise ValueError("Python source must be no larger than 64 KiB")
+    compile(code, "<python_cell>", "exec")
+    return code
 
 
 def _format_exception(exc: Any) -> str | None:
@@ -50,6 +78,21 @@ def _format_exception(exc: Any) -> str | None:
     return text or None
 
 
+def _is_act_call_limit_exception(exc: Any) -> bool:
+    if isinstance(exc, CodePolicyCallLimitError):
+        return True
+    if isinstance(exc, Mapping):
+        exc_type = str(exc.get("type") or "")
+        message = str(exc.get("message") or "")
+        if exc_type == "CodePolicyCallLimitError":
+            return True
+        return (
+            "CodePolicyCallLimitError" in message or "act_call_limit_reached" in message
+        )
+    text = str(exc)
+    return "CodePolicyCallLimitError" in text or "act_call_limit_reached" in text
+
+
 def _derive_stop_reason(
     result: Mapping[str, Any], verdict: dict[str, Any] | None
 ) -> str:
@@ -59,7 +102,10 @@ def _derive_stop_reason(
         return "interrupted"
     if verdict is not None or result.get("finished"):
         return "finished"
-    if result.get("exception") is not None:
+    exc = result.get("exception")
+    if exc is not None:
+        if _is_act_call_limit_exception(exc):
+            return "act_call_limit"
         return "exception"
     return "completed"
 
@@ -75,7 +121,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
         timeout_s: float = 120.0,
         max_calls: int = 100,
         include_images: bool = True,
-        exclude_tools: Collection[str] = (),
+        exclude_tools: Collection[str] = ("observe",),
         on_cell_record: Callable[[CellRecord], None] | None = None,
     ) -> None:
         excluded = set(exclude_tools) | set(OPERATOR_TOOLS)
@@ -94,6 +140,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
         self._cell_recorded: bool = False
         self._last_cell_record: CellRecord | None = None
         self._terminal_finish_result: dict[str, Any] | None = None
+        self._execution_uncertain: bool = False
         self._on_cell_record = on_cell_record
 
     @property
@@ -133,12 +180,16 @@ class StatelessCodePolicyTools(CodePolicyTools):
             "max_act_calls": self._max_calls,
         }
 
-    def set_on_cell_record(self, callback: Callable[[CellRecord], None] | None) -> None:
+    @property
+    def execution_uncertain(self) -> bool:
+        """Return whether a non-readonly robot call failed or was interrupted."""
+        with self._turn_lock:
+            return self._execution_uncertain
+
+    def set_cell_callback(self, callback: Callable[[CellRecord], None] | None) -> None:
         """Attach or replace the callback invoked after each Python cell."""
         with self._turn_lock:
             self._on_cell_record = callback
-
-    set_cell_callback = set_on_cell_record
 
     def begin_turn(self, turn: int | None = None) -> None:
         """Reset per-turn cell tracking for a new stateless planner turn."""
@@ -234,6 +285,60 @@ class StatelessCodePolicyTools(CodePolicyTools):
             if record is not None and callback is not None:
                 callback(record)
             raise
+
+    def _terminal_episode_status(self) -> str | None:
+        try:
+            state = self._toolkit.state
+        except RuntimeError:
+            return None
+        if state is None:
+            return None
+        latest_fn = getattr(state, "latest_record", None)
+        record = latest_fn() if callable(latest_fn) else None
+        if record is None:
+            return None
+        if getattr(record, "terminated", False):
+            return "terminated"
+        if getattr(record, "truncated", False):
+            return "truncated"
+        return None
+
+    def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        declaration = self._declarations.get(name)
+        is_readonly = bool(declaration.readonly) if declaration is not None else False
+        if not is_readonly and name != "finish" and name not in OPERATOR_TOOLS:
+            terminal_status = self._terminal_episode_status()
+            if terminal_status is not None:
+                raise RuntimeError(
+                    f"Episode already {terminal_status}; cannot call '{name}'. "
+                    "Call robo.finish(...) to conclude the task."
+                )
+        try:
+            return super()._dispatch(name, arguments)
+        except CodePolicyCallLimitError:
+            raise
+        except BaseException:
+            if not is_readonly:
+                with self._turn_lock:
+                    self._execution_uncertain = True
+            raise
+
+    def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        declaration = self._declarations.get(name)
+        is_readonly = bool(declaration.readonly) if declaration is not None else False
+        try:
+            result = super()._execute_robot_call(name, arguments)
+        except BaseException:
+            if not is_readonly:
+                with self._turn_lock:
+                    self._execution_uncertain = True
+            raise
+        if not is_readonly and (
+            result.execution_uncertain or bool(result.data.get("interrupted"))
+        ):
+            with self._turn_lock:
+                self._execution_uncertain = True
+        return result
 
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
         """Reject extra or concurrent python cells cleanly before touching tool budget."""

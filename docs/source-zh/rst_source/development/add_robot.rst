@@ -306,6 +306,8 @@ RPent 的整体进程划分、服务职责和通信方式见 :doc:`系统说明 
 
 模板中引用未定义的占位符会直接抛出 ``KeyError``，不会渲染为空字符串。
 
+当 ``policy_mode`` 为 ``"code"`` 或 ``"stateless"`` 时，``PromptBundle.render`` 会切换为对应的代码策略基础提示词（``"stateless"`` 下选用无状态基础提示词），并在两种模式下自动复用 ``PromptBundle.code_system`` 作为 ``Robot operating knowledge`` 分节。
+
 .. dropdown:: 共享工作流分节与关键字参数对照
 
    ``rpent/prompt/workflow.py`` 按固定顺序定义七个分节，与 ``system_prompt(...)`` 的七个关键字参数一一对应：
@@ -492,7 +494,9 @@ endpoint（``--env-endpoint``、``--am-endpoint``，以及 LIBERO 的 ``--sam3-e
 接入 PyRUA（可选）
 -------------------
 
-在原有运行命令中加上 ``--policy-mode code`` 即可通过 PyRUA 调用机器人已有的工具。设置 ``PromptBundle.code_system`` 可为规划器提供机器人专用提示词。
+机器人已有的工具同时支持 ``--policy-mode code`` 与 ``--policy-mode stateless``。设置 ``PromptBundle.code_system`` 可为规划器提供机器人专用操作知识；``PromptBundle.render`` 会在 ``code`` 与 ``stateless`` 模式下自动复用 ``code_system``。
+
+当机器人钩子（如 ``_parse_config`` 或 ``_init_runtime``）需要判断当前是否为代码策略模式时，请调用 ``rpent.code_policy.is_code_policy(policy_mode)`` 而非直接比较 ``policy_mode == "code"``，以同时覆盖 ``code`` 与 ``stateless`` 模式（参考 ``robots/libero/robot_spec.py`` 与 ``robots/robocasa/robot_spec.py``）。
 
 机器人无需动作模型也能执行控制指令并返回观测时，可单独添加 ``--no-am`` 支持。
 

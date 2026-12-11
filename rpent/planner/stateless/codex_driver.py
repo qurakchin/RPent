@@ -19,11 +19,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import os
-import re
 import tempfile
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 import openai_codex
 
+import rpent.prompt.stateless_code as _stateless_code_prompt
 from rpent.code_policy.toolkit import CodePolicyTools
 from rpent.dashboard.events import TranscriptEvent, UsageEvent
 from rpent.planner._codex_shared import (
@@ -44,9 +47,10 @@ from rpent.planner._codex_shared import (
     _status,
     build_codex_config,
 )
-from rpent.planner.base import PlannerResult, strip_mcp_prefix
+from rpent.planner.base import PlannerResult, cancel_and_wait, strip_mcp_prefix
+from rpent.planner.stateless.artifacts import StatelessArtifacts, build_stop_info
 from rpent.planner.stateless.codex_errors import (
-    classify_codex_failure,
+    classify_codex_error,
     is_capacity_error,
 )
 from rpent.planner.stateless.history import (
@@ -56,11 +60,23 @@ from rpent.planner.stateless.history import (
     render_history_first_prompt,
 )
 from rpent.planner.stateless.observation import ObservationCollector
-from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.stateless.policy_tools import (
+    StatelessCodePolicyTools,
+    validate_program,
+)
+from rpent.planner.stateless.retry import (
+    DEFAULT_RETRY_BACKOFFS_S,
+    DEFAULT_TURN_TIMEOUT_S,
+    RetryBudget,
+    RetryStats,
+    WallBudgetExhaustedError,
+    run_with_transient_retries,
+)
 from rpent.planner.utils.agent_runtime import AgentArtifacts, write_jsonl
 from rpent.planner.utils.http_mcp_server import HttpMcpServer
 from rpent.planner.utils.sdk import get_field, jsonable, unwrap
 from rpent.session.codex_capture import finalize_codex_capture
+from rpent.tools.base import ToolResult
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger
 
@@ -71,10 +87,10 @@ _POST_INTERRUPT_TIMEOUT_S = 15.0
 _CLEANUP_TIMEOUT_S = 5.0
 _STREAM_CLEANUP_GRACE_S = 0.1
 _INTERRUPT_TIMEOUT_S = _POST_INTERRUPT_TIMEOUT_S
-_RETRY_BACKOFFS_S: tuple[float, ...] = (0.5, 1.0)
-_CAPACITY_RETRY_BACKOFF_S = 0.25
 _DEFAULT_CODE_TIMEOUT_S = 120.0
+_DEFAULT_SUBMISSION_MCP_TIMEOUT_S = 30
 _DEFAULT_MAX_NO_CODE_RETRIES = 3
+_ONE_CELL_ERROR = "Only one python cell is allowed per turn in stateless mode"
 
 _NO_CODE_EXTRA_INSTRUCTION = (
     "Your previous turn did not execute a `python` tool call. "
@@ -275,25 +291,28 @@ def build_stateless_codex_config(
     sandbox: str = "read-only",
     trace_root: Path | None = None,
     code_timeout_s: float = _DEFAULT_CODE_TIMEOUT_S,
+    tool_timeout_sec: int = _DEFAULT_SUBMISSION_MCP_TIMEOUT_S,
     model: str | None = None,
     output_dir: Path | None = None,
 ) -> Any:
     """Build an isolated ``openai_codex.CodexConfig`` for stateless turns.
 
     Args:
-        mcp_url: URL of the in-process RPent MCP server.
+        mcp_url: URL of the in-process RPent MCP submission server.
         base_url: Custom Responses-compatible endpoint, or ``None``.
         api_key: API key exported to the Codex child process, or ``None``.
         cwd: Working directory passed to the Codex child process.
         sandbox: Sandbox mode name for the Codex child process.
         trace_root: Optional directory for native Codex rollout traces.
-        code_timeout_s: Per-cell Python execution timeout in seconds.
+        code_timeout_s: Retained for caller compatibility; decoupled from MCP timeout.
+        tool_timeout_sec: Lightweight MCP submission timeout in seconds (default 30s).
         model: Optional model slug for pinning local model catalog metadata.
         output_dir: Optional directory for generated catalog metadata.
 
     Returns:
         Configured ``openai_codex.CodexConfig`` restricted to RPent's MCP server.
     """
+    del code_timeout_s
     _reject_host_mcp_servers(cwd)
     base_cfg = build_codex_config(
         mcp_url=mcp_url,
@@ -303,7 +322,7 @@ def build_stateless_codex_config(
         sandbox=sandbox,
         trace_root=trace_root,
     )
-    tool_timeout_sec = max(int(code_timeout_s) + 60, 180)
+    effective_tool_timeout = max(1, int(tool_timeout_sec))
     skills_override = _disabled_host_skills_override(cwd)
     catalog = (
         _pin_model_catalog(
@@ -321,7 +340,7 @@ def build_stateless_codex_config(
     )
     extra: list[str] = [
         *_STATELESS_OVERRIDES,
-        f"mcp_servers.rpent.tool_timeout_sec={tool_timeout_sec}",
+        f"mcp_servers.rpent.tool_timeout_sec={effective_tool_timeout}",
         'mcp_servers.rpent.enabled_tools=["python"]',
         "mcp_servers.rpent.required=true",
         'mcp_servers.rpent.default_tools_approval_mode="approve"',
@@ -348,35 +367,222 @@ def _image_bytes(img: Any) -> bytes:
     return img.image_bytes
 
 
-def _persist_turn_images(
-    output_dir: Path | None, turn: int, images: Sequence[Any]
-) -> list[dict[str, Any]]:
-    """Save turn input images to ``output_dir/input-images/turn_NNNN_*``."""
-    images_dir = Path(output_dir) / "input-images" if output_dir else None
-    if images_dir is not None and images:
-        images_dir.mkdir(parents=True, exist_ok=True)
-    records: list[dict[str, Any]] = []
-    for idx, img in enumerate(images):
-        label = str(getattr(img, "label", "") or "")
-        media_type = str(getattr(img, "media_type", "image/png") or "image/png")
-        meta = getattr(img, "meta", None)
-        entry: dict[str, Any] = {
-            "label": label,
-            **(meta if isinstance(meta, dict) else {}),
-        }
-        if images_dir is not None:
-            raw_slug = str(
-                (meta.get("camera") if isinstance(meta, dict) else None)
-                or label
-                or f"img{idx}"
+class _TurnSubmissionGate:
+    """Thread-safe single-cell submission gate decoupling MCP from robot execution."""
+
+    def __init__(self, artifacts: StatelessArtifacts | None = None) -> None:
+        self._lock = threading.Lock()
+        self._artifacts = artifacts
+        self._open = False
+        self._turn = 0
+        self._accepted_code: str | None = None
+        self._accepted_args: dict[str, Any] | None = None
+        self._cell_id: str | None = None
+        self._accepted_tool_call_id: str | None = None
+        self._submission_attempts: list[dict[str, Any]] = []
+        self._on_accepted: Callable[[], None] | None = None
+
+    @property
+    def accepted_code(self) -> str | None:
+        with self._lock:
+            return self._accepted_code
+
+    @property
+    def accepted_args(self) -> dict[str, Any] | None:
+        with self._lock:
+            return (
+                dict(self._accepted_args) if self._accepted_args is not None else None
             )
-            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_slug).strip("_") or f"img{idx}"
-            ext = "jpg" if media_type == "image/jpeg" else "png"
-            path = images_dir / f"turn_{turn:04d}_{idx:02d}_{slug}.{ext}"
-            path.write_bytes(_image_bytes(img))
-            entry["path"] = f"input-images/{path.name}"
-        records.append(entry)
-    return records
+
+    @property
+    def cell_id(self) -> str | None:
+        with self._lock:
+            return self._cell_id
+
+    @property
+    def submission_attempts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(item) for item in self._submission_attempts]
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return self._open
+
+    def open(self, turn: int, *, on_accepted: Callable[[], None] | None = None) -> None:
+        """Open the gate for a new turn attempt."""
+        with self._lock:
+            self._open = True
+            self._turn = turn
+            self._accepted_code = None
+            self._accepted_args = None
+            self._cell_id = None
+            self._accepted_tool_call_id = None
+            self._submission_attempts = []
+            self._on_accepted = on_accepted
+
+    def close(self) -> bool:
+        """Atomically close the gate and return whether code was already accepted."""
+        with self._lock:
+            self._open = False
+            self._on_accepted = None
+            return self._accepted_code is not None
+
+    def submit(
+        self, args: dict[str, Any], *, tool_call_id: str | None = None
+    ) -> dict[str, Any]:
+        """Validate and accept at most one ``python(code=...)`` submission per turn."""
+        with self._lock:
+            if not self._open or self._accepted_code is not None:
+                receipt: dict[str, Any] = {
+                    "accepted": False,
+                    "code": "cell_limit",
+                    "error": _ONE_CELL_ERROR,
+                }
+                if self._turn > 0:
+                    self._submission_attempts.append(
+                        {
+                            "attempt": len(self._submission_attempts) + 1,
+                            "accepted": False,
+                            "code": "cell_limit",
+                            "error": _ONE_CELL_ERROR,
+                            "tool_call_id": tool_call_id,
+                        }
+                    )
+                return receipt
+
+            try:
+                code = validate_program(args)
+            except (ValueError, TypeError, SyntaxError) as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self._submission_attempts.append(
+                    {
+                        "attempt": len(self._submission_attempts) + 1,
+                        "accepted": False,
+                        "code": "invalid_submission",
+                        "error": err_msg,
+                        "tool_call_id": tool_call_id,
+                    }
+                )
+                return {
+                    "accepted": False,
+                    "code": "invalid_submission",
+                    "error": err_msg,
+                }
+
+            turn = self._turn
+            cell_id = f"cell_{turn:04d}"
+            args_copy = dict(args)
+            receipt = {
+                "accepted": True,
+                "cell_id": cell_id,
+                "planner_turn": turn,
+                "motion_attempted": False,
+            }
+            self._accepted_code = code
+            self._accepted_args = args_copy
+            self._cell_id = cell_id
+            self._accepted_tool_call_id = tool_call_id
+            self._open = False
+            self._submission_attempts.append(
+                {
+                    "attempt": len(self._submission_attempts) + 1,
+                    "accepted": True,
+                    "cell_id": cell_id,
+                    "tool_call_id": tool_call_id,
+                }
+            )
+            on_accepted = self._on_accepted
+            self._on_accepted = None
+
+        if self._artifacts is not None:
+            self._artifacts.save_submission(
+                turn=turn,
+                code=code,
+                arguments=args_copy,
+                cell_id=cell_id,
+                tool_call_id=tool_call_id,
+                receipt=receipt,
+            )
+        if on_accepted is not None:
+            try:
+                on_accepted()
+            except Exception as exc:
+                logger.warning("on_accepted callback failed: %s", exc)
+        return receipt
+
+
+@dataclass(frozen=True)
+class _SubmissionToolDecl:
+    """Minimal tool declaration compatible with ``HttpMcpServer``."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+_PYTHON_SUBMISSION_TOOL_DECL = _SubmissionToolDecl(
+    name="python",
+    description=(
+        "Submit one Python cell to execute against the robot API `robo` in a "
+        "persistent session. Prefer bounded loops with explicit feedback checks."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "code": {
+                "type": "string",
+                "description": (
+                    "Python source. Prefer bounded loops with explicit feedback checks."
+                ),
+            }
+        },
+        "required": ["code"],
+        "additionalProperties": False,
+    },
+)
+
+
+class _SubmissionMcpToolkit:
+    """Lightweight Toolkit adapter mounted on ``HttpMcpServer`` for submission-only MCP."""
+
+    def __init__(self, gate: _TurnSubmissionGate) -> None:
+        self._gate = gate
+        self._tools: dict[str, _SubmissionToolDecl] = {
+            "python": _PYTHON_SUBMISSION_TOOL_DECL
+        }
+
+    @property
+    def gate(self) -> _TurnSubmissionGate:
+        return self._gate
+
+    @property
+    def state(self) -> Any:
+        raise RuntimeError("Submission toolkit is not bound to a session state")
+
+    @property
+    def tools(self) -> dict[str, _SubmissionToolDecl]:
+        return dict(self._tools)
+
+    def list_tools(self) -> list[_SubmissionToolDecl]:
+        return [_PYTHON_SUBMISSION_TOOL_DECL]
+
+    get_tool_definitions = list_tools
+
+    def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
+        if name != "python":
+            return ToolResult(
+                data={
+                    "accepted": False,
+                    "code": "unknown_tool",
+                    "error": f"Unknown tool: {name}",
+                }
+            )
+        receipt = self._gate.submit(input_dict)
+        return ToolResult(data=receipt)
+
+    def cancel_active_and_wait(self) -> None:
+        return None
 
 
 def _int_any(mapping: Any, *keys: str) -> int:
@@ -435,9 +641,24 @@ class _StatelessRecorder(_Recorder):
         """Return concatenated assistant text produced during the current turn."""
         return "\n".join(self._turn_messages).strip()
 
+    @property
+    def turn_usage_dict(self) -> dict[str, int]:
+        """Return per-turn token usage counters as a JSON-friendly dict."""
+        inp, cached, out, reasoning = self._turn_usage
+        return {
+            "input_tokens": inp,
+            "cached_input_tokens": cached,
+            "output_tokens": out,
+            "reasoning_output_tokens": reasoning,
+        }
+
     def stats(self) -> dict[str, object]:
         """Return recorder statistics including total model requests."""
-        return {**super().stats(), "requests": self.requests}
+        return {
+            **super().stats(),
+            "reasoning_output_tokens": self.usage["total_reasoning_output_tokens"],
+            "requests": self.requests,
+        }
 
     def observe(self, event: Any) -> str:
         method = str(get_field(event, "method", ""))
@@ -631,11 +852,19 @@ async def _stop_mcp_server(
 ) -> bool:
     if server is None:
         return True
+    stopped: list[Any] = []
+
+    def _run_stop() -> None:
+        stopped.append(server.stop())
+
     try:
-        if await _await_bounded(asyncio.to_thread(server.stop), timeout_s=timeout_s):
-            return True
-        logger.warning("Codex MCP server stop() timed out after %.1fs", timeout_s)
-        return False
+        if not await _await_bounded(asyncio.to_thread(_run_stop), timeout_s=timeout_s):
+            logger.warning("Codex MCP server stop() timed out after %.1fs", timeout_s)
+            return False
+        if stopped and stopped[0] is False:
+            logger.warning("Codex MCP server stop() did not exit cleanly")
+            return False
+        return True
     except Exception as exc:
         logger.warning("Codex MCP server stop() failed: %s", exc)
         return False
@@ -648,7 +877,7 @@ async def _cancel_policy_tools(
     if cancel_fn is None:
         return True
     try:
-        if await _await_bounded(asyncio.to_thread(cancel_fn), timeout_s=timeout_s):
+        if await _await_bounded(cancel_and_wait(cancel_fn), timeout_s=timeout_s):
             return True
         logger.warning(
             "policy_tools.cancel_active_and_wait() timed out after %.1fs", timeout_s
@@ -659,57 +888,229 @@ async def _cancel_policy_tools(
         return False
 
 
+class _CodexTurnError(RuntimeError):
+    """Structured Codex turn failure raised to ``run_with_transient_retries``."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        payload: Any = None,
+        extra_payload: Any = None,
+        retry_count: int = 0,
+        is_capacity: bool = False,
+        non_retryable: bool = False,
+        cleanup_incomplete: bool = False,
+        thread_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.payload = payload
+        self.extra_payload = extra_payload
+        self.retry_count = retry_count
+        self.is_capacity = is_capacity
+        self.non_retryable = non_retryable
+        self.cleanup_incomplete = cleanup_incomplete
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+
+
+def _is_codex_retryable(exc: Exception) -> bool:
+    """Return True when a Codex turn failure is transient and safe to retry."""
+    if isinstance(exc, _CodexTurnError):
+        if exc.non_retryable:
+            return False
+        kind, capacity = classify_codex_error(exc.payload, exc.extra_payload, str(exc))
+        if kind == "non_retryable":
+            return False
+        return kind == "transient" or capacity or exc.is_capacity or exc.retry_count > 0
+    kind, capacity = classify_codex_error(exc, f"{type(exc).__name__}: {exc}")
+    if kind == "non_retryable":
+        return False
+    return kind == "transient" or capacity
+
+
+def _is_codex_capacity(exc: Exception) -> bool:
+    """Return True when a Codex turn failure is an upstream capacity error."""
+    if isinstance(exc, _CodexTurnError):
+        return exc.is_capacity or is_capacity_error(
+            exc.payload, exc.extra_payload, str(exc)
+        )
+    return is_capacity_error(exc, f"{type(exc).__name__}: {exc}")
+
+
+def _default_turn_timeout_s() -> float:
+    raw = os.environ.get("CODEX_TIMEOUT_S")
+    if raw:
+        with contextlib.suppress(ValueError):
+            val = float(raw)
+            if val > 0:
+                return val
+    return DEFAULT_TURN_TIMEOUT_S
+
+
+def _build_codex_stop_info(
+    *,
+    stop_reason: str | None,
+    error: str | None,
+    cleanup_complete: bool,
+    execution_certain: bool = True,
+) -> dict[str, Any]:
+    reason = stop_reason or "completed"
+    if reason == "retry_wall_budget_exhausted":
+        info = build_stop_info(
+            reason=reason,
+            category="timeout",
+            detail=error,
+            execution_certain=execution_certain,
+            allow_new_session=True,
+        )
+    elif reason in {"planner_error", "host_error"}:
+        info = build_stop_info(
+            reason=reason,
+            category="error",
+            detail=error,
+            execution_certain=execution_certain,
+            allow_new_session=False,
+        )
+    else:
+        info = build_stop_info(
+            reason=reason,
+            detail=error,
+            execution_certain=execution_certain,
+            allow_new_session=(reason not in {"planner_error", "host_error"}),
+        )
+    info["cleanup_complete"] = cleanup_complete
+    return info
+
+
+def _attach_interaction_stop_event(
+    dashboard_interaction: Any,
+    existing_stop_event: asyncio.Event | threading.Event | None,
+) -> tuple[asyncio.Event | threading.Event | None, asyncio.Task[None] | None]:
+    """Wire dashboard interaction cancellation/replacement signals into a stop_event."""
+    if dashboard_interaction is None:
+        return existing_stop_event, None
+
+    direct_event: asyncio.Event | threading.Event | None = None
+    for attr in ("stop_event", "cancel_event"):
+        candidate = getattr(dashboard_interaction, attr, None)
+        if isinstance(candidate, (asyncio.Event, threading.Event)):
+            direct_event = candidate
+            break
+
+    def _triggered() -> bool:
+        if existing_stop_event is not None and existing_stop_event.is_set():
+            return True
+        if direct_event is not None and direct_event.is_set():
+            return True
+        if getattr(dashboard_interaction, "task_replacement_requested", False) is True:
+            return True
+        claim_interrupt = getattr(
+            dashboard_interaction, "claim_interrupt_request", None
+        )
+        if callable(claim_interrupt) and claim_interrupt() is True:
+            return True
+        return False
+
+    wait_fn = getattr(dashboard_interaction, "wait_for_interaction_change", None)
+    raw_version = getattr(dashboard_interaction, "interaction_version", None)
+    has_wait = callable(wait_fn) and type(raw_version) is int
+
+    if not has_wait and direct_event is not None and existing_stop_event is None:
+        if _triggered():
+            merged = asyncio.Event()
+            merged.set()
+            return merged, None
+        return direct_event, None
+
+    merged = asyncio.Event()
+    if _triggered():
+        merged.set()
+        return merged, None
+
+    if not has_wait and direct_event is None and existing_stop_event is None:
+        return existing_stop_event, None
+
+    async def _watch() -> None:
+        version = raw_version if has_wait else 0
+        try:
+            while not merged.is_set():
+                if _triggered():
+                    merged.set()
+                    return
+                if getattr(dashboard_interaction, "planner_activity", None) == "ended":
+                    return
+                if has_wait:
+                    assert callable(wait_fn)
+                    try:
+                        version = await asyncio.to_thread(wait_fn, version, 0.25)
+                    except TypeError:
+                        version = await asyncio.to_thread(wait_fn, version)
+                else:
+                    await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Dashboard interaction watcher stopped: %s", exc)
+
+    return merged, asyncio.create_task(_watch())
+
+
 @dataclass
 class _TurnOutcome:
-    """Outcome of a single ephemeral Codex turn attempt."""
+    """Converged outcome of a single ephemeral Codex turn attempt."""
 
-    error: str | None = None
-    retryable: bool = False
-    retry_kind: str | None = None
     needs_reset: bool = False
     cleanup_incomplete: bool = False
-    timed_out: bool = False
+    thread_id: str | None = None
+    turn_id: str | None = None
 
 
 async def _execute_ephemeral_turn(
     *,
     codex: Any,
+    turn: int,
+    gate: _TurnSubmissionGate,
     system_prompt: str,
     turn_inputs: list[Any],
     thread_options: dict[str, Any],
     turn_options: dict[str, Any],
     recorder: _StatelessRecorder,
-    policy_tools: StatelessCodePolicyTools,
-    deadline: float,
+    attempt_timeout_s: float | None,
     output_file: Any,
     raw_file: Any,
 ) -> _TurnOutcome:
-    """Run one ephemeral Codex thread and interrupt once ``rpent`` ``python`` completes."""
+    """Run one ephemeral Codex thread and interrupt once a valid cell is accepted."""
     loop = asyncio.get_running_loop()
+    deadline = (
+        loop.time() + attempt_timeout_s
+        if attempt_timeout_s is not None
+        else float("inf")
+    )
 
-    def _remaining() -> float:
+    def _remaining() -> float | None:
+        if attempt_timeout_s is None:
+            return None
         return deadline - loop.time()
 
-    if _remaining() <= 0:
-        return _TurnOutcome(timed_out=True, needs_reset=True)
+    rem0 = _remaining()
+    if rem0 is not None and rem0 <= 0:
+        raise asyncio.TimeoutError(
+            f"Codex stateless turn {turn} timed out before start"
+        )
 
-    thread = await asyncio.wait_for(
-        codex.thread_start(
-            ephemeral=True,
-            base_instructions=system_prompt,
-            developer_instructions="",
-            **thread_options,
-        ),
-        timeout=_remaining(),
-    )
-    if _remaining() <= 0:
-        return _TurnOutcome(timed_out=True, needs_reset=True)
+    accept_event = asyncio.Event()
 
-    turn_handle = await asyncio.wait_for(
-        thread.turn(turn_inputs, **turn_options),
-        timeout=_remaining(),
-    )
+    def _on_accepted() -> None:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(accept_event.set)
 
+    gate.open(turn, on_accepted=_on_accepted)
+
+    thread_id: str | None = None
+    turn_id: str | None = None
+    turn_handle: Any = None
     accepted_confirmed = False
     interrupt_sent = False
     interrupted_after_accept = False
@@ -721,6 +1122,7 @@ async def _execute_ephemeral_turn(
     stream_error_payload: Any = None
     retry_count = 0
     last_retry_error: str | None = None
+    last_retry_payload: Any = None
     capacity_fast_aborted = False
     cleanup_incomplete = False
     needs_reset = False
@@ -728,9 +1130,9 @@ async def _execute_ephemeral_turn(
     wall_timed_out = False
 
     pending_next: asyncio.Task[Any] | None = None
+    accept_wait_task: asyncio.Task[Any] | None = None
     pending_int_deadline: float | None = None
     post_int_deadline: float | None = None
-    stream_iter = aiter(turn_handle.stream())
 
     def _flush_reasoning() -> None:
         if flushed := recorder.flush_reasoning():
@@ -739,7 +1141,7 @@ async def _execute_ephemeral_turn(
 
     async def _interrupt_once() -> None:
         nonlocal interrupt_sent, cleanup_incomplete
-        if not interrupt_sent:
+        if not interrupt_sent and turn_handle is not None:
             interrupt_sent = True
             if not await _safe_interrupt(turn_handle):
                 cleanup_incomplete = True
@@ -754,8 +1156,60 @@ async def _execute_ephemeral_turn(
         interrupted_after_accept = True
         post_int_deadline = min(deadline, loop.time() + _POST_INTERRUPT_TIMEOUT_S)
 
+    async def _confirm_accepted() -> None:
+        nonlocal accepted_confirmed, pending_int_deadline
+        if accepted_confirmed:
+            return
+        accepted_confirmed = True
+        if recorder.turn_usage_observed or _POST_ACCEPT_USAGE_WAIT_S <= 0:
+            await _interrupt_post_accept()
+        else:
+            pending_int_deadline = min(
+                deadline, loop.time() + _POST_ACCEPT_USAGE_WAIT_S
+            )
+
     try:
+        thread = await asyncio.wait_for(
+            codex.thread_start(
+                ephemeral=True,
+                base_instructions=system_prompt,
+                developer_instructions="",
+                **thread_options,
+            ),
+            timeout=_remaining(),
+        )
+        raw_thread_id = (
+            get_field(thread, "id")
+            or get_field(thread, "thread_id")
+            or get_field(thread, "threadId")
+        )
+        thread_id = str(raw_thread_id) if raw_thread_id is not None else None
+
+        rem1 = _remaining()
+        if rem1 is not None and rem1 <= 0:
+            raise asyncio.TimeoutError(
+                f"Codex stateless turn {turn} timed out after thread_start"
+            )
+
+        turn_handle = await asyncio.wait_for(
+            thread.turn(turn_inputs, **turn_options),
+            timeout=rem1,
+        )
+        raw_turn_id = (
+            get_field(turn_handle, "id")
+            or get_field(turn_handle, "turn_id")
+            or get_field(turn_handle, "turnId")
+        )
+        turn_id = str(raw_turn_id) if raw_turn_id is not None else None
+
+        stream_iter = aiter(turn_handle.stream())
+
         while True:
+            if not accepted_confirmed and (
+                accept_event.is_set() or gate.accepted_code is not None
+            ):
+                await _confirm_accepted()
+
             if interrupted_after_accept and post_int_deadline is not None:
                 wait_deadline = post_int_deadline
             elif accepted_confirmed and pending_int_deadline is not None:
@@ -763,15 +1217,38 @@ async def _execute_ephemeral_turn(
             else:
                 wait_deadline = deadline
 
-            rem = wait_deadline - loop.time()
-            if rem <= 0:
+            rem = (
+                None if wait_deadline == float("inf") else (wait_deadline - loop.time())
+            )
+            if rem is not None and rem <= 0:
                 timed_out_wait = True
             else:
                 pending_next = pending_next or asyncio.create_task(
                     stream_iter.__anext__()
                 )
-                done, _ = await asyncio.wait((pending_next,), timeout=rem)
-                timed_out_wait = pending_next not in done
+                wait_tasks: list[asyncio.Task[Any]] = [pending_next]
+                if not accepted_confirmed:
+                    accept_wait_task = accept_wait_task or asyncio.create_task(
+                        accept_event.wait()
+                    )
+                    wait_tasks.append(accept_wait_task)
+                done, _ = await asyncio.wait(
+                    wait_tasks,
+                    timeout=rem,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if accept_wait_task is not None and accept_wait_task in done:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        accept_wait_task.result()
+                    accept_wait_task = None
+                    if not accepted_confirmed and gate.accepted_code is not None:
+                        await _confirm_accepted()
+                if pending_next not in done:
+                    if done:
+                        continue
+                    timed_out_wait = True
+                else:
+                    timed_out_wait = False
 
             if timed_out_wait:
                 grace_expired = (
@@ -822,16 +1299,12 @@ async def _execute_ephemeral_turn(
                 if accepted_confirmed and not interrupted_after_accept:
                     await _interrupt_post_accept()
             elif method == "item/completed":
-                if not accepted_confirmed and _is_completed_rpent_python_call(
-                    get_field(payload, "item")
+                if (
+                    not accepted_confirmed
+                    and gate.accepted_code is not None
+                    and _is_completed_rpent_python_call(get_field(payload, "item"))
                 ):
-                    accepted_confirmed = True
-                    if recorder.turn_usage_observed or _POST_ACCEPT_USAGE_WAIT_S <= 0:
-                        await _interrupt_post_accept()
-                    else:
-                        pending_int_deadline = min(
-                            deadline, loop.time() + _POST_ACCEPT_USAGE_WAIT_S
-                        )
+                    await _confirm_accepted()
             elif method in {"error", "fatal"}:
                 will_retry = bool(get_field(payload, "will_retry", False))
                 summary = json.dumps(
@@ -843,22 +1316,30 @@ async def _execute_ephemeral_turn(
                 else:
                     retry_count += 1
                     last_retry_error = summary
-                    if (
-                        not accepted_confirmed
-                        and policy_tools.cells_in_turn == 0
-                        and is_capacity_error(payload)
-                    ):
-                        capacity_fast_aborted = True
-                        needs_reset = True
-                        logger.warning(
-                            "Codex turn aborting immediately on capacity retry: %s",
-                            summary,
-                        )
-                        await _interrupt_once()
-                        break
+                    last_retry_payload = payload
+                    if not accepted_confirmed and is_capacity_error(payload):
+                        # Atomically close the submission gate before aborting so no
+                        # in-flight MCP submission can sneak in and cause double execution.
+                        already_accepted = gate.close()
+                        if not already_accepted:
+                            capacity_fast_aborted = True
+                            needs_reset = True
+                            logger.warning(
+                                "Codex turn aborting immediately on capacity retry: %s",
+                                summary,
+                            )
+                            await _interrupt_once()
+                            break
+                        await _confirm_accepted()
             elif method == "turn/completed":
                 turn_finished = True
                 terminal = get_field(payload, "turn")
+                if turn_id is None:
+                    raw_tid = get_field(terminal, "id") or get_field(
+                        terminal, "turn_id"
+                    )
+                    if raw_tid is not None:
+                        turn_id = str(raw_tid)
                 terminal_status = _status(terminal)
                 if terminal_status == "failed":
                     err_obj = get_field(terminal, "error")
@@ -881,104 +1362,116 @@ async def _execute_ephemeral_turn(
                         turn_failed_msg = str(get_field(detail, "message", detail))
                 break
     finally:
+        gate.close()
         _flush_reasoning()
+        if accept_wait_task is not None:
+            await _cancel_and_reap(accept_wait_task, _STREAM_CLEANUP_GRACE_S)
         if pending_next is not None and not await _cancel_and_reap(
             pending_next, _STREAM_CLEANUP_GRACE_S
         ):
             cleanup_incomplete = True
             needs_reset = True
-        if not interrupt_sent and not turn_finished:
+        if not interrupt_sent and not turn_finished and turn_handle is not None:
             with contextlib.suppress(Exception):
                 await _interrupt_once()
 
+    has_accepted = gate.accepted_code is not None
+
     if wall_timed_out:
-        return _TurnOutcome(
-            timed_out=True,
-            needs_reset=True,
-            cleanup_incomplete=cleanup_incomplete,
+        if has_accepted:
+            return _TurnOutcome(
+                needs_reset=True,
+                cleanup_incomplete=cleanup_incomplete,
+                thread_id=thread_id,
+                turn_id=turn_id,
+            )
+        raise asyncio.TimeoutError(
+            f"Codex stateless turn {turn} timed out"
+            + (
+                f" after {attempt_timeout_s:g}s"
+                if attempt_timeout_s is not None
+                else ""
+            )
         )
 
-    if capacity_fast_aborted and policy_tools.cells_in_turn == 0:
+    if capacity_fast_aborted and not has_accepted:
         msg = (
             f"Codex turn aborted on upstream capacity retry "
             f"(retries={retry_count}, last_retry={last_retry_error})"
         )
-        return _TurnOutcome(
-            error=msg,
-            retryable=True,
-            retry_kind="capacity_fast_retry",
-            needs_reset=True,
+        raise _CodexTurnError(
+            msg,
+            payload=last_retry_payload,
+            retry_count=retry_count,
+            is_capacity=True,
             cleanup_incomplete=cleanup_incomplete,
+            thread_id=thread_id,
+            turn_id=turn_id,
         )
 
     if post_interrupt_timed_out:
-        if policy_tools.cells_in_turn > 0:
+        if has_accepted:
             return _TurnOutcome(
-                error=None,
                 needs_reset=True,
                 cleanup_incomplete=True,
+                thread_id=thread_id,
+                turn_id=turn_id,
             )
-        return _TurnOutcome(
-            error=(
-                f"Codex post-accept interrupt timed out after "
-                f"{_POST_INTERRUPT_TIMEOUT_S:g}s"
-            ),
-            retryable=False,
-            needs_reset=True,
+        raise _CodexTurnError(
+            f"Codex post-accept interrupt timed out after {_POST_INTERRUPT_TIMEOUT_S:g}s",
+            non_retryable=True,
             cleanup_incomplete=True,
+            thread_id=thread_id,
+            turn_id=turn_id,
         )
 
     if not turn_finished:
-        if policy_tools.cells_in_turn > 0 and policy_tools.finish_result is not None:
+        if has_accepted:
             return _TurnOutcome(
-                error=None,
                 needs_reset=True,
                 cleanup_incomplete=cleanup_incomplete,
+                thread_id=thread_id,
+                turn_id=turn_id,
             )
         raise openai_codex.TransportClosedError(
             "Codex turn stream ended without turn/completed"
         )
 
     err_msg = turn_failed_msg or stream_error or recorder.error
-    if err_msg is not None:
-        classification = classify_codex_failure(
-            turn_failed_payload,
-            stream_error_payload,
+    if err_msg is not None and not has_accepted:
+        raise _CodexTurnError(
             err_msg,
-            stream_error,
+            payload=turn_failed_payload,
+            extra_payload=stream_error_payload,
             retry_count=retry_count,
-        )
-        return _TurnOutcome(
-            error=err_msg,
-            retryable=classification.retryable and policy_tools.cells_in_turn == 0,
-            retry_kind=classification.retry_kind,
-            needs_reset=True,
             cleanup_incomplete=cleanup_incomplete,
+            thread_id=thread_id,
+            turn_id=turn_id,
         )
 
-    if terminal_status == "interrupted" and not interrupt_sent:
-        msg = "Codex turn was unexpectedly interrupted"
-        classification = classify_codex_failure(msg, retry_count=retry_count)
-        return _TurnOutcome(
-            error=msg,
-            retryable=classification.retryable and policy_tools.cells_in_turn == 0,
-            retry_kind=classification.retry_kind,
-            needs_reset=True,
+    if terminal_status == "interrupted" and not interrupt_sent and not has_accepted:
+        raise _CodexTurnError(
+            "Codex turn was unexpectedly interrupted",
+            retry_count=retry_count,
             cleanup_incomplete=cleanup_incomplete,
+            thread_id=thread_id,
+            turn_id=turn_id,
         )
 
-    if terminal_status not in {"completed", "interrupted"}:
-        return _TurnOutcome(
-            error=f"Codex turn ended with unexpected status {terminal_status!r}",
-            retryable=False,
-            needs_reset=True,
+    if terminal_status not in {"completed", "interrupted"} and not has_accepted:
+        raise _CodexTurnError(
+            f"Codex turn ended with unexpected status {terminal_status!r}",
+            non_retryable=True,
             cleanup_incomplete=cleanup_incomplete,
+            thread_id=thread_id,
+            turn_id=turn_id,
         )
 
     return _TurnOutcome(
-        error=None,
-        needs_reset=needs_reset,
+        needs_reset=needs_reset or (err_msg is not None),
         cleanup_incomplete=cleanup_incomplete,
+        thread_id=thread_id,
+        turn_id=turn_id,
     )
 
 
@@ -997,6 +1490,8 @@ async def run_stateless_codex(
     cwd: str | None = None,
     sandbox: str = "read-only",
     timeout_s: float = 600.0,
+    turn_timeout_s: float | None = None,
+    retry_budget: RetryBudget | None = None,
     context_window: int | None = None,
     no_images: bool = False,
     output_path: Path | None = None,
@@ -1005,13 +1500,19 @@ async def run_stateless_codex(
     max_no_code_retries: int = _DEFAULT_MAX_NO_CODE_RETRIES,
     retry_backoffs_s: Sequence[float] | None = None,
     finalize_trace: bool = True,
+    dashboard_interaction: Any = None,
+    input_queue: Any = None,
+    fail_closed: bool = False,
 ) -> PlannerResult:
-    """Run a stateless multi-turn Codex loop mounting ``StatelessCodePolicyTools``.
+    """Run a stateless multi-turn Codex loop with Submit-then-Execute decoupling.
 
     Each turn collects a fresh observation snapshot, renders a deterministic
-    history-first prompt, starts an ephemeral Codex thread, and interrupts the
-    turn as soon as the single ``python`` MCP tool call completes.
+    history-first prompt, starts an ephemeral Codex thread connected to a
+    submission-only MCP server, interrupts the turn as soon as one valid Python
+    cell is accepted, and executes that cell on the host only after the Codex
+    turn converges.
     """
+    del input_queue
     output_dir_path = Path(output_dir)
     if isinstance(toolkit, CodePolicyTools) and not isinstance(
         toolkit, StatelessCodePolicyTools
@@ -1037,11 +1538,62 @@ async def run_stateless_codex(
         output_path,
         directory=output_dir_path if output_path is None else None,
     )
+    adapt_prompt_fn = getattr(
+        _stateless_code_prompt, "adapt_stateless_system_prompt", None
+    )
+    effective_system_prompt = (
+        adapt_prompt_fn(system_prompt, transport="codex")
+        if callable(adapt_prompt_fn)
+        else system_prompt
+    )
+    stateless_artifacts = StatelessArtifacts(output_dir_path)
+    stateless_artifacts.save_system_prompt(effective_system_prompt)
+
+    gate = _TurnSubmissionGate(artifacts=stateless_artifacts)
+    submission_toolkit = _SubmissionMcpToolkit(gate)
     recorder = _StatelessRecorder(dashboard_events=dashboard_events)
     history = HistoryStore()
-    collector = ObservationCollector(
-        toolkit, no_images=no_images, policy_tools=policy_tools
+    collector_kwargs: dict[str, Any] = {
+        "no_images": no_images,
+        "policy_tools": policy_tools,
+    }
+    if "include_pixel_source" in inspect.signature(ObservationCollector).parameters:
+        collector_kwargs["include_pixel_source"] = True
+    collector = ObservationCollector(toolkit, **collector_kwargs)
+
+    if retry_budget is not None:
+        budget = retry_budget
+    else:
+        raw_turn_timeout = (
+            float(turn_timeout_s)
+            if turn_timeout_s is not None
+            else _default_turn_timeout_s()
+        )
+        wall_timeout = float(timeout_s) if timeout_s is not None else None
+        effective_turn_timeout = (
+            min(raw_turn_timeout, wall_timeout)
+            if wall_timeout is not None
+            else raw_turn_timeout
+        )
+        backoffs = (
+            tuple(retry_backoffs_s)
+            if retry_backoffs_s is not None
+            else DEFAULT_RETRY_BACKOFFS_S
+        )
+        budget = RetryBudget(
+            turn_timeout_s=effective_turn_timeout,
+            wall_timeout_s=wall_timeout,
+            backoffs_s=backoffs,
+        )
+    effective_stop_event, interaction_watcher = _attach_interaction_stop_event(
+        dashboard_interaction, budget.stop_event
     )
+    if (
+        effective_stop_event is not None
+        and budget.stop_event is not effective_stop_event
+    ):
+        budget = replace(budget, stop_event=effective_stop_event)
+    retry_stats = RetryStats()
 
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     if cwd is None:
@@ -1055,9 +1607,6 @@ async def run_stateless_codex(
         effective_turn_options = dict(turn_options)
 
     model = effective_thread_options.get("model") or effective_turn_options.get("model")
-    backoffs = (
-        tuple(retry_backoffs_s) if retry_backoffs_s is not None else _RETRY_BACKOFFS_S
-    )
 
     server: Any | None = None
     codex: Any | None = None
@@ -1068,15 +1617,15 @@ async def run_stateless_codex(
     extra_instruction: str | None = None
     error: str | None = None
     stop_reason: str | None = None
+    finish_result: dict[str, Any] | None = None
+    execution_uncertain = False
     cleanup_incomplete = False
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
     try:
         capture_state = policy_tools.state
     except RuntimeError:
         capture_state = None
 
-    async def _reset_runtime() -> None:
+    async def _reset_runtime(*, fail_closed_reset: bool = True) -> None:
         nonlocal codex, server, config, cleanup_incomplete
         if codex is not None:
             if not await _close_codex(codex):
@@ -1085,15 +1634,29 @@ async def run_stateless_codex(
         if server is not None:
             if not await _stop_mcp_server(server):
                 cleanup_incomplete = True
+                if fail_closed_reset:
+                    raise _CodexTurnError(
+                        "Codex MCP server failed to stop cleanly during runtime reset",
+                        non_retryable=True,
+                        cleanup_incomplete=True,
+                    )
+                return
             server = None
         config = None
 
     async def _ensure_runtime() -> Any:
-        nonlocal codex, server, config
+        nonlocal codex, server, config, cleanup_incomplete
         if server is None:
-            new_server = HttpMcpServer(policy_tools)
-            mcp_url = await asyncio.to_thread(new_server.start)
+            new_server = HttpMcpServer(submission_toolkit)
             server = new_server
+            try:
+                mcp_url = await asyncio.to_thread(new_server.start)
+            except BaseException:
+                if not await _stop_mcp_server(new_server):
+                    cleanup_incomplete = True
+                elif server is new_server:
+                    server = None
+                raise
             config = build_stateless_codex_config(
                 mcp_url=mcp_url,
                 base_url=base_url,
@@ -1117,13 +1680,78 @@ async def run_stateless_codex(
             artifacts.raw_stream_path.open("w") as raw_file,
         ):
             while cells_executed < max_turns:
-                if loop.time() >= deadline:
-                    stop_reason = "timeout"
-                    error = f"Codex stateless timed out after {timeout_s}s"
+                if budget.is_stopped() or (
+                    dashboard_interaction is not None
+                    and getattr(
+                        dashboard_interaction, "task_replacement_requested", False
+                    )
+                    is True
+                ):
+                    stop_reason = "cancelled"
+                    error = None
                     break
+
+                _, pre_wall_detail = budget.compute_attempt_timeout_s(
+                    turn=turn + 1, attempt_index=1
+                )
+                if pre_wall_detail is not None:
+                    stop_reason = "wall_budget_exhausted"
+                    error = pre_wall_detail
+                    break
+
                 turn += 1
-                policy_tools.begin_turn(turn)
+                turn_started = time.monotonic()
                 snapshot = collector.collect()
+                if getattr(snapshot, "execution_uncertain", False) is True:
+                    execution_uncertain = True
+                native_finish = getattr(snapshot, "native_finish", None)
+                if native_finish is not None:
+                    finish_result = native_finish
+                    stop_reason = "native_task_success"
+                    stateless_artifacts.save_turn(
+                        turn,
+                        {
+                            "turn": turn,
+                            "request_text": None,
+                            "thread_id": None,
+                            "turn_id": None,
+                            "submission_attempts": [],
+                            "usage": {
+                                "input_tokens": 0,
+                                "cached_input_tokens": 0,
+                                "output_tokens": 0,
+                                "reasoning_output_tokens": 0,
+                            },
+                            "elapsed_s": round(time.monotonic() - turn_started, 4),
+                            "stop_reason": stop_reason,
+                            "finish_result": native_finish,
+                        },
+                    )
+                    break
+                if getattr(snapshot, "is_error", False) is True:
+                    stop_reason = "host_error"
+                    error = getattr(snapshot, "error", None)
+                    stateless_artifacts.save_turn(
+                        turn,
+                        {
+                            "turn": turn,
+                            "request_text": None,
+                            "thread_id": None,
+                            "turn_id": None,
+                            "submission_attempts": [],
+                            "usage": {
+                                "input_tokens": 0,
+                                "cached_input_tokens": 0,
+                                "output_tokens": 0,
+                                "reasoning_output_tokens": 0,
+                            },
+                            "elapsed_s": round(time.monotonic() - turn_started, 4),
+                            "stop_reason": stop_reason,
+                            "error": error,
+                        },
+                    )
+                    break
+                prompt_text: str | None = None
                 try:
                     prompt_text = render_history_first_prompt(
                         task_prompt=user_message,
@@ -1137,16 +1765,37 @@ async def run_stateless_codex(
                             "max_cells": max_turns,
                         },
                         context_window=context_window or DEFAULT_MAX_INPUT_TOKENS,
-                        system_prompt=system_prompt,
+                        system_prompt=effective_system_prompt,
                         extra_instruction=extra_instruction,
+                        fail_closed=fail_closed,
                     )
                 except ContextBudgetExceededError as exc:
-                    stop_reason = "planner_error"
+                    stop_reason = "token_window_exceeded"
                     error = str(exc)
+                    stateless_artifacts.save_turn(
+                        turn,
+                        {
+                            "turn": turn,
+                            "request_text": None,
+                            "thread_id": None,
+                            "turn_id": None,
+                            "submission_attempts": [],
+                            "usage": {
+                                "input_tokens": 0,
+                                "cached_input_tokens": 0,
+                                "output_tokens": 0,
+                                "reasoning_output_tokens": 0,
+                            },
+                            "elapsed_s": round(time.monotonic() - turn_started, 4),
+                            "stop_reason": stop_reason,
+                            "error": error,
+                        },
+                    )
                     break
+
                 turn_inputs: list[Any] = [openai_codex.TextInput(text=prompt_text)]
                 if snapshot.images and not no_images:
-                    _persist_turn_images(output_dir_path, turn, snapshot.images)
+                    stateless_artifacts.save_input_images(turn, snapshot.images)
                     for img in snapshot.images:
                         if img.label:
                             turn_inputs.append(openai_codex.TextInput(text=img.label))
@@ -1157,147 +1806,218 @@ async def run_stateless_codex(
                             )
                         )
 
-                turn_error: str | None = None
-                for attempt in range(len(backoffs) + 1):
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        stop_reason = "timeout"
-                        error = f"Codex stateless timed out after {timeout_s}s"
-                        break
+                async def _run_attempt(
+                    attempt_timeout_s: float | None,
+                ) -> _TurnOutcome:
                     recorder.begin_turn()
+                    active_codex = await _ensure_runtime()
+                    return await _execute_ephemeral_turn(
+                        codex=active_codex,
+                        turn=turn,
+                        gate=gate,
+                        system_prompt=effective_system_prompt,
+                        turn_inputs=turn_inputs,
+                        thread_options=effective_thread_options,
+                        turn_options=effective_turn_options,
+                        recorder=recorder,
+                        attempt_timeout_s=attempt_timeout_s,
+                        output_file=output_file,
+                        raw_file=raw_file,
+                    )
+
+                async def _on_retry(
+                    exc: Exception, attempt: int, backoff_s: float
+                ) -> None:
+                    del exc, attempt, backoff_s
+                    await _reset_runtime()
+
+                outcome: _TurnOutcome | None = None
+                try:
+                    outcome = await run_with_transient_retries(
+                        _run_attempt,
+                        budget=budget,
+                        stats=retry_stats,
+                        turn=turn,
+                        can_retry=lambda: gate.accepted_code is None,
+                        is_retryable=_is_codex_retryable,
+                        is_capacity_error=_is_codex_capacity,
+                        on_retry=_on_retry,
+                    )
+                except WallBudgetExhaustedError as exc:
+                    stop_reason = (
+                        "retry_wall_budget_exhausted"
+                        if exc.retry_blocked
+                        else "wall_budget_exhausted"
+                    )
+                    error = exc.detail
+                    stateless_artifacts.save_turn(
+                        turn,
+                        {
+                            "turn": turn,
+                            "request_text": prompt_text,
+                            "thread_id": None,
+                            "turn_id": None,
+                            "submission_attempts": gate.submission_attempts,
+                            "usage": recorder.turn_usage_dict,
+                            "elapsed_s": round(time.monotonic() - turn_started, 4),
+                            "stop_reason": stop_reason,
+                            "error": error,
+                        },
+                    )
+                    break
+                except Exception as exc:
+                    if isinstance(exc, _CodexTurnError) and exc.cleanup_incomplete:
+                        cleanup_incomplete = True
+                    stop_reason = "planner_error"
+                    error = (
+                        str(exc)
+                        if isinstance(exc, _CodexTurnError)
+                        else f"{type(exc).__name__}: {exc}"
+                    )
+                    stateless_artifacts.save_turn(
+                        turn,
+                        {
+                            "turn": turn,
+                            "request_text": prompt_text,
+                            "thread_id": (
+                                exc.thread_id
+                                if isinstance(exc, _CodexTurnError)
+                                else None
+                            ),
+                            "turn_id": (
+                                exc.turn_id
+                                if isinstance(exc, _CodexTurnError)
+                                else None
+                            ),
+                            "submission_attempts": gate.submission_attempts,
+                            "usage": recorder.turn_usage_dict,
+                            "elapsed_s": round(time.monotonic() - turn_started, 4),
+                            "stop_reason": stop_reason,
+                            "error": error,
+                        },
+                    )
+                    break
+
+                assert outcome is not None
+                if outcome.cleanup_incomplete:
+                    cleanup_incomplete = True
+                if outcome.needs_reset:
                     try:
-                        active_codex = await _ensure_runtime()
-                        outcome = await _execute_ephemeral_turn(
-                            codex=active_codex,
-                            system_prompt=system_prompt,
-                            turn_inputs=turn_inputs,
-                            thread_options=effective_thread_options,
-                            turn_options=effective_turn_options,
-                            recorder=recorder,
-                            policy_tools=policy_tools,
-                            deadline=deadline,
-                            output_file=output_file,
-                            raw_file=raw_file,
-                        )
-                    except asyncio.TimeoutError:
-                        stop_reason = "timeout"
-                        error = f"Codex stateless timed out after {timeout_s}s"
                         await _reset_runtime()
-                        break
                     except Exception as exc:
-                        await _reset_runtime()
-                        if policy_tools.finish_result is not None:
-                            stop_reason = "finish"
-                            break
-                        err_text = f"{type(exc).__name__}: {exc}"
-                        classification = classify_codex_failure(exc, err_text)
-                        if (
-                            policy_tools.cells_in_turn == 0
-                            and classification.retryable
-                            and attempt < len(backoffs)
-                        ):
-                            raw_backoff = backoffs[attempt]
-                            if classification.retry_kind == "capacity_fast_retry":
-                                raw_backoff = min(
-                                    raw_backoff, _CAPACITY_RETRY_BACKOFF_S
-                                )
-                            rem_after = deadline - loop.time()
-                            if rem_after <= 0:
-                                stop_reason = "timeout"
-                                error = f"Codex stateless timed out after {timeout_s}s"
-                                break
-                            sleep_s = min(raw_backoff, rem_after)
-                            logger.warning(
-                                "Codex stateless turn %d transient error (%s); "
-                                "retrying in %.2fs",
-                                turn,
-                                exc,
-                                sleep_s,
-                            )
-                            if sleep_s > 0:
-                                await asyncio.sleep(sleep_s)
-                            continue
+                        cleanup_incomplete = True
                         stop_reason = "planner_error"
-                        error = err_text
+                        error = (
+                            str(exc)
+                            if isinstance(exc, _CodexTurnError)
+                            else f"{type(exc).__name__}: {exc}"
+                        )
                         break
 
-                    if outcome.cleanup_incomplete:
-                        cleanup_incomplete = True
-                    if outcome.needs_reset:
-                        await _reset_runtime()
-                    if outcome.timed_out:
-                        stop_reason = "timeout"
-                        error = f"Codex stateless timed out after {timeout_s}s"
-                        break
-                    if outcome.error is None:
-                        turn_error = None
-                        break
+                accepted_code = gate.accepted_code
+                if accepted_code is not None:
+                    policy_tools.begin_turn(turn)
+                    try:
+                        await asyncio.to_thread(
+                            policy_tools.execute_tool,
+                            "python",
+                            {"code": accepted_code},
+                        )
+                    finally:
+                        end_turn_fn = getattr(policy_tools, "end_turn", None)
+                        if callable(end_turn_fn):
+                            end_turn_fn()
+                    cells_executed += policy_tools.cells_in_turn
+                    last_record = policy_tools.last_cell_record
+                    cell_summary = (
+                        {
+                            "cell_id": last_record.cell_id,
+                            "stop_reason": last_record.stop_reason,
+                            "calls_count": len(last_record.calls),
+                            "elapsed_s": round(float(last_record.elapsed_s), 4),
+                            "error": last_record.error,
+                            "finished": last_record.finished,
+                        }
+                        if last_record is not None
+                        else None
+                    )
+                    turn_stop_reason = (
+                        "finish"
+                        if policy_tools.finish_result is not None
+                        else "cell_executed"
+                    )
+                    stateless_artifacts.save_turn(
+                        turn,
+                        {
+                            "turn": turn,
+                            "request_text": prompt_text,
+                            "thread_id": outcome.thread_id,
+                            "turn_id": outcome.turn_id,
+                            "cell_id": gate.cell_id,
+                            "submission_attempts": gate.submission_attempts,
+                            "usage": recorder.turn_usage_dict,
+                            "elapsed_s": round(time.monotonic() - turn_started, 4),
+                            "stop_reason": turn_stop_reason,
+                            "cell": cell_summary,
+                        },
+                    )
                     if policy_tools.finish_result is not None:
                         stop_reason = "finish"
                         break
-                    if (
-                        policy_tools.cells_in_turn == 0
-                        and outcome.retryable
-                        and attempt < len(backoffs)
-                    ):
-                        raw_backoff = backoffs[attempt]
-                        if outcome.retry_kind == "capacity_fast_retry":
-                            raw_backoff = min(raw_backoff, _CAPACITY_RETRY_BACKOFF_S)
-                        rem_after = deadline - loop.time()
-                        if rem_after <= 0:
-                            stop_reason = "timeout"
-                            error = f"Codex stateless timed out after {timeout_s}s"
-                            break
-                        sleep_s = min(raw_backoff, rem_after)
-                        logger.warning(
-                            "Codex stateless turn %d retryable failure (%s, kind=%s); "
-                            "retrying in %.2fs",
-                            turn,
-                            outcome.error,
-                            outcome.retry_kind,
-                            sleep_s,
-                        )
-                        if sleep_s > 0:
-                            await asyncio.sleep(sleep_s)
-                        continue
-                    turn_error = outcome.error
-                    break
-
-                cells_executed += policy_tools.cells_in_turn
-                if stop_reason is not None:
-                    break
-                if policy_tools.finish_result is not None:
-                    stop_reason = "finish"
-                    break
-                if turn_error is not None:
-                    stop_reason = "planner_error"
-                    error = turn_error
-                    break
-                if policy_tools.cells_in_turn == 0:
+                    no_code_retries = 0
+                    extra_instruction = None
+                else:
                     note = recorder.turn_assistant_text or "(no python cell executed)"
                     history.append_note(turn, note)
                     no_code_retries += 1
                     if no_code_retries > max_no_code_retries:
                         stop_reason = "model_output"
-                        error = (
-                            f"Codex stateless produced no python cell for "
-                            f"{no_code_retries} consecutive turns"
+                        error = None
+                        stateless_artifacts.save_turn(
+                            turn,
+                            {
+                                "turn": turn,
+                                "request_text": prompt_text,
+                                "thread_id": outcome.thread_id,
+                                "turn_id": outcome.turn_id,
+                                "submission_attempts": gate.submission_attempts,
+                                "usage": recorder.turn_usage_dict,
+                                "elapsed_s": round(time.monotonic() - turn_started, 4),
+                                "stop_reason": stop_reason,
+                                "error": None,
+                            },
                         )
                         break
                     extra_instruction = _NO_CODE_EXTRA_INSTRUCTION
-                else:
-                    no_code_retries = 0
-                    extra_instruction = None
+                    stateless_artifacts.save_turn(
+                        turn,
+                        {
+                            "turn": turn,
+                            "request_text": prompt_text,
+                            "thread_id": outcome.thread_id,
+                            "turn_id": outcome.turn_id,
+                            "submission_attempts": gate.submission_attempts,
+                            "usage": recorder.turn_usage_dict,
+                            "elapsed_s": round(time.monotonic() - turn_started, 4),
+                            "stop_reason": "no_code",
+                        },
+                    )
             else:
                 stop_reason = "tool_limit"
 
             if error:
                 output_file.write(f"\n[{artifacts.backend}] {error}\n")
                 write_jsonl(raw_file, {"type": "error", "message": error})
+    except asyncio.CancelledError:
+        stop_reason = "cancelled"
+        error = None
     finally:
+        if interaction_watcher is not None:
+            await _cancel_and_reap(interaction_watcher, _STREAM_CLEANUP_GRACE_S)
+        gate.close()
         if not await _cancel_policy_tools(policy_tools):
             cleanup_incomplete = True
-        await _reset_runtime()
+        await _reset_runtime(fail_closed_reset=False)
         policy_tools.set_cell_callback(None)
         if owns_policy_tools:
             policy_tools.close()
@@ -1313,14 +2033,47 @@ async def run_stateless_codex(
     last_message_path = artifacts.sidecar(".last")
     if recorder.final_response is not None:
         last_message_path.write_text(recorder.final_response)
-    stats: dict[str, Any] = {**recorder.stats(), "turns_used": cells_executed}
+    transient_retries = max(
+        0, retry_stats.retries_used - retry_stats.capacity_fast_retries
+    )
+    stats: dict[str, Any] = {
+        **recorder.stats(),
+        "reasoning_output_tokens": recorder.usage["total_reasoning_output_tokens"],
+        "turns_used": turn,
+        "cells_executed": cells_executed,
+        "tool_calls": sum(len(record.calls) for record in history.records),
+        "transient_retries": transient_retries,
+        "capacity_fast_retries": retry_stats.capacity_fast_retries,
+        "retries_used": retry_stats.retries_used,
+    }
     if capture_stats is not None:
         stats["codex_trace"] = {
             "sdk_version": openai_codex.__version__,
             **capture_stats,
         }
-    return artifacts.result(
-        finish_result=policy_tools.finish_result,
+    stop_info = _build_codex_stop_info(
+        stop_reason=stop_reason,
+        error=error,
+        cleanup_complete=not cleanup_incomplete,
+        execution_certain=not execution_uncertain,
+    )
+    effective_finish_result = (
+        finish_result if finish_result is not None else policy_tools.finish_result
+    )
+    stateless_artifacts.save_report(
+        {
+            "backend": artifacts.backend,
+            "model": model,
+            "stop_reason": stop_reason,
+            "stop_info": stop_info,
+            "error": error,
+            "finish_result": effective_finish_result,
+            "stats": stats,
+            "retry_attempts": retry_stats.attempts,
+        }
+    )
+    result = artifacts.result(
+        finish_result=effective_finish_result,
         final_response=recorder.final_response,
         stats=stats,
         stop_reason=stop_reason,
@@ -1328,3 +2081,5 @@ async def run_stateless_codex(
         cleanup_complete=not cleanup_incomplete,
         last_message_path=last_message_path,
     )
+    result.stop_info = stop_info
+    return result

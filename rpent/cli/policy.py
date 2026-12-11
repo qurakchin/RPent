@@ -51,9 +51,17 @@ def validate_model_settings(args: Namespace) -> ModelRequestOverrides | None:
         return None
     if getattr(args, "planner", None) != "api":
         raise ValueError("--model-settings applies to --planner api only")
-    from rpent.planner.model_settings import parse_model_settings
+    from rpent.planner.model_settings import (
+        parse_model_settings,
+        validate_reasoning_overrides,
+    )
 
-    return parse_model_settings(raw)
+    overrides = parse_model_settings(raw)
+    validate_reasoning_overrides(
+        getattr(args, "reasoning_effort", None),
+        overrides,
+    )
+    return overrides
 
 
 def validate_stateless_args(
@@ -76,17 +84,6 @@ def validate_stateless_args(
         )
     if getattr(args, "explore", False):
         raise ValueError("--policy-mode stateless cannot be used with --explore")
-    if getattr(args, "dashboard", False):
-        raise ValueError("--policy-mode stateless cannot be used with --dashboard")
-    if getattr(args, "tui", False) or getattr(args, "interactive", False):
-        raise ValueError("--policy-mode stateless cannot be used with --tui")
-    if model_overrides is not None:
-        from rpent.planner.model_settings import validate_reasoning_overrides
-
-        validate_reasoning_overrides(
-            getattr(args, "reasoning_effort", None),
-            model_overrides,
-        )
 
 
 def validate_policy_options(

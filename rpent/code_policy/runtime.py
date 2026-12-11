@@ -71,7 +71,6 @@ class CodeSession:
         self._timed_out = False
         self._cell = 0
         self._namespace_epoch = 0
-        self._started_once = False
         self._draining = False
         self._drain_thread: int | None = None
         self._drain_error: BaseException | None = None
@@ -104,10 +103,6 @@ class CodeSession:
                 env=environment,
             )
         self._process = process
-        if self._started_once:
-            self._namespace_epoch += 1
-        else:
-            self._started_once = True
         return process, offset
 
     def _interrupt(
@@ -125,6 +120,8 @@ class CodeSession:
                 self._state = _State.STOPPING
             elif self._state is _State.IDLE:
                 self._state = _State.STOPPED
+                if self._process is not None:
+                    self._namespace_epoch += 1
             else:
                 if not timeout and self._drain_thread != threading.get_ident():
                     self._condition.wait_for(lambda: not self._draining)
@@ -281,6 +278,8 @@ class CodeSession:
                     self._reap(process)
                 with self._condition:
                     self._state = _State.STOPPED
+                    self._namespace_epoch += 1
+                    epoch = self._namespace_epoch
                     self._condition.notify_all()
             result.update(
                 interrupted=interrupted,

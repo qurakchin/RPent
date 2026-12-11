@@ -50,6 +50,8 @@ Dashboard
 
 Dashboard 支持 ``api``、``claude_code``、``codex``、``gemini_cli`` 和 ``opencode`` 规划器。在命令行传递 ``--planner`` 与 ``--model``，配置方式和普通运行一致，详见 :doc:`configure_planner`。
 
+使用 ``api`` 或 ``codex`` 规划器时，``--dashboard`` 也可与 ``--policy-mode stateless`` 搭配使用（例如 ``rpent --robot libero --dashboard --planner codex --policy-mode stateless`` 或 ``rpent --robot libero --dashboard --planner api --model anthropic:claude-opus-4-8 --policy-mode stateless``）。无状态模式的默认参数与配置要求见 :ref:`pyrua-stateless`。
+
 启动并提交任务
 ~~~~~~~~~~~~~~~~~~~~~
 
