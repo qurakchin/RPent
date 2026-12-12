@@ -1276,3 +1276,103 @@ def test_code_session_close_timeout_kill_closes_pipes_and_clears_process(
     assert dummy_proc.stdin.closed is True
     assert dummy_proc.stdout.closed is True
     assert session._process is None
+
+
+def test_code_session_execute_finally_preserves_closed_after_close_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R12-01: execute() finally must not overwrite _State.CLOSED after close() times out."""
+    import threading
+
+    from rpent.code_policy.runtime import CodeSession, _State
+
+    calling_worker = tmp_path / "calling_worker.py"
+    calling_worker.write_text(
+        textwrap.dedent(
+            """
+            import json, sys
+            sys.stdout.write(json.dumps({"kind": "ready"}) + "\\n")
+            sys.stdout.flush()
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                if msg.get("kind") == "execute":
+                    sys.stdout.write(
+                        json.dumps({"kind": "call", "name": "block", "arguments": {}}) + "\\n"
+                    )
+                    sys.stdout.flush()
+                    sys.stdin.readline()
+                    sys.stdout.write(
+                        json.dumps({"kind": "result", "result": {"stdout": "", "stderr": "", "exception": None}}) + "\\n"
+                    )
+                    sys.stdout.flush()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        runtime,
+        "worker_command",
+        lambda scratch: ([sys.executable, "-u", str(calling_worker)], {}),
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_dispatch(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        del name, args
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"ok": True}
+
+    session = CodeSession(
+        tools=["block"],
+        dispatch=_blocking_dispatch,
+        workspace=tmp_path,
+    )
+    exec_result: dict[str, Any] = {}
+    exec_errors: list[BaseException] = []
+
+    def _run_exec() -> None:
+        try:
+            exec_result.update(session.execute("robo.block()", timeout_s=5.0))
+        except BaseException as exc:  # pragma: no cover - defensive capture
+            exec_errors.append(exc)
+
+    worker_thread = threading.Thread(target=_run_exec, daemon=True)
+    worker_thread.start()
+    assert entered.wait(timeout=5.0), "execute() did not reach dispatch"
+
+    session.close(timeout_s=0.05)
+    assert session._state is _State.CLOSED
+
+    release.set()
+    worker_thread.join(timeout=5.0)
+    assert not worker_thread.is_alive()
+    assert not exec_errors
+    assert exec_result["interrupted"] is True
+    assert exec_result["namespace_reset"] is True
+    assert session._state is _State.CLOSED
+
+    with pytest.raises(RuntimeError, match="Code session is closed"):
+        session.execute("x = 1", timeout_s=1.0)
+
+
+def test_stateless_policy_tools_pre_start_exception_does_not_mark_execution_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R12-10: exceptions raised before a cell starts must not set execution_uncertain."""
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+
+    policy.begin_turn(1)
+    oversized_code = "x = 1\n" * 20000
+    with pytest.raises(ValueError, match="64 KiB"):
+        policy.python(oversized_code)
+    assert policy.execution_uncertain is False
+
+    policy.close()
+    policy.begin_turn(2)
+    with pytest.raises(RuntimeError, match="Code session is closed"):
+        policy.python("x = 1")
+    assert policy.execution_uncertain is False

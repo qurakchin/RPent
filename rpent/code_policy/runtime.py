@@ -273,22 +273,29 @@ class CodeSession:
                 process.kill()
                 self._reap(process)
             with self._condition:
-                interrupted = self._state is _State.STOPPING
+                interrupted = self._state in (_State.STOPPING, _State.CLOSED)
                 interruption, timed_out = self._interruption, self._timed_out
                 if not interrupted:
                     self._state = _State.IDLE
                     self._condition.notify_all()
             if interrupted:
-                if timed_out or interruption.startswith("Python execution cancelled"):
+                interruption_msg = (
+                    interruption
+                    or "Python execution cancelled; namespace was discarded"
+                )
+                if timed_out or interruption_msg.startswith(
+                    "Python execution cancelled"
+                ):
                     result["exception"] = {
                         "type": "TimeoutError" if timed_out else "InterruptedError",
-                        "message": interruption,
+                        "message": interruption_msg,
                         "traceback": "",
                     }
                 if not finished:
                     self._reap(process)
                 with self._condition:
-                    self._state = _State.STOPPED
+                    if self._state is not _State.CLOSED:
+                        self._state = _State.STOPPED
                     self._namespace_epoch += 1
                     epoch = self._namespace_epoch
                     self._condition.notify_all()

@@ -184,7 +184,7 @@ def _reject_host_mcp_servers(cwd: str) -> None:
             continue
         try:
             data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise RuntimeError(
                 f"Cannot verify Codex MCP isolation in {path}: {exc}; {hint}"
             ) from exc
@@ -2522,6 +2522,7 @@ async def run_stateless_codex(
                             is True
                         )
                     ):
+                        process_interrupted = True
                         stop_reason = "cancelled"
                         error = None
                         break
@@ -3127,10 +3128,12 @@ async def run_stateless_codex(
                     )
                     if not policy_cancel_ok:
                         cleanup_incomplete = True
+                        execution_uncertain = True
             except Exception as exc:
                 logger.warning("Cleanup _cancel_policy_tools failed: %s", exc)
                 policy_cancel_ok = False
                 cleanup_incomplete = True
+                execution_uncertain = True
             finally:
                 try:
                     await _shielded_cleanup(_reset_runtime(fail_closed_reset=False))

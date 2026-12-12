@@ -6084,3 +6084,112 @@ async def test_codex_stateless_writes_utf8_artifacts_explicitly(
     raw_candidates = list(tmp_path.glob("codex_output*.jsonl"))
     assert raw_candidates
     assert non_ascii_text in raw_candidates[0].read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_teardown_cancel_policy_tools_failure_sets_execution_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R12-02: teardown _cancel_policy_tools returning False or raising sets execution_certain=False."""
+
+    def handle_finish(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='done')"
+
+        async def _stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_finish)
+
+    # Case 1: cancel_active_and_wait returns False
+    policy_false, _ = _make_stateless_toolkit(tmp_path / "false", include_image=False)
+    monkeypatch.setattr(policy_false, "cancel_active_and_wait", lambda: False)
+    res_false = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_false,
+        max_turns=2,
+        output_dir=tmp_path / "false",
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+    )
+    assert res_false.stop_info is not None
+    assert res_false.stop_info["cleanup_complete"] is False
+    assert res_false.stop_info["execution_certain"] is False
+
+    # Case 2: cancel_active_and_wait raises
+    policy_exc, _ = _make_stateless_toolkit(tmp_path / "exc", include_image=False)
+
+    def _boom() -> bool:
+        raise RuntimeError("drain boom")
+
+    monkeypatch.setattr(policy_exc, "cancel_active_and_wait", _boom)
+    res_exc = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_exc,
+        max_turns=2,
+        output_dir=tmp_path / "exc",
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+    )
+    assert res_exc.stop_info is not None
+    assert res_exc.stop_info["cleanup_complete"] is False
+    assert res_exc.stop_info["execution_certain"] is False
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_pre_turn_cancel_sets_process_interrupted(
+    tmp_path: Path,
+) -> None:
+    """R12-06: pre-turn cancellation sets process_interrupted=True and result_delivery_complete=False."""
+    from rpent.planner.base import PlannerCancellation
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    cancellation = PlannerCancellation()
+    cancellation.cancel()
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cancellation=cancellation,
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+    )
+
+    assert result.stop_reason == "cancelled"
+    assert result.stop_info is not None
+    assert result.stop_info["process_interrupted"] is True
+    assert result.stop_info["result_delivery_complete"] is False
+
+
+def test_reject_host_mcp_servers_handles_non_utf8_config_toml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R12-07: non-UTF-8 config.toml raises RuntimeError with path and CODEX_HOME hint."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "isolated_home"))
+    bad_cfg = tmp_path / ".codex" / "config.toml"
+    bad_cfg.parent.mkdir(parents=True, exist_ok=True)
+    bad_cfg.write_bytes(b"\xff\xfe\x00\x01")
+
+    with pytest.raises(RuntimeError, match="CODEX_HOME") as exc_info:
+        codex_driver._reject_host_mcp_servers(str(tmp_path))
+    assert str(bad_cfg) in str(exc_info.value)

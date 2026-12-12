@@ -318,7 +318,8 @@ class StatelessCodePolicyTools(CodePolicyTools):
             callback: Callable[[CellRecord], None] | None = None
             with self._turn_lock:
                 self._cell_reserved = False
-                self._execution_uncertain = True
+                if current_cell > cell_before or calls:
+                    self._execution_uncertain = True
                 if not self._cell_recorded:
                     turn = self._turn
                     callback = self._on_cell_record
