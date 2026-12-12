@@ -24,12 +24,16 @@ from typing import Any
 
 import pytest
 
+from rpent.planner.stateless.compaction import (
+    _is_capacity_error as compaction_is_capacity_error,
+)
 from rpent.planner.stateless.retry import (
     DEFAULT_RETRY_BACKOFFS_S,
     RetryBudget,
     RetryStats,
     WallBudgetExhaustedError,
     classify_error,
+    is_capacity_error,
     is_transient_exception,
     retry_backoff_seconds,
     run_with_transient_retries,
@@ -862,3 +866,47 @@ def test_run_with_transient_retries_respects_max_backoff_deadline_s() -> None:
         assert ok_stats.retries_used == 1
 
     asyncio.run(_run())
+
+
+def test_is_capacity_error_traverses_context_and_respects_non_retryable() -> None:
+    """R5-04: is_capacity_error walks __context__ (unless suppressed) and respects non_retryable."""
+    # Implicit __context__ (raised inside except without `from`) carries capacity message.
+    try:
+        try:
+            raise _StatusError("503 server is at capacity", status_code=503)
+        except _StatusError:
+            raise RuntimeError("outer wrapper without explicit cause")
+    except RuntimeError as exc:
+        assert exc.__cause__ is None
+        assert exc.__context__ is not None
+        assert is_capacity_error(exc) is True
+        assert compaction_is_capacity_error(exc) is True
+
+    # Suppressed __context__ (`raise ... from None`) is not treated as capacity error.
+    try:
+        try:
+            raise _StatusError("server is at capacity", status_code=503)
+        except _StatusError:
+            raise ValueError("local error") from None
+    except ValueError as exc:
+        assert is_capacity_error(exc) is False
+        assert compaction_is_capacity_error(exc) is False
+
+    # Non-retryable error takes precedence over capacity tokens.
+    try:
+        try:
+            raise _StatusError("server is at capacity", status_code=401)
+        except _StatusError:
+            raise RuntimeError("auth failure")
+    except RuntimeError as exc:
+        assert is_capacity_error(exc) is False
+        assert compaction_is_capacity_error(exc) is False
+
+    # Supported capacity phrases.
+    for msg in (
+        "Model is at capacity, retry later",
+        "Capacity exceeded for region",
+        "Service over capacity",
+        "The server is overloaded right now",
+    ):
+        assert is_capacity_error(RuntimeError(msg)) is True

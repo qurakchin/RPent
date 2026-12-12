@@ -225,8 +225,8 @@ see :ref:`planner-api-model-settings`.
      (``turn_NNNN_II_<label>.<ext>``).
    - ``stateless/submissions/turn_NNNN.{py,json}``: submitted Python source,
      arguments, and acceptance receipt for each turn.
-   - ``stateless/turn_NNNN.json``: per-turn execution summary, history
-     metadata, and token usage.
+   - ``stateless/turn_NNNN.json``: per-turn rendered prompt, submission
+     attempts, execution summary, and (for ``codex``) per-turn token usage.
    - ``stateless/report.json``: final run report including the stop reason and
      cumulative token usage.
 

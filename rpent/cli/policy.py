@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 from argparse import Namespace
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -111,6 +112,36 @@ def validate_policy_options(
         raise ValueError(
             f"--policy-mode {args.policy_mode} cannot be used with --planner flash"
         )
+    code_timeout_s = getattr(args, "code_timeout_s", None)
+    if code_timeout_s is not None and (
+        isinstance(code_timeout_s, bool)
+        or not isinstance(code_timeout_s, (int, float))
+        or not math.isfinite(code_timeout_s)
+        or code_timeout_s <= 0
+    ):
+        raise ValueError("--code-timeout-s must be finite and greater than 0")
+    code_max_calls = getattr(args, "code_max_calls", None)
+    if code_max_calls is not None and (
+        isinstance(code_max_calls, bool)
+        or not isinstance(code_max_calls, int)
+        or code_max_calls <= 0
+    ):
+        raise ValueError("--code-max-calls must be greater than 0")
+    planner_timeout_s = getattr(args, "planner_timeout_s", None)
+    if planner_timeout_s is not None and (
+        isinstance(planner_timeout_s, bool)
+        or not isinstance(planner_timeout_s, (int, float))
+        or not math.isfinite(planner_timeout_s)
+        or planner_timeout_s <= 0
+    ):
+        raise ValueError("--planner-timeout-s must be finite and greater than 0")
+    max_tokens = getattr(args, "max_tokens", None)
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool)
+        or not isinstance(max_tokens, int)
+        or max_tokens <= 0
+    ):
+        raise ValueError("--max-tokens must be greater than 0")
     context_window = getattr(args, "context_window", None)
     if context_window is not None:
         if (
@@ -190,10 +221,11 @@ def planner_policy(
     from rpent.utils import logging as rpent_logging
 
     # Toolkit.list_tools() substitutes {{output_dir}} via get_output_dir() when
-    # CodePolicyTools.__init__ inspects the underlying robot toolkit.
-    had_output_dir = getattr(rpent_logging, "_output_dir", None) is not None
-    if not had_output_dir:
-        rpent_logging._output_dir = Path(output_dir)
+    # CodePolicyTools.__init__ inspects the underlying robot toolkit. Scope
+    # _output_dir to the policy's output_dir so subdirectory runs stay aligned
+    # with code_policy_api_reference(..., variables={"output_dir": ...}).
+    prev_output_dir = getattr(rpent_logging, "_output_dir", None)
+    rpent_logging._output_dir = Path(output_dir)
     try:
         policy = policy_cls(
             toolkit,
@@ -203,8 +235,7 @@ def planner_policy(
             include_images=not args.no_images,
         )
     finally:
-        if not had_output_dir:
-            rpent_logging._output_dir = None
+        rpent_logging._output_dir = prev_output_dir
     try:
         api_ref = code_policy_api_reference(
             policy.robot_tools(),

@@ -723,3 +723,109 @@ def test_dashboard_task_explicit_cli_args_param_and_base_url_scoping(
     )
     assert captured_build[-1]["planner_type"] == "codex"
     assert captured_build[-1]["base_url"] is None
+
+    # 3) Per-task base_url override is forwarded to build_planner.
+    dashboard._run_dashboard_task(
+        args=args,
+        robot_spec=spec,
+        state=state,
+        claimed=SimpleNamespace(
+            number=3,
+            request={
+                "policy_mode": "stateless",
+                "base_url": "https://override.example.com/v1",
+            },
+            output_dir=tmp_path / "api_override_base_url",
+        ),
+        shared_runtime_kwargs={},
+        unique_components=set(),
+        session_root=tmp_path,
+        explicit_cli_args=frozenset({"max_turns", "reasoning_effort"}),
+    )
+    assert captured_build[-1]["planner_type"] == "api"
+    assert captured_build[-1]["base_url"] == "https://override.example.com/v1"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"code_timeout_s": 0.0}, "--code-timeout-s must be finite and greater than 0"),
+        (
+            {"code_timeout_s": float("inf")},
+            "--code-timeout-s must be finite and greater than 0",
+        ),
+        ({"code_max_calls": 0}, "--code-max-calls must be greater than 0"),
+        (
+            {"planner_timeout_s": -1.0},
+            "--planner-timeout-s must be finite and greater than 0",
+        ),
+        (
+            {"planner_timeout_s": float("nan")},
+            "--planner-timeout-s must be finite and greater than 0",
+        ),
+        ({"max_tokens": 0}, "--max-tokens must be greater than 0"),
+    ],
+)
+def test_validate_policy_options_rejects_non_positive_numeric_limits(
+    overrides: dict[str, object], match: str
+) -> None:
+    """R5-12: numeric limits validated centrally for both CLI and Dashboard."""
+    from rpent.cli import policy as cli_policy
+
+    robot = SimpleNamespace(name="libero", supports_no_am=True)
+    base = {
+        "policy_mode": "tools",
+        "planner": "api",
+        "no_am": False,
+        "code_timeout_s": 120.0,
+        "code_max_calls": 100,
+        "planner_timeout_s": None,
+        "max_tokens": 1024,
+        **overrides,
+    }
+    with pytest.raises(ValueError, match=match):
+        cli_policy.validate_policy_options(argparse.Namespace(**base), robot)
+
+
+def test_planner_policy_scopes_output_dir_for_subdirectory_runs(
+    tmp_path, monkeypatch
+) -> None:
+    """R5-03: planner_policy aligns {{output_dir}} with the task subdirectory and restores outer."""
+    from rpent.cli import policy as cli_policy
+    from rpent.dashboard.events import NullDashboardEventSink
+    from rpent.tools import Toolkit, tool
+    from rpent.utils import logging as rpent_logging
+
+    outer_dir = tmp_path / "outer"
+    sub_dir = outer_dir / "episode_01"
+    outer_dir.mkdir()
+    sub_dir.mkdir()
+
+    class _SubdirToolkit(Toolkit):
+        def _register_common_tools(self) -> None:
+            self.add_tool(self.inspect_scene)
+
+        @tool
+        def inspect_scene(self) -> dict[str, str]:
+            """Inspect scene and write artifacts under {{output_dir}}."""
+            return {"ok": "true"}
+
+    monkeypatch.setattr(rpent_logging, "_output_dir", outer_dir)
+    args = argparse.Namespace(
+        policy_mode="code",
+        code_timeout_s=30.0,
+        code_max_calls=10,
+        no_images=True,
+    )
+    toolkit = _SubdirToolkit(
+        dashboard_events=NullDashboardEventSink(),
+        state=SimpleNamespace(),
+        memory=None,
+    )
+    with cli_policy.planner_policy(toolkit, args, sub_dir, {}) as (
+        _policy,
+        prompt_vars,
+    ):
+        assert str(sub_dir) in prompt_vars["code_policy_api"]
+        assert f"{outer_dir} " not in prompt_vars["code_policy_api"]
+    assert rpent_logging._output_dir == outer_dir

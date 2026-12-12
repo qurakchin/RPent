@@ -485,6 +485,22 @@ class _TurnSubmissionGate:
                 },
             )
 
+    def reset(self) -> None:
+        """Reset gate state between turns before opening the next attempt."""
+        with self._lock:
+            self._open = False
+            self._turn = 0
+            self._next_cell_index = 0
+            self._accepted_code = None
+            self._accepted_args = None
+            self._cell_id = None
+            self._accepted_tool_call_id = None
+            self._submission_attempts = []
+            self._invalid_attempts = 0
+            self._invalid_attempts_exhausted = False
+            self._on_accepted = None
+            self._on_invalid_exhausted = None
+
     def open(
         self,
         turn: int,
@@ -1296,7 +1312,7 @@ def _attach_interaction_stop_event(
         tasks.append(asyncio.create_task(_watch_event(existing_stop_event)))
 
     if dashboard_interaction is not None:
-        if isinstance(direct_event, asyncio.Event):
+        if direct_event is not None:
             tasks.append(asyncio.create_task(_watch_event(direct_event)))
 
         wait_fn = getattr(dashboard_interaction, "wait_for_interaction_change", None)
@@ -2366,22 +2382,27 @@ async def run_stateless_codex(
                             else _ensure_runtime()
                         )
                     except TimeoutError:
-                        stop_reason = (
-                            "wall_budget_exhausted"
-                            if budget.wall_timeout_s is not None
-                            else "planner_error"
+                        remaining_wall = budget.remaining_wall_s()
+                        wall_exhausted = (
+                            remaining_wall is not None
+                            and remaining_wall <= budget.min_attempt_budget_s
                         )
-                        error = (
-                            f"wall-clock budget exhausted ({budget.wall_timeout_s:g}s) "
-                            "during Codex runtime startup"
-                            if budget.wall_timeout_s is not None
-                            else (
+                        if wall_exhausted:
+                            assert budget.wall_timeout_s is not None
+                            stop_reason = "wall_budget_exhausted"
+                            error = (
+                                f"wall-clock budget exhausted ({budget.wall_timeout_s:g}s) "
+                                "during Codex runtime startup"
+                            )
+                        else:
+                            stop_reason = "planner_error"
+                            error_preceded_cancel = True
+                            error = (
                                 f"Codex runtime startup timed out after "
                                 f"{startup_timeout_s:g}s"
                                 if startup_timeout_s is not None
                                 else "Codex runtime startup timed out"
                             )
-                        )
                         _save_turn(
                             1,
                             stop_reason=stop_reason,
@@ -2433,6 +2454,7 @@ async def run_stateless_codex(
                     turn_saved = False
                     current_prompt_text = None
                     recorder.begin_turn()
+                    gate.reset()
                     remaining_wall = budget.remaining_wall_s()
                     if remaining_wall is not None and remaining_wall <= 0:
                         assert budget.wall_timeout_s is not None

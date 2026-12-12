@@ -5164,3 +5164,219 @@ async def test_codex_stateless_config_build_failure_stops_started_mcp_server(
     assert result.error is not None and "config boom" in result.error
     assert result.stop_info is not None
     assert result.stop_info["cleanup_complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_turn2_ensure_runtime_transient_error_retries_after_turn1_accept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-01: gate.reset() clears Turn 1's accepted_code so Turn 2 retries a transient _ensure_runtime error."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    codex_init_calls = 0
+
+    class _FlakyTurn2Codex(_ScriptedCodex):
+        def __init__(self, config: Any) -> None:
+            nonlocal codex_init_calls
+            codex_init_calls += 1
+            if codex_init_calls == 2:
+                raise TransportClosedError("transient startup failure on turn 2")
+            super().__init__(config)
+
+    monkeypatch.setattr(codex_driver.openai_codex, "AsyncCodex", _FlakyTurn2Codex)
+    orig_exec_turn = codex_driver._execute_ephemeral_turn
+
+    async def _exec_turn_requesting_reset_after_turn1(**kwargs: Any) -> Any:
+        outcome = await orig_exec_turn(**kwargs)
+        if kwargs.get("turn") == 1:
+            outcome.needs_reset = True
+        return outcome
+
+    monkeypatch.setattr(
+        codex_driver, "_execute_ephemeral_turn", _exec_turn_requesting_reset_after_turn1
+    )
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del inputs, turn_opts
+        if turn_num == 1:
+            code = "robo.move_arm()"
+
+            async def turn1_stream() -> AsyncIterator[dict[str, Any]]:
+                _submit_via_mcp(code)
+                yield _mcp_python_completed_event(code)
+                yield _turn_completed_event("interrupted")
+
+            return _ScriptedTurn(turn1_stream)
+
+        code = "robo.finish(status='success', summary='turn 2 recovered')"
+
+        async def turn2_stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(turn2_stream)
+
+    _FlakyTurn2Codex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+    )
+
+    assert result.stop_reason == "finish"
+    assert result.stats["turns_used"] == 2
+    assert result.stats["retries_used"] == 1
+    assert codex_init_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_turn2_cancelled_during_collect_has_empty_submission_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-01: cancelling Turn 2 during collector.collect() writes empty submission_attempts, not Turn 1's."""
+    import threading
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release_collect = threading.Event()
+    collect_calls = 0
+    orig_collect = codex_driver.ObservationCollector.collect
+
+    def _cancel_on_turn2_collect(self: Any) -> Any:
+        nonlocal collect_calls
+        collect_calls += 1
+        if collect_calls == 2:
+            loop.call_soon_threadsafe(stop_event.set)
+            release_collect.wait(timeout=5.0)
+        return orig_collect(self)
+
+    monkeypatch.setattr(
+        codex_driver.ObservationCollector, "collect", _cancel_on_turn2_collect
+    )
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.move_arm()"
+
+        async def turn1_stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(turn1_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    try:
+        result = await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=3,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            cwd=str(tmp_path),
+            thread_options={"model": "fake-codex"},
+            turn_options={"model": "fake-codex"},
+            no_images=True,
+            dashboard_interaction=SimpleNamespace(stop_event=stop_event),
+        )
+    finally:
+        release_collect.set()
+
+    assert result.stop_reason == "cancelled"
+    turn1_payload = json.loads((tmp_path / "stateless" / "turn_0001.json").read_text())
+    turn2_payload = json.loads((tmp_path / "stateless" / "turn_0002.json").read_text())
+    assert len(turn1_payload["submission_attempts"]) == 1
+    assert turn2_payload["stop_reason"] == "cancelled"
+    assert turn2_payload["submission_attempts"] == []
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_startup_timeout_with_large_wall_budget_is_planner_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-09: startup TimeoutError with remaining wall budget is classified as planner_error, not wall_budget_exhausted."""
+    import threading
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    release_start = threading.Event()
+
+    class _HangingStartMcpServer:
+        def __init__(self, toolkit: Any) -> None:
+            self.toolkit = toolkit
+
+        def start(self) -> str:
+            release_start.wait(timeout=5.0)
+            return "http://127.0.0.1:0/mcp/"
+
+        def stop(self) -> bool:
+            release_start.set()
+            return True
+
+    monkeypatch.setattr(codex_driver, "HttpMcpServer", _HangingStartMcpServer)
+
+    try:
+        result = await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            cwd=str(tmp_path),
+            thread_options={"model": "fake-codex"},
+            turn_options={"model": "fake-codex"},
+            no_images=True,
+            timeout_s=60.0,
+            turn_timeout_s=0.05,
+        )
+    finally:
+        release_start.set()
+
+    assert result.stop_reason == "planner_error"
+    assert result.error is not None
+    assert "timed out" in result.error
+
+
+@pytest.mark.asyncio
+async def test_attach_interaction_stop_event_watches_threading_direct_event() -> None:
+    """R5-10: _attach_interaction_stop_event watches a threading.Event stop_event without waiting for wait_for_interaction_change."""
+    import threading
+
+    release_wait = threading.Event()
+
+    class _BlockingInteraction:
+        def __init__(self) -> None:
+            self.stop_event = threading.Event()
+            self.interaction_version = 0
+
+        def wait_for_interaction_change(self, version: int) -> int:
+            release_wait.wait(timeout=5.0)
+            return version
+
+    interaction = _BlockingInteraction()
+    merged, tasks = codex_driver._attach_interaction_stop_event(interaction, None)
+    try:
+        assert not merged.is_set()
+        interaction.stop_event.set()
+        await asyncio.wait_for(merged.wait(), timeout=1.0)
+        assert merged.is_set()
+    finally:
+        release_wait.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

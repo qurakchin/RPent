@@ -237,8 +237,9 @@ class ApiAgentLoop(Planner):
                     toolkit,
                     max_turns,
                     dashboard_interaction,
+                    cancellation=cancellation if self.stateless else None,
                 ),
-                cancellation,
+                None if self.stateless else cancellation,
             )
         finally:
             toolkit.set_tool_budget(None)
@@ -250,6 +251,7 @@ class ApiAgentLoop(Planner):
         toolkit: Toolkit,
         max_turns: int,
         interaction: DashboardInteractionPort | None,
+        cancellation: PlannerCancellation | None = None,
     ) -> PlannerResult:
         started = time.monotonic()
         omit_reasoning = should_omit_reasoning_effort(
@@ -430,27 +432,44 @@ class ApiAgentLoop(Planner):
                 defer_message_ack=True,
                 submit_while_busy=not self.stateless,
             )
-        run_task = asyncio.create_task(
-            session.run(_ConversationAgent(agent), user_message)
-        )
+        run_task: asyncio.Task[Any] | None = None
+        loop = asyncio.get_running_loop()
+
+        def _cancel_run_task() -> None:
+            adapter.stopping.set()
+            if run_task is not None:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(run_task.cancel)
+
         try:
-            done, _ = await asyncio.wait(
-                (run_task,),
-                timeout=None
-                if (self.interactive or self.stateless)
-                else self.timeout_s,
+            if self.stateless and cancellation is not None and cancellation.requested:
+                raise asyncio.CancelledError
+            run_task = asyncio.create_task(
+                session.run(_ConversationAgent(agent), user_message)
             )
-            if not done:
-                session.stop_reason = "timeout"
-                session.diagnostics.append(
-                    f"planner timed out after {self.timeout_s:g}s"
+            cancel_ctx = (
+                cancellation.bind(_cancel_run_task)
+                if self.stateless and cancellation is not None
+                else nullcontext()
+            )
+            with cancel_ctx:
+                done, _ = await asyncio.wait(
+                    (run_task,),
+                    timeout=None
+                    if (self.interactive or self.stateless)
+                    else self.timeout_s,
                 )
-                session._closing = True
-                run_task.cancel()
-                with suppress(asyncio.CancelledError):
+                if not done:
+                    session.stop_reason = "timeout"
+                    session.diagnostics.append(
+                        f"planner timed out after {self.timeout_s:g}s"
+                    )
+                    session._closing = True
+                    run_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await run_task
+                else:
                     await run_task
-            else:
-                await run_task
         except asyncio.CancelledError:
             if not self.stateless:
                 raise
@@ -503,7 +522,7 @@ class ApiAgentLoop(Planner):
             else:
                 logger.exception("Harness planner failed")
         finally:
-            if not run_task.done():
+            if run_task is not None and not run_task.done():
                 run_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await _wait_for_cleanup(run_task)

@@ -48,6 +48,12 @@ _TEXT_FIELD_KEYS = (
     "details",
     "body",
 )
+_CAPACITY_ERROR_TOKENS: tuple[str, ...] = (
+    "at capacity",
+    "capacity exceeded",
+    "over capacity",
+    "server is overloaded",
+)
 _TRANSIENT_ERROR_TOKENS = (
     "at capacity",
     "stream disconnected",
@@ -226,6 +232,18 @@ def classify_error(*payloads_or_texts: Any) -> ErrorKind:
         ) or _TRANSIENT_HTTP_RE.search(text):
             return "transient"
     return "unknown"
+
+
+def is_capacity_error(*payloads_or_texts: Any) -> bool:
+    """Return True when a retryable error payload indicates upstream capacity exhaustion."""
+    if classify_error(*payloads_or_texts) == "non_retryable":
+        return False
+    http_statuses: set[int] = set()
+    texts: list[str] = []
+    for item in payloads_or_texts:
+        _extract_error_signals(item, http_statuses=http_statuses, texts=texts)
+    haystack = " ".join(texts).lower()
+    return any(token in haystack for token in _CAPACITY_ERROR_TOKENS)
 
 
 def _is_timeout_error(exc: BaseException) -> bool:

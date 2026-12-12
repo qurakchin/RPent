@@ -84,7 +84,7 @@ from rpent.planner.stateless.retry import (
     RetryBudget,
     RetryStats,
     WallBudgetExhaustedError,
-    classify_error,
+    is_capacity_error,
     run_with_transient_retries,
 )
 from rpent.utils.logging import get_logger
@@ -225,21 +225,7 @@ def format_wall_budget_detail(exc: WallBudgetExhaustedError) -> str:
     return exc.detail or str(exc)
 
 
-def _is_capacity_error(exc: Exception) -> bool:
-    """Return True when a retryable exception indicates upstream capacity exhaustion."""
-    if classify_error(exc, f"{type(exc).__name__}: {exc}") == "non_retryable":
-        return False
-    texts: list[str] = []
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        texts.append(str(cur))
-        body = getattr(cur, "body", None)
-        if body is not None:
-            texts.append(str(body))
-        cur = getattr(cur, "__cause__", None)
-    return "at capacity" in " ".join(texts).lower()
+_is_capacity_error = is_capacity_error
 
 
 class StatelessCompaction(AbstractCapability[Any]):
@@ -1238,6 +1224,13 @@ class StatelessCompaction(AbstractCapability[Any]):
                     result = await handler(node)
             else:
                 result = await handler(node)
+        except asyncio.CancelledError:
+            if isinstance(node, (ModelRequestNode, CallToolsNode)) and self._turn > 0:
+                self._save_early_stop_turn(
+                    stop_reason="cancelled",
+                    error=None,
+                )
+            raise
         except WallBudgetExhaustedError as exc:
             reason = exc.stop_reason
             detail = format_wall_budget_detail(exc)

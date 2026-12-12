@@ -153,7 +153,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
    - ``stateless/system_prompt.txt``\ ：适配后的无状态系统提示词。
    - ``stateless/input-images/``\ ：每轮输入观测图像（``turn_NNNN_II_<label>.<ext>``）。
    - ``stateless/submissions/turn_NNNN.{py,json}``\ ：每轮提交的 Python 源码、参数与受理记录。
-   - ``stateless/turn_NNNN.json``\ ：每轮执行记录、历史元数据与 token 消耗。
+   - ``stateless/turn_NNNN.json``\ ：每轮渲染提示词、提交尝试、执行摘要，以及 ``codex`` 下的单轮 token 消耗。
    - ``stateless/report.json``\ ：最终运行报告，包含终止原因与累计用量统计。
 
 .. _pyrua-no-am:

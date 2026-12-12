@@ -3922,3 +3922,100 @@ def test_api_agent_loop_init_validates_reasoning_overrides_fail_fast() -> None:
                 extra_body={"reasoning_effort": "high"}
             ),
         )
+
+
+def test_stateless_pre_cancelled_returns_cancelled_result_and_writes_report(
+    tmp_path: Path,
+) -> None:
+    """R5-02: pre-cancelled PlannerCancellation in stateless mode returns cancelled result and writes report.json."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    model_called = False
+
+    async def _respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        nonlocal model_called
+        del messages, info
+        model_called = True
+        yield _python_delta("robo.finish(status='success', summary='done')")
+
+    cancellation = PlannerCancellation()
+    cancellation.cancel()
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+        cancellation=cancellation,
+    )
+
+    assert model_called is False
+    assert result.stop_reason == "cancelled"
+    assert result.finish_result is None
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "cancelled"
+    assert result.stop_info["category"] == "cancelled"
+
+    report_path = tmp_path / "stateless" / "report.json"
+    assert report_path.exists()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["stop_reason"] == "cancelled"
+
+
+def test_stateless_mid_turn_cancellation_saves_turn_artifact(tmp_path: Path) -> None:
+    """R5-11: cancelling a stateless API run mid-turn persists stateless/turn_0001.json."""
+    import threading
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    cancellation = PlannerCancellation()
+    in_model = threading.Event()
+
+    async def _slow_respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        in_model.set()
+        await asyncio.sleep(10.0)
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    def _cancel_once_in_model() -> None:
+        if in_model.wait(timeout=5.0):
+            cancellation.cancel()
+
+    canceller = threading.Thread(target=_cancel_once_in_model, daemon=True)
+    canceller.start()
+    try:
+        result = ApiAgentLoop(
+            model=FunctionModel(stream_function=_slow_respond),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+            no_images=True,
+        ).solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=3,
+            cancellation=cancellation,
+        )
+    finally:
+        canceller.join(timeout=5.0)
+
+    assert in_model.is_set()
+    assert result.stop_reason == "cancelled"
+
+    turn_path = tmp_path / "stateless" / "turn_0001.json"
+    assert turn_path.exists()
+    turn_data = json.loads(turn_path.read_text(encoding="utf-8"))
+    assert turn_data["turn"] == 1
+    assert turn_data["stop_reason"] == "cancelled"
+
+    report_path = tmp_path / "stateless" / "report.json"
+    assert report_path.exists()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["stop_reason"] == "cancelled"

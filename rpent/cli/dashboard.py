@@ -458,7 +458,9 @@ def _run_dashboard_task(
                         output_dir=output_dir,
                         recipe_tag=recipe_tag,
                         robot_name=args.robot_name,
-                        base_url=args.base_url if task_args.planner == "api" else None,
+                        base_url=(
+                            task_args.base_url if task_args.planner == "api" else None
+                        ),
                         model=task_args.model,
                         memory_dir=run_config.prompt_vars.get("memory_dir"),
                         use_memory=run_config.use_memory,
