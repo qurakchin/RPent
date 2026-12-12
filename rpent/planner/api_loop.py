@@ -517,7 +517,7 @@ class ApiAgentLoop(Planner):
             logger.warning("%s", detail)
         except Exception as exc:
             session.record_failure(exc)
-            if session.stop_reason == "response_truncated":
+            if session.stop_reason in {"response_truncated", "request_limit"}:
                 logger.warning("%s", session.diagnostics[-1])
             else:
                 logger.exception("Harness planner failed")
@@ -607,6 +607,7 @@ class ApiAgentLoop(Planner):
                 not in {
                     "planner_error",
                     "response_truncated",
+                    "request_limit",
                     "timeout",
                     "cancelled",
                 }
@@ -1361,6 +1362,15 @@ class _Session(AbstractCapability):
             if self.stop_info is None:
                 self.stop_reason = "response_truncated"
             diagnostic = f"planner response truncated (length): {exc}"
+        elif not cleanup and isinstance(exc, UsageLimitExceeded):
+            diagnostic = f"{type(exc).__name__}: {exc}"
+            if self.stop_info is None:
+                self.stop_reason = "request_limit"
+                self.stop_info = build_stop_info(
+                    reason="request_limit",
+                    category="budget",
+                    detail=diagnostic,
+                )
         else:
             self.stop_reason = "planner_error"
             diagnostic = f"{type(exc).__name__}: {exc}"

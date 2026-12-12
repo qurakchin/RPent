@@ -43,7 +43,7 @@ from pydantic_ai.capabilities.abstract import (
     WrapNodeRunHandler,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -1265,9 +1265,18 @@ class StatelessCompaction(AbstractCapability[Any]):
             )
             return End(FinalResult(output=detail))
         except Exception as exc:
-            if isinstance(node, ModelRequestNode) and self._turn > 0:
+            if (
+                isinstance(node, ModelRequestNode)
+                and self._turn > 0
+                and self._terminal_stop_reason is None
+            ):
+                early_reason = (
+                    "request_limit"
+                    if isinstance(exc, UsageLimitExceeded)
+                    else "planner_error"
+                )
                 self._save_early_stop_turn(
-                    stop_reason="planner_error",
+                    stop_reason=early_reason,
                     error=f"{type(exc).__name__}: {exc}",
                 )
             raise

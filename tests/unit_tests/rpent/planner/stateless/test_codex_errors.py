@@ -105,9 +105,10 @@ def test_all_15_non_retryable_codex_codes(code: str) -> None:
 
 @pytest.mark.parametrize("code", TRANSIENT_CODES)
 def test_all_9_transient_codex_codes(code: str) -> None:
-    """Every transient Codex error code classifies as transient."""
+    """Every transient Codex error code classifies as transient, with capacity codes flagged."""
     payload = {"codex_error_info": code}
-    assert classify_codex_error(payload) == ("transient", False)
+    expected_capacity = code in {"policycapacityunavailable", "serveroverloaded"}
+    assert classify_codex_error(payload) == ("transient", expected_capacity)
 
 
 def test_nested_codex_error_info_and_camelcase_normalization() -> None:
@@ -392,3 +393,22 @@ def test_walk_codex_error_follows_context_respects_suppress_and_guards_cycles() 
     cyc_b.__context__ = cyc_a
     cyc_a.__cause__ = cyc_b
     assert classify_codex_error(cyc_a) == ("unknown", False)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"codex_error_info": "policy_capacity_unavailable"},
+        {"codexErrorInfo": "server_overloaded"},
+        "upstream capacity exceeded; please retry",
+        "backend is over capacity right now",
+        "503 server is overloaded",
+    ],
+)
+def test_capacity_detection_aligned_with_retry_tokens_and_codex_codes(
+    payload: Any,
+) -> None:
+    """R6-11: structured capacity codes and retry capacity phrases trigger capacity=True."""
+    kind, is_capacity = classify_codex_error(payload)
+    assert kind == "transient"
+    assert is_capacity is True

@@ -5380,3 +5380,74 @@ async def test_attach_interaction_stop_event_watches_threading_direct_event() ->
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_dashboard_state_activity_and_interrupt(
+    tmp_path: Path,
+) -> None:
+    """R6-01: run_stateless_codex sets planner_activity='busy' so DashboardState.request_interrupt() works and seals on exit."""
+    from rpent.dashboard.state import DashboardState
+
+    dashboard = DashboardState(
+        output_dir=tmp_path,
+        dashboard_spec={
+            "task": {
+                "command": "/task",
+                "usage": "/task",
+                "fields": (),
+                "display": "task",
+                "output_slug": "task",
+            },
+            "runtime_components": (),
+            "primitives": (),
+        },
+    )
+    assert dashboard.planner_activity == "starting"
+    assert dashboard.request_interrupt() == "noop"
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    turn_entered = asyncio.Event()
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            turn_entered.set()
+            await asyncio.Event().wait()
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    run_task = asyncio.create_task(
+        run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+            output_dir=tmp_path,
+            dashboard_events=dashboard,
+            dashboard_interaction=dashboard,
+            cwd=str(tmp_path),
+            thread_options={"model": "fake-codex"},
+            turn_options={"model": "fake-codex"},
+            no_images=True,
+            retry_budget=_fast_retry_budget(),
+        )
+    )
+    try:
+        await asyncio.wait_for(turn_entered.wait(), timeout=5.0)
+        assert dashboard.planner_activity == "busy"
+        assert dashboard.request_interrupt() == "accepted"
+        result = await asyncio.wait_for(run_task, timeout=5.0)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+    assert result.stop_reason == "cancelled"
+    assert dashboard.planner_activity == "ended"

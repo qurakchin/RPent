@@ -55,9 +55,9 @@ def build_stop_info(
 ) -> dict[str, Any]:
     """Build a uniform ``stop_info`` dictionary shared by API and Codex stateless runs."""
     if category is None:
-        if reason in {"finish", "native_task_success"}:
+        if reason in {"finish", "finish_requested", "native_task_success"}:
             category = "finish"
-        elif reason in {"completed", "model_output", "model_returned_without_code"}:
+        elif reason in {"completed", "model_output"}:
             category = "completed"
         elif reason in {
             "tool_limit",
@@ -67,6 +67,9 @@ def build_stop_info(
             "budget",
             "request_limit",
             "response_truncated",
+            "environment_terminal",
+            "step_budget",
+            "cell_budget",
         }:
             category = "budget"
         elif reason in {"timeout", "wall_budget_exhausted"}:

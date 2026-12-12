@@ -497,12 +497,17 @@ def test_build_stop_info_categories_and_handoff_defaults() -> None:
 
     for reason, expected_cat, expected_delivery, expected_certain in (
         ("finish", "finish", True, True),
+        ("finish_requested", "finish", True, True),
         ("native_task_success", "finish", True, True),
         ("model_output", "completed", True, True),
-        ("model_returned_without_code", "completed", True, True),
+        ("model_returned_without_code", "error", False, True),
         ("wall_budget_exhausted", "timeout", True, True),
         ("timeout", "timeout", True, True),
         ("response_truncated", "budget", True, True),
+        ("environment_terminal", "budget", True, True),
+        ("step_budget", "budget", True, True),
+        ("cell_budget", "budget", True, True),
+        ("request_limit", "budget", True, True),
         ("retry_wall_budget_exhausted", "error", False, True),
         ("host_error", "error", False, True),
         ("planner_error", "error", False, True),

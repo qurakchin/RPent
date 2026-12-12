@@ -159,7 +159,7 @@ Example command on LIBERO-PRO with Codex:
      --output-dir ./runs/pyrua-stateless
 
 For the ``api`` planner, you can also pass ``--model-settings`` (including
-``tool_choice: "auto"`` when an endpoint does not support forced tool choice);
+``{"tool_choice": "auto"}`` when an endpoint does not support forced tool choice);
 see :ref:`planner-api-model-settings`.
 
 .. dropdown:: Stateless Mode Default Overrides
@@ -215,7 +215,7 @@ see :ref:`planner-api-model-settings`.
    are compacted and dropped before stopping with a ``token_window_exceeded``
    error.
 
-.. dropdown:: Stateless mode artifacts (``stateless/``)
+.. dropdown:: Stateless Mode Artifacts (``stateless/``)
 
    In addition to ``code_policy/``, ``--policy-mode stateless`` runs write
    per-turn artifacts under ``<output_dir>/stateless/``:

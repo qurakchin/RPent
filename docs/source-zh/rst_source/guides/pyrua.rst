@@ -101,7 +101,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
      --planner codex --policy-mode stateless \
      --output-dir ./runs/pyrua-stateless
 
-使用 ``api`` 规划器时，还可配合 ``--model-settings``\ （例如 endpoint 不支持强制工具选择时传入 ``tool_choice: "auto"``），详见 :ref:`planner-api-model-settings`\ 。
+使用 ``api`` 规划器时，还可配合 ``--model-settings``\ （例如 endpoint 不支持强制工具选择时传入 ``{"tool_choice": "auto"}``），详见 :ref:`planner-api-model-settings`\ 。
 
 .. dropdown:: 无状态模式默认参数覆盖
 

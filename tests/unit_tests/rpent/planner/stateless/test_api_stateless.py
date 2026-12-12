@@ -4019,3 +4019,94 @@ def test_stateless_mid_turn_cancellation_saves_turn_artifact(tmp_path: Path) -> 
     assert report_path.exists()
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["stop_reason"] == "cancelled"
+
+
+def test_stateless_api_repair_exhausted_does_not_overwrite_turn_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6-02: UnexpectedModelBehavior after _terminate_repair_exhausted keeps turn_0001.json intact."""
+    from pydantic_ai.exceptions import UnexpectedModelBehavior
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    orig_before = StatelessCompaction.before_model_request
+
+    async def _prepare_then_exhaust(
+        self: StatelessCompaction,
+        ctx: Any,
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        await orig_before(self, ctx, request_context)
+        msg = "model did not submit valid source after 3 repair attempt(s): invalid schema"
+        self._terminate_repair_exhausted(msg)
+        raise UnexpectedModelBehavior(msg)
+
+    monkeypatch.setattr(
+        StatelessCompaction,
+        "before_model_request",
+        _prepare_then_exhaust,
+    )
+
+    async def _unused(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='unused')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_unused),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "model_returned_without_code"
+    turn_path = tmp_path / "stateless" / "turn_0001.json"
+    assert turn_path.exists()
+    turn_data = json.loads(turn_path.read_text(encoding="utf-8"))
+    assert turn_data["stop_reason"] == "model_returned_without_code"
+    assert "request_text" in turn_data
+    assert "submission_attempts" in turn_data
+
+
+def test_stateless_api_usage_limit_exceeded_maps_to_request_limit_budget(
+    tmp_path: Path,
+) -> None:
+    """PAR-07: UsageLimitExceeded maps to stop_reason='request_limit' and category='budget'."""
+    from pydantic_ai.exceptions import UsageLimitExceeded
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    async def _raise_usage_limit(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        if False:
+            yield {}
+        raise UsageLimitExceeded(
+            "The next request would exceed the request_limit of 20"
+        )
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_raise_usage_limit),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+
+    assert result.stop_reason == "request_limit"
+    assert result.stop_info is not None
+    assert result.stop_info["category"] == "budget"
+    turn_path = tmp_path / "stateless" / "turn_0001.json"
+    assert turn_path.exists()
+    turn_data = json.loads(turn_path.read_text(encoding="utf-8"))
+    assert turn_data["stop_reason"] == "request_limit"

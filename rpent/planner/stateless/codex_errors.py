@@ -23,12 +23,22 @@ from typing import Any, Literal
 
 import openai_codex
 
+from rpent.planner.stateless.retry import (
+    _CAPACITY_ERROR_TOKENS,
+    _STATUS_FIELD_KEYS,
+    _TEXT_FIELD_KEYS,
+)
 from rpent.planner.stateless.retry import classify_error as _classify_retry_error
 from rpent.planner.utils.sdk import get_field, unwrap
 
 ErrorKind = Literal["transient", "non_retryable", "unknown"]
 
-_CAPACITY_PATTERNS: tuple[str, ...] = ("at capacity",)
+_CAPACITY_CODEX_CODES: frozenset[str] = frozenset(
+    {
+        "policycapacityunavailable",
+        "serveroverloaded",
+    }
+)
 
 _CODEX_NON_RETRYABLE_TOKENS: tuple[str, ...] = (
     "lacked confirmed terminal state",
@@ -85,21 +95,9 @@ _TRANSIENT_CODEX_CODES: frozenset[str] = frozenset(
     }
 )
 
-_STATUS_KEYS: tuple[str, ...] = (
-    "http_status_code",
-    "httpStatusCode",
-    "status_code",
-    "statusCode",
-)
+_STATUS_KEYS: tuple[str, ...] = _STATUS_FIELD_KEYS
 _STATUS_KEYS_LOWER: frozenset[str] = frozenset(k.lower() for k in _STATUS_KEYS)
-_TEXT_KEYS: tuple[str, ...] = (
-    "additional_details",
-    "additionalDetails",
-    "message",
-    "error",
-    "detail",
-    "details",
-)
+_TEXT_KEYS: tuple[str, ...] = tuple(k for k in _TEXT_FIELD_KEYS if k != "body")
 
 
 def _norm_code(value: str) -> str:
@@ -244,9 +242,12 @@ def classify_codex_error(*items: Any) -> tuple[ErrorKind, bool]:
     ):
         return "non_retryable", False
     haystack = " ".join((*texts, *fallbacks)).lower()
-    capacity = any(p in haystack for p in _CAPACITY_PATTERNS)
+    capacity = bool(codes & _CAPACITY_CODEX_CODES) or any(
+        p in haystack for p in _CAPACITY_ERROR_TOKENS
+    )
     if (
         base_kind == "transient"
+        or capacity
         or (codes & _TRANSIENT_CODEX_CODES)
         or any(s in {408, 429} or 500 <= s < 600 for s in statuses)
     ):

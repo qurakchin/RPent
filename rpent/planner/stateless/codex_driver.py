@@ -1246,6 +1246,7 @@ def _attach_interaction_stop_event(
     existing_stop_event: asyncio.Event | threading.Event | None,
     *,
     on_cancel: Callable[[], None] | None = None,
+    on_interrupt_claimed: Callable[[], None] | None = None,
 ) -> tuple[asyncio.Event, list[asyncio.Task[None]]]:
     """Wire dashboard interaction and existing stop signals into a unified stop_event."""
     merged = asyncio.Event()
@@ -1285,6 +1286,8 @@ def _attach_interaction_stop_event(
                 dashboard_interaction, "claim_interrupt_request", None
             )
             if callable(claim_interrupt) and claim_interrupt() is True:
+                if on_interrupt_claimed is not None:
+                    on_interrupt_claimed()
                 return True
         return False
 
@@ -2137,10 +2140,22 @@ async def run_stateless_codex(
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(_cancel_on_loop)
 
+        interrupt_claimed = False
+        if dashboard_interaction is not None:
+            set_activity = getattr(dashboard_interaction, "set_planner_activity", None)
+            if callable(set_activity):
+                with contextlib.suppress(Exception):
+                    set_activity("busy", accepting_input=False)
+
+        def _mark_interrupt_claimed() -> None:
+            nonlocal interrupt_claimed
+            interrupt_claimed = True
+
         merged_stop_event, watcher_tasks = _attach_interaction_stop_event(
             dashboard_interaction,
             budget.stop_event,
             on_cancel=_cancel_on_loop,
+            on_interrupt_claimed=_mark_interrupt_claimed,
         )
         budget = replace(budget, stop_event=merged_stop_event)
         if cancellation is not None:
@@ -3043,6 +3058,20 @@ async def run_stateless_codex(
                     if temp_dir is not None:
                         with contextlib.suppress(Exception):
                             temp_dir.cleanup()
+                    if dashboard_interaction is not None:
+                        if interrupt_claimed:
+                            complete_interrupt = getattr(
+                                dashboard_interaction, "complete_interrupt", None
+                            )
+                            if callable(complete_interrupt):
+                                with contextlib.suppress(Exception):
+                                    complete_interrupt()
+                        seal_interaction = getattr(
+                            dashboard_interaction, "seal_interaction", None
+                        )
+                        if callable(seal_interaction):
+                            with contextlib.suppress(Exception):
+                                seal_interaction()
                     if (
                         finalize_trace
                         and trace_root is not None
