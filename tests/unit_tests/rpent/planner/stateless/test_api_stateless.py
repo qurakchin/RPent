@@ -716,7 +716,7 @@ def test_stateless_records_a_refused_extra_cell_in_rebuilt_history(
 def test_stateless_turn_drain_runs_off_the_loop_and_gives_up_at_the_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A turn drain that cannot finish ends the run at its deadline instead of wedging it."""
+    """A turn drain that cannot finish ends the run at its deadline, as a run timeout."""
     policy_tools, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
     loop_thread = threading.get_ident()
     drains: list[tuple[int, float | None]] = []
@@ -749,9 +749,11 @@ def test_stateless_turn_drain_runs_off_the_loop_and_gives_up_at_the_deadline(
         max_turns=3,
     )
 
-    assert result.stop_reason == "planner_error"
+    assert result.stop_reason == "timeout"
+    assert result.stop_info is None
     assert result.error is not None
-    assert "TimeoutError: tool calls are still active or pending" in result.error
+    assert "tool calls are still active or pending" in result.error
+    assert "planner timed out after 1s" in result.error
     # The turn boundary is the second drain, after the run-start resume.
     assert len(drains) == 2
     turn_thread, turn_timeout = drains[1]

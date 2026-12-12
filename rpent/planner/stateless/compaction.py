@@ -49,6 +49,14 @@ _NO_CODE_RETRY_PROMPT = (
 _PYTHON_TOOL = "python"
 
 
+class StatelessDrainTimeout(TimeoutError):
+    """A turn-boundary drain that could not finish before the run deadline.
+
+    The drain is bounded by the run deadline, so the api loop reports this as
+    its own timeout instead of a planner failure.
+    """
+
+
 def _extract_plain_text(node: AgentNode[Any], result: End[FinalResult[Any]]) -> str:
     """Extract plain assistant text from an End result or CallToolsNode response."""
     final_result = result.data
@@ -218,10 +226,13 @@ class StatelessCompaction(AbstractCapability[Any]):
         # run, so each rebuilt request is the only other boundary. Draining
         # waits for calls the previous turn left in flight, so it runs off this
         # loop and gives up at the run deadline instead of wedging the loop.
-        await asyncio.to_thread(
-            self._policy_tools.resume_calls,
-            max(0.0, self._deadline_s - asyncio.get_running_loop().time()),
-        )
+        try:
+            await asyncio.to_thread(
+                self._policy_tools.resume_calls,
+                max(0.0, self._deadline_s - asyncio.get_running_loop().time()),
+            )
+        except TimeoutError as exc:
+            raise StatelessDrainTimeout(str(exc)) from exc
         self._policy_tools.begin_turn(self._turn)
         snapshot = await asyncio.to_thread(self._observation_collector.collect)
 

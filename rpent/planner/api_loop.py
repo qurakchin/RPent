@@ -103,7 +103,10 @@ from rpent.planner.base import (
     execute_tool,
     run_planner_loop,
 )
-from rpent.planner.stateless.compaction import StatelessCompaction
+from rpent.planner.stateless.compaction import (
+    StatelessCompaction,
+    StatelessDrainTimeout,
+)
 from rpent.planner.stateless.observation import ObservationCollector
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 from rpent.prompt.api import (
@@ -310,6 +313,12 @@ class ApiAgentLoop(Planner):
             if not session.diagnostics:
                 session.stop_reason = "tool_limit"
             logger.info("%s", exc)
+        except StatelessDrainTimeout:
+            # The turn-boundary drain gives up at the run deadline, so this is
+            # the run's own timeout rather than a planner failure.
+            session.stop_reason = "timeout"
+            session.stop_info = None
+            session.diagnostics.append(f"planner timed out after {self.timeout_s:g}s")
         except Exception as exc:
             session.record_failure(exc)
             if session.stop_reason == "response_truncated":

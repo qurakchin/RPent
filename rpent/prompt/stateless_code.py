@@ -28,11 +28,11 @@ includes:
 
 Do not rely on hidden conversational memory from earlier turns—anything you want
 to inspect later must either be printed to stdout or kept in the persistent
-Python namespace. The planner exposes no on-demand image reader tool: each
-turn's prompt carries the camera images of the latest recorded observation step,
-so inspect the scene there. A robot method that returns images still runs inside
-a cell, but the planner may keep only its text result, so do not rely on it to
-see the scene.
+Python namespace. The planner exposes no on-demand image reader tool: when
+images are enabled, each turn's prompt carries the camera images of the latest
+recorded observation step, so inspect the scene there. A robot method that
+returns images still runs inside a cell, but the planner may keep only its text
+result, so do not rely on it to see the scene.
 
 Submit at most one `python(code)` cell per turn. Any extra `python` tool call in
 the same turn is rejected; after your single cell completes, the harness captures

@@ -287,9 +287,19 @@ class _ScriptedThread:
         return scripted
 
 
+def _unscripted_turn(
+    turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+) -> _ScriptedTurn:
+    """Fail any turn a test did not script, so no test depends on another."""
+    del turn_num, inputs, turn_opts
+    pytest.fail("no turn handler was scripted for this test")
+
+
 class _ScriptedCodex:
     instances: list[_ScriptedCodex] = []
-    turn_handler: Callable[[int, list[Any], dict[str, Any]], _ScriptedTurn]
+    turn_handler: Callable[[int, list[Any], dict[str, Any]], _ScriptedTurn] = (
+        staticmethod(_unscripted_turn)
+    )
     thread_starts: list[dict[str, Any]] = []
     turn_counter: int = 0
 
@@ -317,6 +327,7 @@ def _reset_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     _ScriptedCodex.instances.clear()
     _ScriptedCodex.thread_starts.clear()
     _ScriptedCodex.turn_counter = 0
+    monkeypatch.setattr(_ScriptedCodex, "turn_handler", staticmethod(_unscripted_turn))
     monkeypatch.setattr("rpent.tools.toolkit.substitute", lambda value: value)
     monkeypatch.setattr(codex_driver, "HttpMcpServer", _FakeMcpServer)
     monkeypatch.setattr(codex_driver.openai_codex, "AsyncCodex", _ScriptedCodex)
