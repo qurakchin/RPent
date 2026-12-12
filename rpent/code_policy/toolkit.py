@@ -295,12 +295,18 @@ class CodePolicyTools(Toolkit):
                 self._cancel_error
             )
 
-    def resume_calls(self) -> None:
-        """Resume a drained session; an interrupted worker gets a fresh namespace."""
-        self._resume(external=True)
+    def resume_calls(self, timeout_s: float | None = None) -> None:
+        """Resume a drained session; an interrupted worker gets a fresh namespace.
 
-    def _resume(self, *, external: bool) -> None:
-        self.wait_for_calls()
+        Args:
+            timeout_s: Seconds to wait for admitted operations, or None to wait
+                until they end. Waiting stops with ``TimeoutError`` once
+                ``timeout_s`` passes, leaving the drain for the next caller.
+        """
+        self._resume(external=True, timeout_s=timeout_s)
+
+    def _resume(self, *, external: bool, timeout_s: float | None = None) -> None:
+        self.wait_for_calls(timeout=timeout_s)
         with self._scheduler.condition:
             if (
                 self._stop is None

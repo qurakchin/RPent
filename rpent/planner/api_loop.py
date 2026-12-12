@@ -215,6 +215,7 @@ class ApiAgentLoop(Planner):
                 context_window=_effective_context_window(
                     self.model, self.context_window
                 ),
+                deadline_s=asyncio.get_running_loop().time() + self.timeout_s,
             )
         toolkit.set_tool_budget(max_turns)
         conversation_id = uuid4().hex

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -657,6 +658,106 @@ def test_stateless_records_rejected_tool_calls_in_rebuilt_history(
     assert "**rejected:**" in turn2
     assert "Invalid arguments for python" in turn2
     assert '"code": 5' in turn2
+
+
+def test_stateless_records_a_refused_extra_cell_in_rebuilt_history(
+    tmp_path: Path,
+) -> None:
+    """An extra python call the harness refused must reach the next turn."""
+    policy_tools, _, fake_session = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    seen_texts: list[str] = []
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del info
+        text, _ = _extract_user_text_and_images(messages[0])
+        seen_texts.append(text)
+        if len(seen_texts) == 1:
+            yield _python_delta("robo.observe()")
+            yield {
+                1: DeltaToolCall(
+                    name="python", json_args=json.dumps({"code": "print('extra')"})
+                )
+            }
+        else:
+            yield _python_delta("robo.finish(status='success', summary='done')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=6,
+    )
+
+    assert result.finish_result is not None
+    # The refused call never reached the Python session.
+    assert fake_session.executed_code == [
+        "robo.observe()",
+        "robo.finish(status='success', summary='done')",
+    ]
+    assert len(seen_texts) == 2
+    turn2 = seen_texts[1]
+    assert "### Turn 1 — Tool Call `python`" in turn2
+    assert "**rejected:**" in turn2
+    assert "Only one python cell is allowed per turn" in turn2
+    assert '"code": "cell_limit"' in turn2
+    assert "print('extra')" in turn2
+
+
+def test_stateless_turn_drain_runs_off_the_loop_and_gives_up_at_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn drain that cannot finish ends the run at its deadline instead of wedging it."""
+    policy_tools, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    loop_thread = threading.get_ident()
+    drains: list[tuple[int, float | None]] = []
+
+    def blocked_wait(timeout: float | None = None) -> None:
+        drains.append((threading.get_ident(), timeout))
+        if timeout is None:
+            # The api loop's run-start resume has nothing in flight to drain.
+            return
+        raise TimeoutError("tool calls are still active or pending")
+
+    monkeypatch.setattr(policy_tools, "wait_for_calls", blocked_wait)
+
+    async def respond(messages: list[Any], info: AgentInfo) -> AsyncIterator[str]:
+        del messages, info
+        pytest.fail("no model request may start")
+        yield ""
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        timeout_s=1.0,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "planner_error"
+    assert result.error is not None
+    assert "TimeoutError: tool calls are still active or pending" in result.error
+    # The turn boundary is the second drain, after the run-start resume.
+    assert len(drains) == 2
+    turn_thread, turn_timeout = drains[1]
+    assert turn_thread != loop_thread
+    assert turn_timeout is not None
+    assert turn_timeout <= 1.0
 
 
 def test_stateless_resumes_an_external_stop_before_each_turn(tmp_path: Path) -> None:

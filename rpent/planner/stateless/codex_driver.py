@@ -403,14 +403,14 @@ async def run_stateless_codex(
                 # the api loop resumes at every run start, and a stateless turn
                 # boundary is the only place this driver can do the same.
                 # Draining waits for robot calls the abandoned turn may still
-                # hold, so it runs off this loop and inside the run deadline;
-                # a failed cancellation must not escape without a result.
+                # hold, so it runs off this loop and gives up at the run
+                # deadline inside its worker; a failed cancellation must not
+                # escape without a result.
                 try:
-                    await asyncio.wait_for(
-                        asyncio.to_thread(policy_tools.resume_calls),
-                        timeout=deadline - loop.time(),
+                    await asyncio.to_thread(
+                        policy_tools.resume_calls, max(0.0, deadline - loop.time())
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     stop_reason = "timeout"
                     error = f"Codex stateless timed out after {timeout_s}s"
                     break
@@ -419,7 +419,7 @@ async def run_stateless_codex(
                     error = f"{type(exc).__name__}: {exc}"
                     break
                 policy_tools.begin_turn(turn)
-                snapshot = collector.collect()
+                snapshot = await asyncio.to_thread(collector.collect)
                 prompt_text = history.render_history_first_prompt(
                     task_prompt=user_message,
                     observation_summary=snapshot.summary,

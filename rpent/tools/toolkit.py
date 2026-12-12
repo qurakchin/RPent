@@ -359,12 +359,21 @@ class Toolkit:
                 and self._scheduler.calls >= self._scheduler.limit
             )
 
-    def wait_for_calls(self) -> None:
-        """Drain admitted operations without cancelling them."""
+    def wait_for_calls(self, timeout: float | None = None) -> None:
+        """Drain admitted operations without cancelling them.
+
+        Args:
+            timeout: Seconds to wait, or None to wait until every call ends.
+
+        Raises:
+            TimeoutError: If ``timeout`` passes with operations still admitted.
+        """
         with self._scheduler.condition:
-            self._scheduler.condition.wait_for(
-                lambda: not self._scheduler.active and not self._scheduler.pending
-            )
+            if not self._scheduler.condition.wait_for(
+                lambda: not self._scheduler.active and not self._scheduler.pending,
+                timeout,
+            ):
+                raise TimeoutError("tool calls are still active or pending")
 
     @contextmanager
     def tool_operation(self, *, readonly: bool) -> Iterator[None]:

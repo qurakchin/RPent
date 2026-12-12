@@ -156,6 +156,20 @@ def test_cancel_drains_shared_and_queued_calls_then_requires_resume(scheduled, c
     assert toolkit.execute_tool("read", {"label": "read1"}).is_error is close
 
 
+def test_wait_for_calls_gives_up_at_its_timeout(scheduled):
+    toolkit, pool = scheduled
+    active = submit(pool, toolkit, "read1")
+    assert toolkit.entered["read1"].wait(3)
+
+    with pytest.raises(TimeoutError, match="still active or pending"):
+        toolkit.wait_for_calls(timeout=0.1)
+
+    # The bound only ends the wait: the admitted call keeps running.
+    toolkit.release_all()
+    assert not active.result(timeout=3).is_error
+    toolkit.wait_for_calls(timeout=3)
+
+
 def test_close_waits_for_final_capture(scheduled):
     toolkit, pool = scheduled
     active = submit(pool, toolkit, "write1")

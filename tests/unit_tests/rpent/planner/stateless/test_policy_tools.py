@@ -277,6 +277,44 @@ def test_terminal_finish_result_latches_across_turns(
         policy.close()
 
 
+def test_resume_calls_gives_up_at_its_timeout_without_resuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bounded drain that cannot finish leaves the external stop in place."""
+
+    class _InterruptedRobot(_DemoToolkit):
+        @tool(readonly=True)
+        def sense(self) -> ToolResult:
+            return ToolResult(data={"interrupted": True})
+
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _InterruptedRobot(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    resumes: list[str] = []
+    try:
+        monkeypatch.setattr(policy._session, "cancel", lambda: None)
+        monkeypatch.setattr(
+            policy._session, "resume", lambda: resumes.append("resumed")
+        )
+
+        policy._dispatch("sense", {})
+        assert policy._stop == "external"
+
+        with policy.tool_operation(readonly=True):
+            with pytest.raises(TimeoutError, match="still active or pending"):
+                policy.resume_calls(timeout_s=0.1)
+            # The bound only ends the wait: the stop is still pending and
+            # nothing resumed behind the caller's back.
+            assert resumes == []
+            assert policy._stop == "external"
+
+        policy.resume_calls()
+        assert resumes == ["resumed"]
+        assert policy._stop is None
+    finally:
+        policy.close()
+
+
 def test_exclude_tools_removes_tools_from_declarations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

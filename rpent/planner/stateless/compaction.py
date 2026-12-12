@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, cast
 
@@ -66,6 +67,21 @@ def _extract_plain_text(node: AgentNode[Any], result: End[FinalResult[Any]]) -> 
     return ""
 
 
+def _is_cell_limit_refusal(content: Any) -> bool:
+    """Whether a python tool return is the harness's refusal of an extra cell."""
+    items = content if isinstance(content, (list, tuple)) else [content]
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        try:
+            payload = json.loads(item)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("code") == "cell_limit":
+            return True
+    return False
+
+
 def _render_tool_content(content: Any) -> str:
     """Render a tool return payload as text, naming images instead of inlining them."""
     if isinstance(content, str):
@@ -102,6 +118,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         context_window: int | None = None,
         max_no_code_retries: int = 3,
         history: HistoryStore | None = None,
+        deadline_s: float,
     ) -> None:
         if max_no_code_retries < 0:
             raise ValueError("max_no_code_retries must be non-negative")
@@ -111,6 +128,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._system_prompt = system_prompt
         self._context_window = context_window
         self._max_no_code_retries = max_no_code_retries
+        self._deadline_s = deadline_s
         self._history = history if history is not None else HistoryStore()
         self._turn = 0
         self._no_code_retries = 0
@@ -143,8 +161,9 @@ class StatelessCompaction(AbstractCapability[Any]):
         Every request is rebuilt from ``HistoryStore`` alone, so a call made
         outside a Python cell would otherwise vanish: the planner would never
         see the answer it asked for. Python cells are already recorded through
-        the cell callback and are skipped here, while a call the SDK rejected
-        ran no tool at all and is kept with the reason it was refused.
+        the cell callback and are skipped here, except an extra cell the
+        harness refused, which ran nothing and keeps its reason. A call the SDK
+        rejected ran no tool at all and is kept with the reason it was refused.
         """
         calls = {
             part.tool_call_id: part
@@ -169,7 +188,12 @@ class StatelessCompaction(AbstractCapability[Any]):
                     )
                 )
                 continue
-            if not isinstance(part, ToolReturnPart) or part.tool_name == _PYTHON_TOOL:
+            if not isinstance(part, ToolReturnPart):
+                continue
+            refused = part.tool_name == _PYTHON_TOOL and _is_cell_limit_refusal(
+                part.content
+            )
+            if part.tool_name == _PYTHON_TOOL and not refused:
                 continue
             self._history.append_tool_call(
                 ToolCallRecord(
@@ -177,6 +201,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                     tool_name=part.tool_name,
                     arguments=arguments,
                     result=_render_tool_content(part.content),
+                    rejected=refused,
                 )
             )
 
@@ -190,10 +215,15 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._turn += 1
         # An external robot stop is sticky until a caller resumes it. The api
         # loop resumes at every run start, and a stateless episode is a single
-        # run, so each rebuilt request is the only other boundary.
-        self._policy_tools.resume_calls()
+        # run, so each rebuilt request is the only other boundary. Draining
+        # waits for calls the previous turn left in flight, so it runs off this
+        # loop and gives up at the run deadline instead of wedging the loop.
+        await asyncio.to_thread(
+            self._policy_tools.resume_calls,
+            max(0.0, self._deadline_s - asyncio.get_running_loop().time()),
+        )
         self._policy_tools.begin_turn(self._turn)
-        snapshot = self._observation_collector.collect()
+        snapshot = await asyncio.to_thread(self._observation_collector.collect)
 
         prompt_text = self._history.render_history_first_prompt(
             task_prompt=self._task_prompt,

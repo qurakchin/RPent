@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-import time
+import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -1119,13 +1119,22 @@ async def test_codex_stateless_resume_drain_cannot_outlast_the_deadline(
 ) -> None:
     """A robot call the drain still waits for cannot hang the run past its deadline."""
     policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    drained = threading.Event()
 
-    def blocked_resume() -> None:
-        time.sleep(1.0)
+    def blocked_wait(timeout: float | None = None) -> None:
+        # The drain can never finish here, so it has to give up at the bound
+        # the driver passes instead of waiting for a release that never comes.
+        assert timeout is not None
+        drained.set()
+        raise TimeoutError("tool calls are still active or pending")
 
-    monkeypatch.setattr(policy_tools, "resume_calls", blocked_resume)
-    _ScriptedCodex.turn_handler = staticmethod(
-        lambda turn_num, inputs, turn_opts: pytest.fail("no turn may start")
+    monkeypatch.setattr(policy_tools, "wait_for_calls", blocked_wait)
+    monkeypatch.setattr(
+        _ScriptedCodex,
+        "turn_handler",
+        staticmethod(
+            lambda turn_num, inputs, turn_opts: pytest.fail("no turn may start")
+        ),
     )
 
     result = await run_stateless_codex(
@@ -1144,7 +1153,9 @@ async def test_codex_stateless_resume_drain_cannot_outlast_the_deadline(
     assert result.stop_reason == "timeout"
     assert result.error is not None
     assert "timed out" in result.error
-    # The run reports its deadline instead of waiting out the blocked drain.
+    # The run reports its deadline instead of waiting out the blocked drain,
+    # and the drain has already ended by the time the driver returns.
+    assert drained.is_set()
     assert result.stats["elapsed_s"] < 0.8
 
 
