@@ -89,7 +89,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 
 - **适用规划器与交互模式：** 仅限 ``api`` 和 ``codex`` 规划器（传给 ``claude_code``\ 、``gemini_cli``\ 、``opencode`` 或 ``flash`` 会报错）。可搭配 ``--tui`` 和 ``--dashboard`` 启动并中断初始任务，但不接受运行中追加消息或任务结束后的多轮追问。
 - **每轮单个 Python 代码单元：** 仅暴露 ``python`` 工具，每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。使用 ``codex`` 时，每轮在临时线程中运行，并禁用客户端内置工具与宿主机 skills（详见 :ref:`planner-codex-isolation`\ ）。
-- **按结构化历史重建提示词与上下文预算：** 每轮按任务说明、历史 Python 代码单元与结构化工具调用结果、最新观测从零拼装提示词，不携带原始 ``stdout``/``stderr`` 日志和重复的历史图像。若重建后的提示词超出 ``--context-window``\ ，系统会先压缩再丢弃较早条目，仍超限时以 ``token_window_exceeded`` 报错终止（详见下方《提示词结构与上下文预算》）。
+- **按结构化历史重建提示词与上下文预算：** 每轮按任务说明、历史 Python 代码单元与结构化工具调用结果、最新观测从零拼装提示词，不携带原始 ``stdout``/``stderr`` 日志和历史图像。若重建后的提示词超出 ``--context-window``\ ，系统会先压缩再丢弃较早条目，仍超限时以 ``token_window_exceeded`` 报错终止（详见下方《提示词结构与上下文预算》）。
 - **命名空间保留与重置：** 普通 Python 异常不会清空命名空间，变量会在下一轮继续保留。但若 Python 代码单元超时、进程崩溃或被取消，worker 会重启并重建 Python 命名空间（清空已有变量），已执行的机器人物理动作则不会回滚。
 
 在 LIBERO-PRO 上使用 Codex 的示例命令：
@@ -153,7 +153,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
    - ``stateless/system_prompt.txt``\ ：适配后的无状态系统提示词。
    - ``stateless/input-images/``\ ：每轮输入观测图像（``turn_NNNN_II_<label>.<ext>``）。
    - ``stateless/submissions/turn_NNNN.{py,json}``\ ：每轮提交的 Python 源码、参数与受理记录。
-   - ``stateless/turn_NNNN.json``\ ：每轮渲染提示词、提交尝试、执行摘要，以及 ``codex`` 下的单轮 token 消耗。
+   - ``stateless/turn_NNNN.json``\ ：每轮渲染提示词、提交尝试、执行摘要，以及单轮 token 消耗。
    - ``stateless/report.json``\ ：最终运行报告，包含终止原因与累计用量统计。
 
 .. _pyrua-no-am:

@@ -4243,3 +4243,222 @@ def test_stateless_api_turn_artifact_records_usage_and_execution_flags(
     assert turn_data["execution"]["namespace_reset"] is False
     assert turn_data["execution"]["interrupted"] is False
     assert turn_data["execution"]["timed_out"] is False
+
+
+def test_stateless_api_turn_artifact_timed_out_flag_true(tmp_path: Path) -> None:
+    """R8-01 / PAR-02: timed-out cell writes execution.timed_out == True in turn_NNNN.json."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    orig_execute = fake_session.execute
+
+    def _timeout_first_cell(code: str, *, timeout_s: float) -> dict[str, Any]:
+        if "timeout_trigger" in code:
+            fake_session.cell += 1
+            fake_session.namespace_epoch += 1
+            return {
+                "cell": fake_session.cell,
+                "namespace_epoch": fake_session.namespace_epoch,
+                "stdout": "",
+                "stderr": "",
+                "exception": None,
+                "interrupted": False,
+                "timed_out": True,
+                "namespace_reset": True,
+            }
+        return orig_execute(code, timeout_s=timeout_s)
+
+    fake_session.execute = _timeout_first_cell  # type: ignore[method-assign]
+    turn = 0
+
+    async def _respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        nonlocal turn
+        del messages, info
+        turn += 1
+        if turn == 1:
+            yield _python_delta("# timeout_trigger\nx = 1")
+        else:
+            yield _python_delta("robo.finish(status='success', summary='recovered')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "finish"
+    turn1 = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn1["execution"]["stop_reason"] == "timed_out"
+    assert turn1["execution"]["timed_out"] is True
+
+
+def test_stateless_api_slow_observation_does_not_eat_turn_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-06: observation duration does not consume per-turn model turn_timeout_s."""
+    import time
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    orig_collect = ObservationCollector.collect
+
+    def _slow_collect(self: ObservationCollector) -> Any:
+        time.sleep(0.18)
+        return orig_collect(self)
+
+    async def _finish(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='ok')")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ObservationCollector, "collect", _slow_collect)
+        result = ApiAgentLoop(
+            model=FunctionModel(stream_function=_finish),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+            no_images=True,
+            turn_timeout_s=0.12,
+        ).solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+        )
+
+    assert result.stop_reason == "finish"
+    assert result.finish_result is not None
+    assert result.finish_result["status"] == "success"
+
+
+def test_stateless_api_in_turn_repair_accumulates_turn_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-07: turn_NNNN.json['usage'] sums all model requests within a turn including repair retries."""
+    from pydantic_ai.usage import RequestUsage
+
+    from rpent.planner.stateless.compaction import StatelessCompaction
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    calls = 0
+    per_call_usages = [
+        RequestUsage(
+            input_tokens=100,
+            cache_read_tokens=10,
+            output_tokens=20,
+            details={"reasoning_tokens": 5},
+        ),
+        RequestUsage(
+            input_tokens=150,
+            cache_read_tokens=25,
+            output_tokens=30,
+            details={"reasoning_tokens": 7},
+        ),
+    ]
+
+    orig_after = StatelessCompaction.after_model_request
+
+    async def _inject_usage(
+        self: StatelessCompaction,
+        ctx: Any,
+        *,
+        request_context: Any,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        idx = min(calls - 1, len(per_call_usages) - 1)
+        patched = ModelResponse(
+            parts=response.parts,
+            usage=per_call_usages[idx],
+            model_name=response.model_name,
+            timestamp=response.timestamp,
+            finish_reason=response.finish_reason,
+        )
+        return await orig_after(
+            self, ctx, request_context=request_context, response=patched
+        )
+
+    async def _respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        nonlocal calls
+        del messages, info
+        calls += 1
+        if calls == 1:
+            yield _python_delta("def broken(:\n    pass")
+        else:
+            yield _python_delta("robo.finish(status='success', summary='repaired')")
+
+    monkeypatch.setattr(StatelessCompaction, "after_model_request", _inject_usage)
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+
+    assert result.stop_reason == "finish"
+    assert calls == 2
+    turn1 = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn1["usage"] == {
+        "input_tokens": 250,
+        "cached_input_tokens": 35,
+        "output_tokens": 50,
+        "reasoning_output_tokens": 12,
+    }
+
+
+def test_stateless_api_wall_timeout_handles_clock_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-08: expired wall asyncio.timeout classifies as wall_budget_exhausted even if remaining_wall_s() > 0."""
+    import time
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def _slow_collect(self: ObservationCollector) -> Any:
+        del self
+        time.sleep(0.4)
+        raise AssertionError("should have timed out")
+
+    # Always return a tiny positive remaining_wall_s to simulate asyncio clock-resolution drift.
+    monkeypatch.setattr(RetryBudget, "remaining_wall_s", lambda self: 0.05)
+
+    async def _unreachable(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ObservationCollector, "collect", _slow_collect)
+        result = ApiAgentLoop(
+            model=FunctionModel(stream_function=_unreachable),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+            no_images=True,
+            timeout_s=10.0,
+        ).solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+        )
+
+    assert result.stop_reason == "wall_budget_exhausted"

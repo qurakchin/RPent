@@ -310,6 +310,13 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._terminal_stop_info: dict[str, Any] | None = None
         self._native_finish_result: dict[str, Any] | None = None
         self._last_model_response: ModelResponse | None = None
+        self._turn_usage: dict[str, int] = {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_output_tokens": 0,
+        }
+        self._turn_usage_recorded = False
         self._in_node_retry = False
         self._policy_tools.set_cell_callback(self._on_cell_record)
 
@@ -363,17 +370,49 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Return the number of Python cells recorded in history so far."""
         return len(self._history.records)
 
-    def _set_turn_clock(self) -> None:
-        now = time.monotonic()
-        self._turn_started = now
+    def _reset_turn_usage(self) -> None:
+        self._turn_usage = {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_output_tokens": 0,
+        }
+        self._turn_usage_recorded = False
+
+    def _accumulate_response_usage(self, response: ModelResponse) -> None:
+        resp_usage = getattr(response, "usage", None)
+        if resp_usage is None:
+            return
+        resp_details = getattr(resp_usage, "details", None)
+        self._turn_usage["input_tokens"] += int(
+            getattr(resp_usage, "input_tokens", 0) or 0
+        )
+        self._turn_usage["cached_input_tokens"] += int(
+            getattr(resp_usage, "cache_read_tokens", 0) or 0
+        )
+        self._turn_usage["output_tokens"] += int(
+            getattr(resp_usage, "output_tokens", 0) or 0
+        )
+        self._turn_usage["reasoning_output_tokens"] += int(
+            resp_details.get("reasoning_tokens") or 0
+            if isinstance(resp_details, Mapping)
+            else 0
+        )
+        self._turn_usage_recorded = True
+
+    def _set_turn_deadline(self) -> None:
         turn_timeout_s = (
             self._retry_budget.turn_timeout_s
             if self._retry_budget is not None
             else None
         )
         self._turn_deadline = (
-            now + turn_timeout_s if turn_timeout_s is not None else None
+            time.monotonic() + turn_timeout_s if turn_timeout_s is not None else None
         )
+
+    def _set_turn_clock(self) -> None:
+        self._turn_started = time.monotonic()
+        self._set_turn_deadline()
 
     def _effective_retry_budget(self) -> RetryBudget | None:
         if self._retry_budget is None:
@@ -741,6 +780,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         # Fallback path when before_model_request is invoked directly without wrap_node_run.
         self._turn += 1
         self._set_turn_clock()
+        self._reset_turn_usage()
         self._repair_attempts = 0
         self._in_repair = False
         self._repair_exhausted_msg = None
@@ -773,6 +813,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Record the latest model response for finish_reason checks on End results."""
         del ctx, request_context
         self._last_model_response = response
+        self._accumulate_response_usage(response)
         return response
 
     async def wrap_model_request(
@@ -1096,7 +1137,9 @@ class StatelessCompaction(AbstractCapability[Any]):
                 return End(FinalResult(output="Tool call limit reached"))
 
             self._turn += 1
-            self._set_turn_clock()
+            self._turn_started = time.monotonic()
+            self._turn_deadline = None
+            self._reset_turn_usage()
             self._repair_attempts = 0
             self._in_repair = False
             self._repair_exhausted_msg = None
@@ -1114,14 +1157,14 @@ class StatelessCompaction(AbstractCapability[Any]):
                         return await self._terminate_wall_budget_timeout(
                             phase="observation", cancel_active=False
                         )
+                    obs_wall_cm = asyncio.timeout(remaining_wall)
                     try:
-                        snapshot = await asyncio.wait_for(
-                            asyncio.to_thread(self._observation_collector.collect),
-                            timeout=remaining_wall,
-                        )
+                        async with obs_wall_cm:
+                            snapshot = await asyncio.to_thread(
+                                self._observation_collector.collect
+                            )
                     except (asyncio.TimeoutError, TimeoutError):
-                        rem = self._retry_budget.remaining_wall_s()
-                        if rem is None or rem > 0.0:
+                        if not obs_wall_cm.expired():
                             raise
                         return await self._terminate_wall_budget_timeout(
                             phase="observation", cancel_active=True
@@ -1230,6 +1273,7 @@ class StatelessCompaction(AbstractCapability[Any]):
             self._turn_request_text = prompt_text
             self._prepared_turn_messages = messages
             self._turn_base_messages = messages
+            self._set_turn_deadline()
 
         try:
             if isinstance(node, ModelRequestNode):
@@ -1246,14 +1290,12 @@ class StatelessCompaction(AbstractCapability[Any]):
                         return await self._terminate_wall_budget_timeout(
                             phase="tool execution", cancel_active=False
                         )
+                    tool_wall_cm = asyncio.timeout(remaining_wall)
                     try:
-                        result = await asyncio.wait_for(
-                            handler(node),
-                            timeout=remaining_wall,
-                        )
+                        async with tool_wall_cm:
+                            result = await handler(node)
                     except (asyncio.TimeoutError, TimeoutError):
-                        rem = self._retry_budget.remaining_wall_s()
-                        if rem is None or rem > 0.0:
+                        if not tool_wall_cm.expired():
                             raise
                         return await self._terminate_wall_budget_timeout(
                             phase="tool execution", cancel_active=True
@@ -1398,20 +1440,23 @@ class StatelessCompaction(AbstractCapability[Any]):
                     return self._terminate_repair_exhausted(
                         exhausted_msg, elapsed_s=elapsed_s
                     )
-            resp_usage = getattr(self._last_model_response, "usage", None)
-            resp_details = getattr(resp_usage, "details", None)
-            turn_usage = {
-                "input_tokens": int(getattr(resp_usage, "input_tokens", 0) or 0),
-                "cached_input_tokens": int(
-                    getattr(resp_usage, "cache_read_tokens", 0) or 0
-                ),
-                "output_tokens": int(getattr(resp_usage, "output_tokens", 0) or 0),
-                "reasoning_output_tokens": int(
-                    resp_details.get("reasoning_tokens") or 0
-                    if isinstance(resp_details, Mapping)
-                    else 0
-                ),
-            }
+            if self._turn_usage_recorded:
+                turn_usage = dict(self._turn_usage)
+            else:
+                resp_usage = getattr(self._last_model_response, "usage", None)
+                resp_details = getattr(resp_usage, "details", None)
+                turn_usage = {
+                    "input_tokens": int(getattr(resp_usage, "input_tokens", 0) or 0),
+                    "cached_input_tokens": int(
+                        getattr(resp_usage, "cache_read_tokens", 0) or 0
+                    ),
+                    "output_tokens": int(getattr(resp_usage, "output_tokens", 0) or 0),
+                    "reasoning_output_tokens": int(
+                        resp_details.get("reasoning_tokens") or 0
+                        if isinstance(resp_details, Mapping)
+                        else 0
+                    ),
+                }
             turn_payload: dict[str, Any] = {
                 "turn": self._turn,
                 "request_text": self._turn_request_text,
@@ -1432,7 +1477,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                     "finished": last_record.finished,
                     "namespace_reset": bool(last_record.namespace_reset),
                     "interrupted": last_record.stop_reason == "interrupted",
-                    "timed_out": last_record.stop_reason == "timeout",
+                    "timed_out": last_record.stop_reason == "timed_out",
                 }
             if host_error:
                 assert last_record is not None

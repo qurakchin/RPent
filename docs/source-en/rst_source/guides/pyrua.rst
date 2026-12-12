@@ -139,7 +139,7 @@ Key differences from ``--policy-mode code``:
 - **Structured history rebuild and token budget:** Each turn rebuilds a fresh
   prompt from the task instructions, prior Python cells with structured
   tool-call summaries, and the latest observation—without raw
-  ``stdout``/``stderr`` logs or repeated historical images. If the prompt
+  ``stdout``/``stderr`` logs or historical images. If the prompt
   exceeds ``--context-window``, older entries are compacted and dropped; if it
   still exceeds the budget, the run stops with a ``token_window_exceeded``
   error (see *Prompt Structure and Token Budget* below).
@@ -226,7 +226,7 @@ see :ref:`planner-api-model-settings`.
    - ``stateless/submissions/turn_NNNN.{py,json}``: submitted Python source,
      arguments, and acceptance receipt for each turn.
    - ``stateless/turn_NNNN.json``: per-turn rendered prompt, submission
-     attempts, execution summary, and (for ``codex``) per-turn token usage.
+     attempts, execution summary, and per-turn token usage.
    - ``stateless/report.json``: final run report including the stop reason and
      cumulative token usage.
 

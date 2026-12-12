@@ -751,6 +751,7 @@ class _StatelessRecorder(_Recorder):
     _turn_messages: list[str] = field(default_factory=list)
     _reasoning_deltas: dict[str, list[str]] = field(default_factory=dict)
     requests: int = 0
+    tool_calls_getter: Callable[[], int] | None = None
 
     def begin_turn(self) -> None:
         """Reset per-turn accumulated usage and current attempt buffers."""
@@ -859,9 +860,8 @@ class _StatelessRecorder(_Recorder):
                 else ()
             ).strip()
             text = (
-                _extract_text(
-                    get_field(unwrapped, "summary") or get_field(unwrapped, "content")
-                )
+                _extract_text(get_field(unwrapped, "summary"))
+                or _extract_text(get_field(unwrapped, "content"))
                 or delta_text
             )
             if text:
@@ -899,16 +899,20 @@ class _StatelessRecorder(_Recorder):
             UsageEvent(
                 inp=self.usage["total_input_tokens"],
                 out=self.usage["total_output_tokens"],
-                tool_calls=self.tool_calls,
+                tool_calls=(
+                    self.tool_calls_getter()
+                    if self.tool_calls_getter is not None
+                    else self.tool_calls
+                ),
             )
         )
         return True
 
 
-def _is_completed_rpent_python_call(
+def _is_matching_rpent_python_call(
     item: Any, *, expected_args: Mapping[str, Any] | None = None
 ) -> bool:
-    """Return True only for a completed, error-free ``rpent`` ``python`` MCP call."""
+    """Return True for an ``rpent`` ``python`` MCP call whose arguments match."""
     unwrapped = unwrap(item)
     if str(get_field(unwrapped, "type", "")) != "mcpToolCall":
         return False
@@ -920,10 +924,6 @@ def _is_completed_rpent_python_call(
     elif not raw_tool.startswith("mcp__rpent__"):
         return False
     if strip_mcp_prefix(raw_tool) != "python":
-        return False
-    if _status(unwrapped) != "completed":
-        return False
-    if get_field(unwrapped, "error") not in (None, ""):
         return False
     if expected_args is not None:
         raw_args = get_field(unwrapped, "arguments")
@@ -937,6 +937,18 @@ def _is_completed_rpent_python_call(
         if not isinstance(raw_args, Mapping) or dict(raw_args) != dict(expected_args):
             return False
     return True
+
+
+def _is_completed_rpent_python_call(
+    item: Any, *, expected_args: Mapping[str, Any] | None = None
+) -> bool:
+    """Return True only for a completed, error-free ``rpent`` ``python`` MCP call."""
+    if not _is_matching_rpent_python_call(item, expected_args=expected_args):
+        return False
+    unwrapped = unwrap(item)
+    if _status(unwrapped) != "completed":
+        return False
+    return get_field(unwrapped, "error") in (None, "")
 
 
 async def _cancel_and_reap(task: asyncio.Task[Any], grace_s: float) -> bool:
@@ -1690,18 +1702,32 @@ async def _execute_ephemeral_turn(
                     await _interrupt_post_accept()
             elif method == "item/completed":
                 completed_item = get_field(payload, "item")
-                if (
-                    not accepted_confirmed
-                    and gate.accepted_code is not None
-                    and _is_completed_rpent_python_call(
+                if not accepted_confirmed and gate.accepted_code is not None:
+                    if _is_completed_rpent_python_call(
                         completed_item,
                         expected_args=gate.accepted_args,
-                    )
-                ):
-                    item_id = get_field(unwrap(completed_item), "id")
-                    if gate.accepted_tool_call_id is None and item_id not in (None, ""):
-                        gate.set_accepted_tool_call_id(str(item_id))
-                    await _confirm_accepted()
+                    ):
+                        item_id = get_field(unwrap(completed_item), "id")
+                        if gate.accepted_tool_call_id is None and item_id not in (
+                            None,
+                            "",
+                        ):
+                            gate.set_accepted_tool_call_id(str(item_id))
+                        await _confirm_accepted()
+                    elif _is_matching_rpent_python_call(
+                        completed_item,
+                        expected_args=gate.accepted_args,
+                    ):
+                        unwrapped_item = unwrap(completed_item)
+                        item_status = _status(unwrapped_item)
+                        item_error = get_field(unwrapped_item, "error")
+                        stream_error = (
+                            "Codex rpent python MCP call failed "
+                            f"(status={item_status!r}, error={item_error!r})"
+                        )
+                        stream_error_payload = payload
+                        needs_reset = True
+                        await _interrupt_once()
             elif method in {"error", "fatal"}:
                 will_retry = bool(get_field(payload, "will_retry", False))
                 summary = json.dumps(
@@ -1947,6 +1973,15 @@ async def _execute_ephemeral_turn(
             turn_id=turn_id,
         )
 
+    if has_accepted and not accepted_confirmed:
+        raise _CodexTurnError(
+            "Codex accepted code lacked confirmed terminal state",
+            non_retryable=True,
+            cleanup_incomplete=cleanup_incomplete,
+            thread_id=thread_id,
+            turn_id=turn_id,
+        )
+
     return _TurnOutcome(
         needs_reset=needs_reset,
         cleanup_incomplete=cleanup_incomplete,
@@ -2040,31 +2075,34 @@ async def run_stateless_codex(
     async def _reset_runtime(*, fail_closed_reset: bool = True) -> None:
         nonlocal codex, server, config, cleanup_incomplete
         codex_close_failed = False
+        server_stop_failed = False
         if codex is not None:
-            if not await _close_codex(codex):
+            codex_handle = codex
+            codex = None
+            if not await _close_codex(codex_handle):
                 cleanup_incomplete = True
                 codex_close_failed = True
-                if fail_closed_reset:
-                    raise _CodexTurnError(
-                        "Codex runtime failed to close cleanly during runtime reset",
-                        non_retryable=True,
-                        cleanup_incomplete=True,
-                    )
-            else:
-                codex = None
         if server is not None:
-            if not await _stop_mcp_server(server):
-                cleanup_incomplete = True
-                if fail_closed_reset:
-                    raise _CodexTurnError(
-                        "Codex MCP server failed to stop cleanly during runtime reset",
-                        non_retryable=True,
-                        cleanup_incomplete=True,
-                    )
-                return
+            server_handle = server
             server = None
-        if not codex_close_failed:
+            if not await _stop_mcp_server(server_handle):
+                cleanup_incomplete = True
+                server_stop_failed = True
+        if not codex_close_failed and not server_stop_failed:
             config = None
+        if fail_closed_reset:
+            if codex_close_failed:
+                raise _CodexTurnError(
+                    "Codex runtime failed to close cleanly during runtime reset",
+                    non_retryable=True,
+                    cleanup_incomplete=True,
+                )
+            if server_stop_failed:
+                raise _CodexTurnError(
+                    "Codex MCP server failed to stop cleanly during runtime reset",
+                    non_retryable=True,
+                    cleanup_incomplete=True,
+                )
 
     try:
         policy_tools = (
@@ -2090,8 +2128,13 @@ async def run_stateless_codex(
 
         gate = _TurnSubmissionGate(artifacts=stateless_artifacts)
         submission_toolkit = _SubmissionMcpToolkit(gate)
-        recorder = _StatelessRecorder(dashboard_events=dashboard_events)
         history = HistoryStore()
+        recorder = _StatelessRecorder(
+            dashboard_events=dashboard_events,
+            tool_calls_getter=lambda: sum(
+                len(record.calls) for record in history.records
+            ),
+        )
         collector = ObservationCollector(
             toolkit,
             no_images=no_images,
@@ -2130,6 +2173,7 @@ async def run_stateless_codex(
 
         def _cancel_on_loop() -> None:
             nonlocal process_interrupted
+            input_queue_stop.set()
             if merged_stop_event is not None and not merged_stop_event.is_set():
                 merged_stop_event.set()
             if active_task is not None and not active_task.done():
@@ -2167,7 +2211,7 @@ async def run_stateless_codex(
         if input_queue is not None and not merged_stop_event.is_set():
 
             def _watch_input_queue() -> None:
-                while not input_queue_stop.is_set() and not merged_stop_event.is_set():
+                while not input_queue_stop.is_set():
                     try:
                         item = input_queue.get(timeout=0.05)
                     except queue.Empty:
@@ -2488,19 +2532,25 @@ async def run_stateless_codex(
                             include_error=True,
                         )
                         break
-                    collect_coro: Any = asyncio.to_thread(collector.collect)
-                    if remaining_wall is not None:
-                        collect_coro = asyncio.wait_for(
-                            collect_coro, timeout=remaining_wall
-                        )
+                    obs_wall_cm = (
+                        asyncio.timeout(remaining_wall)
+                        if remaining_wall is not None
+                        else None
+                    )
+
+                    async def _collect_observation() -> Any:
+                        if obs_wall_cm is None:
+                            return await asyncio.to_thread(collector.collect)
+                        async with obs_wall_cm:
+                            return await asyncio.to_thread(collector.collect)
+
                     try:
                         snapshot = await _run_cancellable(
-                            collect_coro,
+                            _collect_observation(),
                             on_cancel=_cancel_active_policy_tools,
                         )
                     except TimeoutError:
-                        rem = budget.remaining_wall_s()
-                        if budget.wall_timeout_s is None or rem is None or rem > 0.0:
+                        if obs_wall_cm is None or not obs_wall_cm.expired():
                             raise
                         await _cancel_active_policy_tools()
                         stop_reason = "wall_budget_exhausted"
@@ -2781,23 +2831,25 @@ async def run_stateless_codex(
                             )
                             break
                         policy_tools.begin_turn(turn)
-                        cell_coro: Any = asyncio.to_thread(_run_cell)
-                        if remaining_wall is not None:
-                            cell_coro = asyncio.wait_for(
-                                cell_coro, timeout=remaining_wall
-                            )
+                        cell_wall_cm = (
+                            asyncio.timeout(remaining_wall)
+                            if remaining_wall is not None
+                            else None
+                        )
+
+                        async def _execute_cell() -> ToolResult:
+                            if cell_wall_cm is None:
+                                return await asyncio.to_thread(_run_cell)
+                            async with cell_wall_cm:
+                                return await asyncio.to_thread(_run_cell)
+
                         try:
                             cell_result = await _run_cancellable(
-                                cell_coro,
+                                _execute_cell(),
                                 on_cancel=_cancel_cell_execution,
                             )
                         except TimeoutError:
-                            rem = budget.remaining_wall_s()
-                            if (
-                                budget.wall_timeout_s is None
-                                or rem is None
-                                or rem > 0.0
-                            ):
+                            if cell_wall_cm is None or not cell_wall_cm.expired():
                                 raise
                             await _cancel_cell_execution()
                             stop_reason = "wall_budget_exhausted"

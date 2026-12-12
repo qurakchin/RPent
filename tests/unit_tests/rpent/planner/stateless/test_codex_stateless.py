@@ -5592,3 +5592,288 @@ async def test_codex_stateless_input_queue_interrupt_command_cancels_run(
         await trigger
 
     assert result.stop_reason == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_usage_event_reports_primitive_call_count(
+    tmp_path: Path,
+) -> None:
+    """R8-03: UsageEvent.tool_calls reflects executed robo.* primitive count, matching stats['tool_calls']."""
+    from rpent.dashboard.events import UsageEvent
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    fake_session = policy_tools._session
+    assert fake_session is not None
+    orig_execute = fake_session.execute
+
+    def _multi_move_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
+        count = code.count("robo.move_arm()")
+        if count > 1:
+            for _ in range(count - 1):
+                policy_tools._dispatch("move_arm", {})
+        return orig_execute(code, timeout_s=timeout_s)
+
+    fake_session.execute = _multi_move_execute  # type: ignore[method-assign]
+    usage_events: list[UsageEvent] = []
+
+    class _RecordingSink(NullDashboardEventSink):
+        def emit(self, event: Any) -> None:
+            if isinstance(event, UsageEvent):
+                usage_events.append(event)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del inputs, turn_opts
+        if turn_num == 1:
+            code = "robo.move_arm()\nrobo.move_arm()\nrobo.move_arm()"
+        else:
+            code = "robo.finish(status='success', summary='done')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _token_usage_event(inp=40 * turn_num, out=10 * turn_num)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+        output_dir=tmp_path,
+        dashboard_events=_RecordingSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "finish"
+    assert result.stats["tool_calls"] == 4
+    assert len(usage_events) >= 2
+    assert usage_events[0].tool_calls == 0
+    assert usage_events[1].tool_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_failed_mcp_item_completed_blocks_cell_execution(
+    tmp_path: Path,
+) -> None:
+    """PAR-01: a failed rpent/python item/completed must abort and never execute the accepted cell."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.move_arm()"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield {
+                "method": "item/completed",
+                "payload": {
+                    "item": {
+                        "type": "mcpToolCall",
+                        "server": "rpent",
+                        "tool": "python",
+                        "status": "failed",
+                        "error": "MCP transport error",
+                        "arguments": {"code": code},
+                    }
+                },
+            }
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "planner_error"
+    assert result.stats["cells_executed"] == 0
+    assert "failed" in (result.error or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_unconfirmed_accept_at_turn_completed_blocks_execution(
+    tmp_path: Path,
+) -> None:
+    """PAR-01: turn/completed without a confirmed item/completed must not execute accepted code."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.move_arm()"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "planner_error"
+    assert result.stats["cells_executed"] == 0
+    assert "lacked confirmed terminal state" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_reset_runtime_stops_server_and_avoids_double_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-09: failed _close_codex() still stops MCP server and is not retried a second time in finally."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    close_calls = 0
+    stop_calls = 0
+
+    def handle_transient(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def fail_stream() -> AsyncIterator[dict[str, Any]]:
+            raise TransportClosedError("transient disconnect")
+            yield {}  # pragma: no cover
+
+        return _ScriptedTurn(fail_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_transient)
+
+    async def _fail_close(codex: Any, *, timeout_s: float = 5.0) -> bool:
+        nonlocal close_calls
+        del codex, timeout_s
+        close_calls += 1
+        return False
+
+    orig_stop = codex_driver._stop_mcp_server
+
+    async def _count_stop(server: Any, *, timeout_s: float = 5.0) -> bool:
+        nonlocal stop_calls
+        stop_calls += 1
+        return await orig_stop(server, timeout_s=timeout_s)
+
+    monkeypatch.setattr(codex_driver, "_close_codex", _fail_close)
+    monkeypatch.setattr(codex_driver, "_stop_mcp_server", _count_stop)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(max_retries=2),
+    )
+
+    assert result.stop_reason == "planner_error"
+    assert close_calls == 1
+    assert stop_calls == 1
+
+
+def test_codex_stateless_reasoning_empty_summary_falls_back_to_content() -> None:
+    """PAR-10: truthy summary with empty text falls back to content in _StatelessRecorder."""
+    from rpent.dashboard.events import TranscriptEvent
+
+    events: list[Any] = []
+
+    class _RecordingSink(NullDashboardEventSink):
+        def emit(self, event: Any) -> None:
+            events.append(event)
+
+    recorder = codex_driver._StatelessRecorder(dashboard_events=_RecordingSink())
+    rendered = recorder._render_item(
+        {
+            "type": "reasoning",
+            "id": "r1",
+            "summary": [{"text": ""}],
+            "content": [{"text": "fallback reasoning content"}],
+        }
+    )
+
+    assert "fallback reasoning content" in rendered
+    thinking_events = [e for e in events if isinstance(e, TranscriptEvent)]
+    assert len(thinking_events) == 1
+    assert thinking_events[0].payload["text"] == "fallback reasoning content"
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_wall_timeout_handles_clock_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-08: expired wall asyncio.timeout classifies as wall_budget_exhausted even if remaining_wall_s() > 0."""
+    import time
+
+    from rpent.planner.stateless.observation import ObservationCollector
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def _slow_collect(self: ObservationCollector) -> Any:
+        del self
+        time.sleep(0.4)
+        raise AssertionError("should have timed out")
+
+    monkeypatch.setattr(ObservationCollector, "collect", _slow_collect)
+    monkeypatch.setattr(RetryBudget, "remaining_wall_s", lambda self: 0.05)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=RetryBudget(
+            turn_timeout_s=5.0,
+            wall_timeout_s=10.0,
+            started=time.monotonic(),
+            backoffs_s=(0.0,),
+            jitter=False,
+        ),
+    )
+
+    assert result.stop_reason == "wall_budget_exhausted"

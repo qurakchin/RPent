@@ -36,7 +36,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - RPent tool-call budget for the whole task. In ``code`` and ``stateless`` modes, each Python cell counts as one call (robot tool calls inside a cell are separately capped by ``--code-max-calls``). Follow-up messages and interrupts do not reset it; see :ref:`planner-limits`.
    * - ``--policy-mode``
      - ``tools``
-     - ``tools`` (direct tool calls), ``code`` (persistent Python cells in a stateful LLM conversation), or ``stateless`` (PyRUA: one Python cell per turn with persistent Python variables while LLM context is rebuilt from structured history each turn; ``api`` and ``codex`` only). ``code`` and ``stateless`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`pyrua` for setup and supported planners.
+     - ``tools`` (direct tool calls), ``code`` (persistent Python cells in a stateful LLM conversation), or ``stateless`` (Stateless PyRUA: one Python cell per turn with persistent Python variables while LLM context is rebuilt from structured history each turn; ``api`` and ``codex`` only). ``code`` and ``stateless`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`pyrua` for setup and supported planners.
    * - ``--no-am``
      - ``false``
      - Skip the action model and expose the tools that work without it. Requires ``--policy-mode code`` or ``--policy-mode stateless`` (errors if passed alone). See :doc:`pyrua` for supported robots and simulators.
