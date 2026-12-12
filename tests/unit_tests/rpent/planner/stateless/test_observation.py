@@ -73,11 +73,6 @@ class _FakeState:
         raise AssertionError("ObservationCollector must not mutate state")
 
 
-class _GetOnlyEmptyState:
-    def get(self, idx: int) -> Any:
-        raise LookupError(f"no step {idx}")
-
-
 def test_collect_when_toolkit_state_raises_or_is_missing() -> None:
     snap_err = ObservationCollector(
         _RaisingToolkit()  # type: ignore[arg-type]
@@ -101,13 +96,6 @@ def test_collect_when_no_record_available() -> None:
     assert snap_empty.summary == "No observation steps recorded yet."
     assert snap_empty.images == ()
     assert snap_empty.step_idx is None
-
-    snap_lookup = ObservationCollector(
-        _StubToolkit(_GetOnlyEmptyState())  # type: ignore[arg-type]
-    ).collect()
-    assert snap_lookup.summary == "No observation steps recorded yet."
-    assert snap_lookup.images == ()
-    assert snap_lookup.step_idx is None
 
 
 def test_collect_record_with_images_and_readonly_behavior() -> None:

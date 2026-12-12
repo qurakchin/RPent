@@ -368,6 +368,7 @@ def build_planner(
 ) -> Planner:
     """Build a planner for the given backend, resolving credentials from env vars."""
     if stateless and planner_type not in ("api", "codex"):
+        # Dashboard task args never pass through validate_policy_options.
         raise ValueError(
             "--policy-mode stateless is only supported for api and codex "
             f"planners, got {planner_type!r}"

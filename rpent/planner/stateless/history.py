@@ -45,8 +45,6 @@ class CellRecord:
     timed_out: bool = False
     namespace_reset: bool = False
     last_tool_result: dict[str, Any] | None = None
-    observation_summary: str = ""
-    assistant_note: str = ""
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -116,8 +114,6 @@ def _render_cell_full(record: CellRecord) -> str:
             default=str,
         )
         parts.append(f"**last_tool_result:** `{_truncate(compact, _MAX_RESULT_CHARS)}`")
-    if record.assistant_note.strip():
-        parts.append(f"**note:** {record.assistant_note.strip()}")
     return "\n".join(parts)
 
 

@@ -71,6 +71,11 @@ class StatelessCodePolicyTools(CodePolicyTools):
         self._on_cell_record = on_cell_record
 
     @property
+    def timeout_s(self) -> float:
+        """Return the wall-clock limit applied to each Python cell."""
+        return self._timeout_s
+
+    @property
     def turn(self) -> int:
         """Return the current stateless turn index."""
         return self._turn

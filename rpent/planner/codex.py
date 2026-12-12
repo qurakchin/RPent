@@ -222,7 +222,6 @@ class CodexPlanner(Planner):
             no_images=self._no_images,
             output_path=self._output_path,
             trace_root=trace_root,
-            finalize_trace=False,
         )
 
     async def _solve(

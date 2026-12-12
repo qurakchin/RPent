@@ -383,6 +383,9 @@ def test_stateless_no_code_retry_records_notes_and_stops_when_exhausted(
     assert "thinking without code #1" in seen_texts[1]
     assert "### Turn 3 — Assistant Note" in seen_texts[3]
     assert "thinking without code #3" in seen_texts[3]
+    # Each rebuilt request still carries the no-code instruction.
+    for text in seen_texts[1:]:
+        assert "No Python cell was executed" in text
 
 
 def test_stateless_rejects_non_stateless_toolkit(tmp_path: Path) -> None:

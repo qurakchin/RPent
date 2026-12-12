@@ -108,7 +108,7 @@ class ObservationCollector:
                 step_idx=None,
             )
 
-        record = self._latest_record(state)
+        record = state.latest_record()
         if record is None:
             return ObservationSnapshot(
                 summary="No observation steps recorded yet.",
@@ -155,14 +155,3 @@ class ObservationCollector:
             images=tuple(images),
             step_idx=record.step_idx,
         )
-
-    @staticmethod
-    def _latest_record(state: Any) -> Any | None:
-        if hasattr(state, "latest_record"):
-            return state.latest_record()
-        if hasattr(state, "get"):
-            try:
-                return state.get(-1)
-            except LookupError:
-                return None
-        return None

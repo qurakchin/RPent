@@ -33,7 +33,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.result import FinalResult
 from pydantic_graph import End
 
-from rpent.planner.stateless.history import CellRecord, HistoryStore
+from rpent.planner.stateless.history import HistoryStore
 from rpent.planner.stateless.observation import ObservationCollector
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 
@@ -92,8 +92,8 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._history = history if history is not None else HistoryStore()
         self._turn = 0
         self._no_code_retries = 0
-        self._last_observation_summary = ""
-        self._policy_tools.set_cell_callback(self._on_cell_record)
+        self._pending_nudge = ""
+        self._policy_tools.set_cell_callback(self._history.append_cell)
 
     @property
     def history(self) -> HistoryStore:
@@ -109,12 +109,6 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Detach the cell-record callback from the underlying policy toolkit."""
         self._policy_tools.set_cell_callback(None)
 
-    def _on_cell_record(self, record: CellRecord) -> None:
-        """Attach the latest observation summary and persist a cell record."""
-        if not record.observation_summary:
-            record.observation_summary = self._last_observation_summary
-        self._history.append_cell(record)
-
     async def before_model_request(
         self,
         ctx: RunContext[Any],
@@ -125,7 +119,6 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._turn += 1
         self._policy_tools.begin_turn(self._turn)
         snapshot = self._observation_collector.collect()
-        self._last_observation_summary = snapshot.summary
 
         prompt_text = self._history.render_history_first_prompt(
             task_prompt=self._task_prompt,
@@ -134,6 +127,11 @@ class StatelessCompaction(AbstractCapability[Any]):
             context_window=self._context_window,
             image_count=len(snapshot.images),
         )
+        if self._pending_nudge:
+            # This request replaces every message, including the retry node that
+            # carried the nudge, so the instruction rides on the rebuilt prompt.
+            prompt_text = f"{prompt_text}\n\n{self._pending_nudge}"
+            self._pending_nudge = ""
         user_parts: list[Any] = [prompt_text]
         for img in snapshot.images:
             user_parts.append(
@@ -177,6 +175,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                 self._history.append_note(self._turn, text)
             if self._no_code_retries < self._max_no_code_retries:
                 self._no_code_retries += 1
+                self._pending_nudge = _NO_CODE_RETRY_PROMPT
                 return ModelRequestNode(
                     request=ModelRequest(
                         parts=[UserPromptPart(content=_NO_CODE_RETRY_PROMPT)]

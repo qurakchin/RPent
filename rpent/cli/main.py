@@ -191,19 +191,21 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--no-am",
         action="store_true",
-        help="Disable action-model services and tools with --policy-mode code.",
+        help="Disable action-model services and tools with --policy-mode code "
+        "or stateless.",
     )
     ap.add_argument(
         "--code-timeout-s",
         type=float,
         default=120.0,
-        help="Wall-clock limit for each Python cell in code policy mode.",
+        help="Wall-clock limit for each Python cell in code or stateless policy mode.",
     )
     ap.add_argument(
         "--code-max-calls",
         type=int,
         default=100,
-        help="Maximum robot tool calls per Python cell in code policy mode.",
+        help="Maximum robot tool calls per Python cell in code or stateless "
+        "policy mode.",
     )
     ap.add_argument(
         "--model",
@@ -234,7 +236,8 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--context-window",
         type=int,
         default=None,
-        help="Context window override in tokens (api planner only). "
+        help="Context window override in tokens (api planner, or codex with "
+        "--policy-mode stateless). "
         "Use when the model registry is missing or inaccurate for your endpoint.",
     )
     ap.add_argument(
@@ -249,7 +252,8 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--no-images",
         action="store_true",
-        help="Omit images from API planner requests. With --policy-mode code, "
+        help="Omit images from API planner requests. With --policy-mode code "
+        "or stateless, "
         "omit tool images from Python cell replies for every supported planner. "
         "Use for text-only models. The API planner's read_image then "
         "returns the image name with a notice.",

@@ -51,7 +51,6 @@ def test_render_single_cell_with_outputs_error_and_bulky_result_stripping() -> N
                 "image": "base64-payload",
                 "nested": {"images": ["a", "b"], "value": 3},
             },
-            assistant_note="Checking joint state first.",
         )
     )
 
@@ -72,7 +71,6 @@ def test_render_single_cell_with_outputs_error_and_bulky_result_stripping() -> N
     assert "base64-payload" not in rendered
     assert '"images"' not in rendered
     assert '"value": 3' in rendered
-    assert "**note:** Checking joint state first." in rendered
     assert "Attached images: 2 current camera view(s)." in rendered
 
 

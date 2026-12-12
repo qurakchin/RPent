@@ -585,11 +585,145 @@ async def test_codex_stateless_no_code_notes_and_retry_limit(
         max_no_code_retries=2,
     )
 
-    # max_no_code_retries=2 -> stops on the 3rd consecutive no-code turn.
-    assert result.stop_reason == "completed"
+    # max_no_code_retries=2 -> stops on the 3rd consecutive no-code turn, with a
+    # terminal reason that a successful finish never uses.
+    assert result.stop_reason == "no_code_budget"
     assert result.finish_result is None
     assert len(seen_prompts) == 3
     assert "### Turn 1 — Assistant Note" in seen_prompts[1]
     assert "planning step 1 without python" in seen_prompts[1]
     assert "### Turn 2 — Assistant Note" in seen_prompts[2]
     assert "planning step 2 without python" in seen_prompts[2]
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_rejects_bare_toolkit(tmp_path: Path) -> None:
+    """A toolkit that is not already a StatelessCodePolicyTools is rejected."""
+    robot = _FakeRobotToolkit(state=_FakeEnvState(include_image=False))
+
+    with pytest.raises(TypeError, match="StatelessCodePolicyTools"):
+        await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=robot,
+            max_turns=1,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            no_images=True,
+        )
+
+    assert _FakeMcpServer.instances == []
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_stream_drop_after_cell_continues_next_turn(
+    tmp_path: Path,
+) -> None:
+    """A stream that dies after the cell ran ends the turn, not the run."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del inputs, turn_opts
+        if turn_num == 1:
+
+            async def dropped_stream() -> AsyncIterator[dict[str, Any]]:
+                policy_tools.execute_tool("python", {"code": "robo.observe()"})
+                yield _mcp_python_completed_event("robo.observe()")
+                raise TransportClosedError("transport dropped after the cell")
+                yield {}  # pragma: no cover
+
+            return _ScriptedTurn(dropped_stream)
+
+        code = "robo.finish(status='success', summary='done')"
+
+        async def finish_stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(finish_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=5,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.error is None
+    assert result.finish_result is not None
+    assert result.stats["turns_used"] == 2
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_installs_tool_budget(tmp_path: Path) -> None:
+    """--max-turns bounds RPent tool calls in codex stateless runs too."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='done')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=1,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+    )
+
+    assert result.stop_reason == "completed"
+    assert policy_tools.tool_calls_used == 1
+    assert policy_tools.tool_limit_reached is True
+
+
+def test_disabled_host_skills_override_survives_symlink_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A self-referential skill directory terminates the host skill scan."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    skills = tmp_path / "project" / ".agents" / "skills" / "alpha"
+    skills.mkdir(parents=True)
+    (skills / "SKILL.md").write_text("---\nname: alpha\n---\n", encoding="utf-8")
+    (skills / "loop").symlink_to(skills, target_is_directory=True)
+
+    cfg = build_stateless_codex_config(
+        mcp_url="http://127.0.0.1:9999/mcp/",
+        base_url=None,
+        api_key=None,
+        cwd=str(tmp_path / "project"),
+    )
+
+    override = next(
+        item for item in cfg.config_overrides if item.startswith("skills.config=")
+    )
+    assert "alpha" in override
+    assert "enabled = false" in override

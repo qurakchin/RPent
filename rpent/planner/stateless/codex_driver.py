@@ -36,7 +36,6 @@ from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 from rpent.planner.utils.agent_runtime import AgentArtifacts, write_jsonl
 from rpent.planner.utils.http_mcp_server import HttpMcpServer
 from rpent.planner.utils.sdk import get_field, int_field, jsonable, unwrap
-from rpent.session.codex_capture import finalize_codex_capture
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger
 
@@ -89,14 +88,27 @@ def _disabled_host_skills_override(cwd: str) -> str | None:
         Path(cwd) / ".agents" / "skills",
     )
     seen: set[Path] = set()
+    visited: set[Path] = set()
     for root in roots:
         try:
             if not root.is_dir():
                 continue
-            for dirpath, _, filenames in os.walk(root, followlinks=True):
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+                current = Path(dirpath).resolve()
+                if current in visited:
+                    dirnames[:] = []
+                    continue
+                visited.add(current)
+                # Symlinked skill trees can point back at an ancestor; descend
+                # into each real directory once.
+                dirnames[:] = [
+                    name
+                    for name in dirnames
+                    if (current / name).resolve() not in visited
+                ]
                 if "SKILL.md" not in filenames:
                     continue
-                resolved = (Path(dirpath) / "SKILL.md").resolve()
+                resolved = (current / "SKILL.md").resolve()
                 if resolved.is_file():
                     seen.add(resolved)
         except OSError:
@@ -316,9 +328,7 @@ async def run_stateless_codex(
     no_images: bool = False,
     output_path: Path | None = None,
     trace_root: Path | None = None,
-    code_timeout_s: float = _DEFAULT_CODE_TIMEOUT_S,
     max_no_code_retries: int = _DEFAULT_MAX_NO_CODE_RETRIES,
-    finalize_trace: bool = True,
 ) -> PlannerResult:
     """Run a stateless multi-turn Codex loop mounting ``StatelessCodePolicyTools``.
 
@@ -326,18 +336,12 @@ async def run_stateless_codex(
     history-first prompt, starts an ephemeral Codex thread, and interrupts the
     turn as soon as the single ``python`` MCP tool call completes.
     """
-    owns_policy_tools = not isinstance(toolkit, StatelessCodePolicyTools)
-    policy_tools: StatelessCodePolicyTools = (
-        toolkit
-        if isinstance(toolkit, StatelessCodePolicyTools)
-        else StatelessCodePolicyTools(
-            toolkit,
-            output_dir=Path(output_dir),
-            timeout_s=code_timeout_s,
-            include_images=not no_images,
+    if not isinstance(toolkit, StatelessCodePolicyTools):
+        raise TypeError(
+            "run_stateless_codex requires a StatelessCodePolicyTools toolkit"
         )
-    )
-    effective_code_timeout = float(getattr(policy_tools, "_timeout_s", code_timeout_s))
+    policy_tools = toolkit
+    toolkit.set_tool_budget(max_turns)
     artifacts = AgentArtifacts(
         "codex_stateless",
         output_path,
@@ -355,10 +359,6 @@ async def run_stateless_codex(
     stop_reason: str | None = None
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
-    try:
-        capture_state = policy_tools.state
-    except RuntimeError:
-        capture_state = None
 
     policy_tools.set_cell_callback(history.append_cell)
     try:
@@ -370,7 +370,7 @@ async def run_stateless_codex(
             cwd=cwd or str(Path(output_dir)),
             sandbox=sandbox,
             trace_root=trace_root,
-            code_timeout_s=effective_code_timeout,
+            code_timeout_s=policy_tools.timeout_s,
         )
         with (
             artifacts.output_path.open("w") as output_file,
@@ -439,12 +439,25 @@ async def run_stateless_codex(
                         await _close_codex(codex)
                         codex = None
                         if policy_tools.finish_result is not None:
+                            logger.warning(
+                                "Codex stateless turn %d ended after finish (%s)",
+                                turn,
+                                exc,
+                            )
                             stop_reason = "completed"
                             break
-                        if (
-                            policy_tools.cells_in_turn == 0
-                            and _is_transient_error(exc)
-                            and attempt < len(_RETRY_BACKOFFS_S)
+                        if policy_tools.cells_in_turn > 0:
+                            # The cell already ran, so this turn is complete;
+                            # the next turn re-observes and carries its history.
+                            logger.warning(
+                                "Codex stateless turn %d stream ended after the "
+                                "cell (%s); continuing with the next turn",
+                                turn,
+                                exc,
+                            )
+                            break
+                        if _is_transient_error(exc) and attempt < len(
+                            _RETRY_BACKOFFS_S
                         ):
                             backoff = _RETRY_BACKOFFS_S[attempt]
                             logger.warning(
@@ -474,7 +487,7 @@ async def run_stateless_codex(
                     history.append_note(turn, note)
                     no_code_retries += 1
                     if no_code_retries > max_no_code_retries:
-                        stop_reason = "completed"
+                        stop_reason = "no_code_budget"
                         break
                 else:
                     no_code_retries = 0
@@ -487,25 +500,13 @@ async def run_stateless_codex(
     finally:
         await _close_codex(codex)
         policy_tools.set_cell_callback(None)
-        if owns_policy_tools:
-            policy_tools.close()
         with contextlib.suppress(Exception):
             await asyncio.to_thread(server.stop)
-        capture_stats = (
-            finalize_codex_capture(capture_state, trace_root)
-            if finalize_trace and trace_root is not None and capture_state is not None
-            else None
-        )
 
     last_message_path = artifacts.sidecar(".last")
     if recorder.final_response is not None:
         last_message_path.write_text(recorder.final_response)
     stats: dict[str, Any] = {**recorder.stats(), "turns_used": turns_used}
-    if capture_stats is not None:
-        stats["codex_trace"] = {
-            "sdk_version": openai_codex.__version__,
-            **capture_stats,
-        }
     return artifacts.result(
         finish_result=policy_tools.finish_result,
         final_response=recorder.final_response,
