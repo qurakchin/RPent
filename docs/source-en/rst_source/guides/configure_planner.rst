@@ -100,7 +100,9 @@ For long conversations, the ``api`` planner (Pydantic AI) automatically compacts
 context once usage reaches 80% of the context window. By default, it detects the
 model's context length and falls back to 200K tokens when that length is
 unavailable; pass ``--context-window`` with an integer token count if your
-endpoint has a different limit.
+endpoint has a different limit. ``--context-window`` also applies to ``codex``
+with ``--policy-mode stateless``, where it bounds the prompt rebuilt for each
+turn (see :ref:`pyrua-stateless`).
 
 If the model supports only text, add ``--no-images``. The planner must then rely
 on textual state, which may reduce task performance.
@@ -400,7 +402,7 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - ``--max-tokens``
      - ``api`` only: token limit per response, default ``8192``.
    * - ``--context-window``
-     - ``api`` only: context window limit in tokens used to trigger compaction (at 80%). Defaults to the model's context length, or 200K tokens when unavailable; other planners reject this flag.
+     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable; stateless uses it as the budget for each turn's rebuilt prompt. Other planners reject this flag.
    * - ``--reasoning-effort``
      - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. API defaults to ``high``; others to ``none``.
 

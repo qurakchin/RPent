@@ -21,6 +21,9 @@ you need those features.
 Tool images are returned in cell replies by default; pass ``--no-images`` to
 omit them. See the :doc:`CLI reference <cli>` for all options.
 
+``--policy-mode stateless`` is a turn-by-turn variant of PyRUA for the ``api``
+and ``codex`` planners; see :ref:`pyrua-stateless`.
+
 .. _pyrua-sandbox:
 
 Set Up the Sandbox
@@ -98,6 +101,43 @@ The ``code_policy/`` directory contains the Python execution records.
       result = robo.move_to(xyz=[pos[0], pos[1], pos[2] + 0.08])
       if result.get("terminated"):
           robo.finish(status="success", summary="Task completed.")
+
+.. _pyrua-stateless:
+
+Stateless Mode
+--------------
+
+``--policy-mode stateless`` advances PyRUA one turn at a time. Each turn RPent
+rebuilds one prompt from the task, the recorded history of earlier Python
+cells, and the current observation; the planner then submits at most one
+Python cell. The conversation itself is not carried from turn to turn, so the
+prompt stays a bounded size on long tasks.
+
+Stateless Mode supports the ``api`` and ``codex`` planners only, and cannot be
+combined with ``--explore`` or ``--tui``. The :ref:`sandbox <pyrua-sandbox>`,
+``--no-am``, ``--code-timeout-s``, ``--code-max-calls``, and ``--no-images``
+work as in ``code`` mode.
+
+The Python namespace still persists across turns: variables, helper functions,
+and imports remain available in the next turn. Only a cell that times out,
+crashes, or is cancelled resets the namespace. Such a reset is recorded in the
+history the planner reads, so it can tell that its earlier variables are gone.
+Physical actions that already happened are never rolled back—check the robot
+state before continuing.
+
+With ``codex``, pass ``--context-window`` to keep each rebuilt prompt inside a
+token budget; RPent compacts the oldest history entries first.
+
+.. code-block:: bash
+
+   rpent --robot libero --libero-type pro \
+     --suite libero_object_swap --task 2 --seed 0 \
+     --planner codex --reasoning-effort low \
+     --policy-mode stateless --output-dir ./runs/pyrua-stateless
+
+A stateless ``codex`` run also writes ``codex_stateless_task_*.out`` in the
+output directory, with ``.out.stream.jsonl`` and ``.out.last`` sidecars; cell
+code and results stay under ``code_policy/`` as in :ref:`pyrua-run-records`.
 
 .. _pyrua-no-am:
 
