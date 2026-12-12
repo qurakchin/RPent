@@ -139,10 +139,11 @@ long latest entry can exceed the budget. Without this flag, ``api`` uses the
 model's context length, or 200K tokens when it is unavailable, and ``codex``
 sends the full history on every turn and logs a warning.
 
+A planner that keeps replying without submitting a Python cell ends the run
+after four consecutive such turns, with the stop reason ``no_code_budget``.
+
 A stateless ``codex`` turn runs in an ephemeral thread with host skills,
 memories, and web search disabled and only RPent's ``python`` tool exposed.
-A run that keeps replying without submitting a cell ends after four
-consecutive such turns, and its stop reason is ``no_code_budget``.
 
 Because of that restriction, a robot whose motion or ``finish`` waits for an
 operator answer cannot run under a stateless ``codex`` planner: the operator
@@ -223,10 +224,12 @@ Troubleshoot a Run
 - **A cell times out or exceeds its call limit.** Check ``code_policy/cell_*.json``.
   The defaults are 120 seconds, including tool calls, and 100 robot calls
   per cell. Set ``--code-timeout-s`` or ``--code-max-calls`` to adjust them.
-- **A stateless run ends without finishing.** Check the transcript's stop
-  reason: ``no_code_budget`` means the planner kept replying without submitting
-  a Python cell. A second ``python`` call within one turn is rejected, so put
-  the whole turn's actions in a single cell.
+- **A stateless run ends without finishing.** With ``--record-trajectory``, read
+  ``stop_reason`` in ``trajectories/<task_id>/task.json``; on LIBERO the same
+  reason is ``termination_reason`` in ``result.json``. ``no_code_budget`` means
+  the planner kept replying without submitting a Python cell. A second
+  ``python`` call within one turn is rejected, so put the whole turn's actions
+  in a single cell.
 
 If a cell times out or is cancelled, RPent stops the Python process,
 clears its variables, and waits for active robot calls to end. Completed
