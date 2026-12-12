@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -164,6 +165,28 @@ class _FakeCodeSession:
         return None
 
 
+class _StoppableCodeSession(_FakeCodeSession):
+    """A session that honours the real contract of an interrupted CodeSession."""
+
+    def __init__(
+        self,
+        policy_tools: StatelessCodePolicyTools,
+        state: _FakeEnvState,
+    ) -> None:
+        super().__init__(policy_tools, state)
+        self.stopped = True
+        self.resumed = 0
+
+    def execute(self, code: str, *, timeout_s: float) -> dict[str, Any]:
+        if self.stopped:
+            raise RuntimeError("Code session was interrupted; resume it first")
+        return super().execute(code, timeout_s=timeout_s)
+
+    def resume(self) -> None:
+        self.stopped = False
+        self.resumed += 1
+
+
 def _make_stateless_toolkit(
     tmp_path: Path, *, include_image: bool = True
 ) -> tuple[StatelessCodePolicyTools, _FakeEnvState]:
@@ -177,6 +200,23 @@ def _make_stateless_toolkit(
     fake_session = _FakeCodeSession(policy_tools, state)
     policy_tools._session = fake_session  # type: ignore[assignment]
     return policy_tools, state
+
+
+def _make_stopped_toolkit(
+    tmp_path: Path,
+) -> tuple[StatelessCodePolicyTools, _StoppableCodeSession]:
+    """Build a toolkit in the state an external robot stop leaves behind."""
+    state = _FakeEnvState(include_image=False)
+    robot = _FakeRobotToolkit(state=state)
+    policy_tools = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        include_images=False,
+    )
+    session = _StoppableCodeSession(policy_tools, state)
+    policy_tools._session = session  # type: ignore[assignment]
+    policy_tools._stop = "external"
+    return policy_tools, session
 
 
 def _make_operator_toolkit(tmp_path: Path) -> StatelessCodePolicyTools:
@@ -618,6 +658,8 @@ async def test_codex_stateless_no_code_notes_and_retry_limit(
     # max_no_code_retries=2 -> stops on the 3rd consecutive no-code turn, with a
     # terminal reason that a successful finish never uses.
     assert result.stop_reason == "no_code_budget"
+    # A budget stop must be distinguishable from a successful run downstream.
+    assert result.stop_info == {"reason": "no_code_budget", "category": "budget"}
     assert result.finish_result is None
     assert len(seen_prompts) == 3
     assert "### Turn 1 — Assistant Note" in seen_prompts[1]
@@ -867,3 +909,173 @@ def test_disabled_host_skills_override_survives_symlink_cycle(
     )
     assert "alpha" in override
     assert "enabled = false" in override
+
+
+def test_codex_stateless_turn_error_after_cell_continues_next_turn(
+    tmp_path: Path,
+) -> None:
+    """A turn that failed after its cell ran is complete; the run keeps going."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del inputs, turn_opts
+        if turn_num == 1:
+            code = "x = 1"
+
+            async def failed_stream() -> AsyncIterator[dict[str, Any]]:
+                policy_tools.execute_tool("python", {"code": code})
+                yield _mcp_python_completed_event(code)
+                yield {
+                    "method": "turn/completed",
+                    "payload": {
+                        "turn": {
+                            "status": "failed",
+                            "error": {"message": "turn failed after the cell"},
+                        }
+                    },
+                }
+
+            return _ScriptedTurn(failed_stream)
+
+        code = "robo.finish(status='success', summary='done')"
+
+        async def finish_stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(finish_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.error is None
+    assert result.finish_result is not None
+    assert result.stats["turns_used"] == 2
+
+
+def test_codex_stateless_resumes_an_external_stop_before_each_turn(
+    tmp_path: Path,
+) -> None:
+    """An external robot stop must not wedge every later stateless turn."""
+    policy_tools, session = _make_stopped_toolkit(tmp_path)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='done')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert session.resumed == 1
+    assert result.stop_reason == "completed"
+    assert result.error is None
+    assert result.finish_result is not None
+
+
+class _WarningRecorder(logging.Handler):
+    """Collect warning messages emitted on one logger."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_warns_once_without_context_window(
+    tmp_path: Path,
+) -> None:
+    """The unbounded-prompt warning is logged once, not once per turn."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del inputs, turn_opts
+        if turn_num == 1:
+            code = "robo.observe()"
+
+            async def observe_stream() -> AsyncIterator[dict[str, Any]]:
+                policy_tools.execute_tool("python", {"code": code})
+                yield _mcp_python_completed_event(code)
+                yield _turn_completed_event("interrupted")
+
+            return _ScriptedTurn(observe_stream)
+
+        code = "robo.finish(status='success', summary='done')"
+
+        async def finish_stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(finish_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    recorder = _WarningRecorder()
+    codex_driver.logger.addHandler(recorder)
+    try:
+        result = await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=4,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            no_images=True,
+        )
+    finally:
+        codex_driver.logger.removeHandler(recorder)
+
+    assert result.stop_reason == "completed"
+    assert result.stats["turns_used"] == 2
+    warnings = [
+        message for message in recorder.messages if "--context-window" in message
+    ]
+    assert len(warnings) == 1

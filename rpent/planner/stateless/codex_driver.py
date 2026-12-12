@@ -372,6 +372,12 @@ async def run_stateless_codex(
     deadline = loop.time() + timeout_s
 
     policy_tools.set_cell_callback(history.append_cell)
+    if context_window is None:
+        # Warn once, outside the turn loop: every turn would repeat it.
+        logger.warning(
+            "Codex stateless runs without --context-window send the full "
+            "history on every turn; pass --context-window to bound the prompt"
+        )
     try:
         mcp_url = await asyncio.to_thread(server.start)
         config = build_stateless_codex_config(
@@ -393,6 +399,10 @@ async def run_stateless_codex(
                     error = f"Codex stateless timed out after {timeout_s}s"
                     break
                 turns_used = turn
+                # An external robot stop is sticky until a caller resumes it;
+                # the api loop resumes at every run start, and a stateless turn
+                # boundary is the only place this driver can do the same.
+                policy_tools.resume_calls()
                 policy_tools.begin_turn(turn)
                 snapshot = collector.collect()
                 prompt_text = history.render_history_first_prompt(
@@ -490,9 +500,18 @@ async def run_stateless_codex(
                     stop_reason = "completed"
                     break
                 if turn_error is not None:
-                    stop_reason = "planner_error"
-                    error = turn_error
-                    break
+                    if policy_tools.cells_in_turn == 0:
+                        stop_reason = "planner_error"
+                        error = turn_error
+                        break
+                    # The cell already ran, so this turn is complete; the next
+                    # turn re-observes and carries its history.
+                    logger.warning(
+                        "Codex stateless turn %d reported an error after the "
+                        "cell (%s); continuing with the next turn",
+                        turn,
+                        turn_error,
+                    )
                 if policy_tools.cells_in_turn == 0:
                     note = recorder.turn_assistant_text or "(no python cell executed)"
                     history.append_note(turn, note)
@@ -518,6 +537,11 @@ async def run_stateless_codex(
     if recorder.final_response is not None:
         last_message_path.write_text(recorder.final_response)
     stats: dict[str, Any] = {**recorder.stats(), "turns_used": turns_used}
+    stop_info = (
+        {"reason": "no_code_budget", "category": "budget"}
+        if stop_reason == "no_code_budget"
+        else None
+    )
     return artifacts.result(
         finish_result=policy_tools.finish_result,
         final_response=recorder.final_response,
@@ -525,4 +549,5 @@ async def run_stateless_codex(
         stop_reason=stop_reason,
         error=error,
         last_message_path=last_message_path,
+        stop_info=stop_info,
     )

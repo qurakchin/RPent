@@ -335,6 +335,8 @@ class ApiAgentLoop(Planner):
             and session.stop_reason == "model_output"
         ):
             session.stop_reason = "no_code_budget"
+            # Without evidence, a budget stop is indistinguishable from success.
+            session.stop_info = {"reason": "no_code_budget", "category": "budget"}
         return PlannerResult(
             finish_result=finish_result,
             messages=adapter.messages,

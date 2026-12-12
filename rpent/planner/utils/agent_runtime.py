@@ -87,6 +87,7 @@ class AgentArtifacts:
         error: str | None,
         stop_reason: str | None = None,
         cleanup_complete: bool | None = None,
+        stop_info: dict[str, Any] | None = None,
         **extra_paths: Path,
     ) -> PlannerResult:
         """Build a result with backend statistics and companion artifact paths.
@@ -98,6 +99,8 @@ class AgentArtifacts:
             error: Execution or backend error, when present.
             stop_reason: Explicit termination cause, including a planner deadline.
             cleanup_complete: Known cleanup outcome, when reported by the backend.
+            stop_info: Termination evidence for a stop that is not a planner
+                error, so callers can tell it apart from a successful run.
             **extra_paths: Backend-specific artifact names and paths.
 
         Returns:
@@ -106,8 +109,7 @@ class AgentArtifacts:
         text = self.output_path.read_text(errors="replace")
         logger.info("%s output: %s", self.backend, self.output_path)
         logger.info("%s raw stream: %s", self.backend, self.raw_stream_path)
-        stop_info = None
-        if stop_reason == "planner_error":
+        if stop_info is None and stop_reason == "planner_error":
             stop_info = {
                 "reason": stop_reason,
                 "category": "error",

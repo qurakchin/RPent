@@ -39,7 +39,10 @@ def reject_stateless_codex_operator_tools(toolkit: Toolkit) -> None:
     A stateless Codex turn exposes only the ``python`` MCP tool, and operator
     requests are deliberately absent from ``robo`` inside a cell. A robot that
     registers them gates motion or ``finish`` on an operator answer, so such a
-    run could never complete; fail before it starts instead.
+    run could never complete. The refusal happens while the planner policy is
+    assembled, which is after the robot services start and before any turn
+    runs; the ``api`` planner reaches the same tools as top-level calls and
+    keeps their results in the turn history instead.
 
     Args:
         toolkit: The policy toolkit the stateless Codex driver would mount.
