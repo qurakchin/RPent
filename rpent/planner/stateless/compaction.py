@@ -24,6 +24,7 @@ from pydantic_ai import (
     CallToolsNode,
     ModelRequestNode,
     ModelSettings,
+    RetryPromptPart,
     RunContext,
     TextPart,
     ToolCallPart,
@@ -137,12 +138,13 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._policy_tools.set_cell_callback(None)
 
     def _record_tool_calls(self, node: CallToolsNode, result: ModelRequestNode) -> None:
-        """Keep top-level tool calls and their results in the rebuilt history.
+        """Keep top-level tool calls and their outcomes in the rebuilt history.
 
         Every request is rebuilt from ``HistoryStore`` alone, so a call made
         outside a Python cell would otherwise vanish: the planner would never
         see the answer it asked for. Python cells are already recorded through
-        the cell callback and are skipped here.
+        the cell callback and are skipped here, while a call the SDK rejected
+        ran no tool at all and is kept with the reason it was refused.
         """
         calls = {
             part.tool_call_id: part
@@ -150,15 +152,30 @@ class StatelessCompaction(AbstractCapability[Any]):
             if isinstance(part, ToolCallPart)
         }
         for part in result.request.parts:
+            call = calls.get(part.tool_call_id)
+            arguments = json.dumps(
+                call.args_as_dict() if call is not None else {},
+                ensure_ascii=False,
+                default=str,
+            )
+            if isinstance(part, RetryPromptPart):
+                self._history.append_tool_call(
+                    ToolCallRecord(
+                        turn=self._turn,
+                        tool_name=part.tool_name or "(unknown tool)",
+                        arguments=arguments,
+                        result=_render_tool_content(part.content),
+                        rejected=True,
+                    )
+                )
+                continue
             if not isinstance(part, ToolReturnPart) or part.tool_name == _PYTHON_TOOL:
                 continue
-            call = calls.get(part.tool_call_id)
-            arguments = call.args_as_dict() if call is not None else {}
             self._history.append_tool_call(
                 ToolCallRecord(
                     turn=self._turn,
                     tool_name=part.tool_name,
-                    arguments=json.dumps(arguments, ensure_ascii=False, default=str),
+                    arguments=arguments,
                     result=_render_tool_content(part.content),
                 )
             )
@@ -171,6 +188,10 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Replace message history with a fresh history-first stateless prompt."""
         del ctx
         self._turn += 1
+        # An external robot stop is sticky until a caller resumes it. The api
+        # loop resumes at every run start, and a stateless episode is a single
+        # run, so each rebuilt request is the only other boundary.
+        self._policy_tools.resume_calls()
         self._policy_tools.begin_turn(self._turn)
         snapshot = self._observation_collector.collect()
 

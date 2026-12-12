@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -1079,3 +1080,111 @@ async def test_codex_stateless_warns_once_without_context_window(
         message for message in recorder.messages if "--context-window" in message
     ]
     assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_failed_cancellation_keeps_the_planner_result(
+    tmp_path: Path,
+) -> None:
+    """A robot cancellation that failed ends the run with evidence, not a raise."""
+    policy_tools, _ = _make_stopped_toolkit(tmp_path)
+    policy_tools._cancel_error = RuntimeError("robot refused to stop")
+
+    _ScriptedCodex.turn_handler = staticmethod(
+        lambda turn_num, inputs, turn_opts: pytest.fail("no turn may start")
+    )
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+    )
+
+    assert result.stop_reason == "planner_error"
+    assert result.error is not None
+    assert "Robot cancellation failed" in result.error
+    assert result.stats["turns_used"] == 1
+    assert _ScriptedCodex.instances == []
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_resume_drain_cannot_outlast_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A robot call the drain still waits for cannot hang the run past its deadline."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def blocked_resume() -> None:
+        time.sleep(1.0)
+
+    monkeypatch.setattr(policy_tools, "resume_calls", blocked_resume)
+    _ScriptedCodex.turn_handler = staticmethod(
+        lambda turn_num, inputs, turn_opts: pytest.fail("no turn may start")
+    )
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+        timeout_s=0.2,
+    )
+
+    assert result.stop_reason == "timeout"
+    assert result.error is not None
+    assert "timed out" in result.error
+    # The run reports its deadline instead of waiting out the blocked drain.
+    assert result.stats["elapsed_s"] < 0.8
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_finish_survives_a_deadline_while_draining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn that finished before its stream stalled is not a run timeout."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    monkeypatch.setattr(codex_driver, "_INTERRUPT_TIMEOUT_S", 0.01)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='done')"
+
+        async def stalled_stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _mcp_python_completed_event(code)
+            await asyncio.sleep(5)
+            yield _turn_completed_event("interrupted")  # pragma: no cover
+
+        return _ScriptedTurn(stalled_stream, interrupt_delay_s=5.0)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+        timeout_s=0.3,
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.error is None
+    assert result.finish_result is not None

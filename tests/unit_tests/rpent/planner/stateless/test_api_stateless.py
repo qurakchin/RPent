@@ -214,6 +214,61 @@ def _local_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
 
 
+class _StoppableCodeSession(_FakeCodeSession):
+    """A session that honours the real contract of an interrupted CodeSession."""
+
+    def __init__(
+        self,
+        policy_tools: StatelessCodePolicyTools,
+        state: _FakeEnvState,
+    ) -> None:
+        super().__init__(policy_tools, state)
+        self.stopped = False
+        self.resumed = 0
+
+    def execute(self, code: str, *, timeout_s: float) -> dict[str, Any]:
+        if self.stopped:
+            raise RuntimeError("Code session was interrupted; resume it first")
+        return super().execute(code, timeout_s=timeout_s)
+
+    def cancel(self) -> None:
+        self.stopped = True
+
+    def resume(self) -> None:
+        self.stopped = False
+        self.resumed += 1
+
+
+class _InterruptingRobotToolkit(_FakeRobotToolkit):
+    """A robot whose first observation reports an external stop."""
+
+    def __init__(self, state: _FakeEnvState) -> None:
+        super().__init__(state=state)
+        self.interrupts = 0
+
+    def observe(self) -> ToolResult:
+        self.interrupts += 1
+        if self.interrupts == 1:
+            return ToolResult(data={"interrupted": True})
+        return super().observe()
+
+
+def _make_interrupted_toolkit(
+    tmp_path: Path,
+) -> tuple[StatelessCodePolicyTools, _StoppableCodeSession]:
+    """Build a toolkit whose first cell leaves the state of an external stop."""
+    state = _FakeEnvState(include_image=False)
+    robot = _InterruptingRobotToolkit(state)
+    policy_tools = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        include_images=False,
+    )
+    session = _StoppableCodeSession(policy_tools, state)
+    policy_tools._session = session  # type: ignore[assignment]
+    return policy_tools, session
+
+
 def _python_delta(code: str) -> dict[int, DeltaToolCall]:
     return {0: DeltaToolCall(name="python", json_args=json.dumps({"code": code}))}
 
@@ -556,3 +611,84 @@ def test_stateless_records_top_level_tool_calls_in_rebuilt_history(
     assert "### Turn 1 — Tool Call `request_operator_verdict`" in turn2
     assert '"reason": "scene restored"' in turn2
     assert '"verdict": "success"' in turn2
+
+
+def test_stateless_records_rejected_tool_calls_in_rebuilt_history(
+    tmp_path: Path,
+) -> None:
+    """A call the SDK refused must reach the next turn with its reason."""
+    policy_tools, _, fake_session = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    seen_texts: list[str] = []
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del info
+        text, _ = _extract_user_text_and_images(messages[0])
+        seen_texts.append(text)
+        if len(seen_texts) == 1:
+            yield {0: DeltaToolCall(name="python", json_args=json.dumps({"code": 5}))}
+        else:
+            yield _python_delta("robo.finish(status='success', summary='done')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=6,
+    )
+
+    assert result.finish_result is not None
+    # The rejected call never reached the Python session.
+    assert fake_session.executed_code == [
+        "robo.finish(status='success', summary='done')"
+    ]
+    assert len(seen_texts) == 2
+    turn2 = seen_texts[1]
+    assert "### Turn 1 — Tool Call `python`" in turn2
+    assert "**rejected:**" in turn2
+    assert "Invalid arguments for python" in turn2
+    assert '"code": 5' in turn2
+
+
+def test_stateless_resumes_an_external_stop_before_each_turn(tmp_path: Path) -> None:
+    """An external robot stop must not wedge every later stateless turn."""
+    policy_tools, session = _make_interrupted_toolkit(tmp_path)
+    seen_texts: list[str] = []
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del info
+        text, _ = _extract_user_text_and_images(messages[0])
+        seen_texts.append(text)
+        if len(seen_texts) == 1:
+            yield _python_delta("robo.observe()")
+        else:
+            yield _python_delta("robo.finish(status='success', summary='done')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=6,
+    )
+
+    assert session.resumed == 1
+    assert result.error is None
+    assert result.finish_result is not None
+    assert len(session.executed_code) == 2

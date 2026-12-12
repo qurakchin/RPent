@@ -402,7 +402,22 @@ async def run_stateless_codex(
                 # An external robot stop is sticky until a caller resumes it;
                 # the api loop resumes at every run start, and a stateless turn
                 # boundary is the only place this driver can do the same.
-                policy_tools.resume_calls()
+                # Draining waits for robot calls the abandoned turn may still
+                # hold, so it runs off this loop and inside the run deadline;
+                # a failed cancellation must not escape without a result.
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(policy_tools.resume_calls),
+                        timeout=deadline - loop.time(),
+                    )
+                except asyncio.TimeoutError:
+                    stop_reason = "timeout"
+                    error = f"Codex stateless timed out after {timeout_s}s"
+                    break
+                except Exception as exc:
+                    stop_reason = "planner_error"
+                    error = f"{type(exc).__name__}: {exc}"
+                    break
                 policy_tools.begin_turn(turn)
                 snapshot = collector.collect()
                 prompt_text = history.render_history_first_prompt(
@@ -451,10 +466,17 @@ async def run_stateless_codex(
                         )
                         break
                     except asyncio.TimeoutError:
-                        stop_reason = "timeout"
-                        error = f"Codex stateless timed out after {timeout_s}s"
                         await _close_codex(codex)
                         codex = None
+                        if policy_tools.finish_result is not None:
+                            logger.warning(
+                                "Codex stateless turn %d timed out after finish",
+                                turn,
+                            )
+                            stop_reason = "completed"
+                            break
+                        stop_reason = "timeout"
+                        error = f"Codex stateless timed out after {timeout_s}s"
                         break
                     except Exception as exc:
                         await _close_codex(codex)

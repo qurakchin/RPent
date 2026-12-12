@@ -53,13 +53,16 @@ class ToolCallRecord:
 
     A stateless request is rebuilt from history alone, so a call the planner
     made outside a Python cell has to be stored here for the next turn to see
-    both the arguments it sent and the answer it received.
+    both the arguments it sent and the answer it received. A rejected call
+    never reached the tool, so ``rejected`` records why the planner has to
+    send it differently.
     """
 
     turn: int
     tool_name: str
     arguments: str
     result: str
+    rejected: bool = False
 
 
 _Entry = CellRecord | ToolCallRecord | tuple[int, str]
@@ -145,10 +148,11 @@ def _render_cell_compact(record: CellRecord) -> str:
 
 
 def _render_tool_call_full(record: ToolCallRecord) -> str:
+    outcome = "rejected" if record.rejected else "result"
     return (
         f"### Turn {record.turn} — Tool Call `{record.tool_name}`\n"
         f"**arguments:** `{_truncate(record.arguments, _MAX_RESULT_CHARS)}`\n"
-        f"**result:** `{_truncate(record.result, _MAX_RESULT_CHARS)}`"
+        f"**{outcome}:** `{_truncate(record.result, _MAX_RESULT_CHARS)}`"
     )
 
 
