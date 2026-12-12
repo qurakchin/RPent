@@ -551,3 +551,175 @@ def test_validate_policy_options_rejects_flash_code_and_invalid_context_window(
         )
         is None
     )
+
+
+def test_task_config_snapshot_excludes_private_underscore_keys(tmp_path):
+    from pathlib import Path
+
+    from rpent.robots.robot_spec import RunConfig
+    from rpent.session.planner_capture import task_config_snapshot
+
+    run_config = RunConfig(
+        recipe_tag="demo",
+        output_dir=Path(tmp_path),
+        prompt_vars={},
+        task_desc={},
+        use_memory=False,
+    )
+    snapshot = task_config_snapshot(
+        {
+            "planner": "api",
+            "policy_mode": "stateless",
+            "_explicit_cli_args": frozenset({"max_turns"}),
+            "_internal_flag": True,
+        },
+        run_config,
+    )
+    assert snapshot["arguments"] == {"planner": "api", "policy_mode": "stateless"}
+    assert "_explicit_cli_args" not in snapshot["arguments"]
+    assert "_internal_flag" not in snapshot["arguments"]
+
+
+def test_dashboard_task_explicit_cli_args_param_and_base_url_scoping(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    from rpent.cli import policy as cli_policy
+    from rpent.dashboard.events import NullDashboardEventSink
+    from rpent.planner.base import PlannerResult
+    from rpent.robots.prompt_bundle import PromptBundle
+    from rpent.robots.robot_spec import RunConfig
+    from rpent.session import EnvState
+    from rpent.tools import Toolkit
+
+    monkeypatch.setattr(cli_policy, "nono", lambda: "/usr/bin/nono")
+    monkeypatch.setattr(dashboard, "init_output_dir", lambda path, **kwargs: path)
+
+    captured_build = []
+    captured_solve = []
+
+    class _FakePlanner:
+        def solve(self, **kwargs):
+            captured_solve.append(dict(kwargs))
+            return PlannerResult(
+                finish_result={"status": "success", "summary": "done"},
+                stop_reason="finish",
+            )
+
+    def _fake_build_planner(planner_type, **kwargs):
+        captured_build.append({"planner_type": planner_type, **kwargs})
+        return _FakePlanner()
+
+    class _StubToolkit(Toolkit):
+        _capture_observations = False
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(
+                dashboard_events=NullDashboardEventSink(),
+                state=EnvState(root),
+                memory=None,
+            )
+
+    monkeypatch.setattr(dashboard, "build_planner", _fake_build_planner)
+    monkeypatch.setattr(
+        dashboard,
+        "get_toolkit",
+        lambda *args, **kwargs: _StubToolkit(tmp_path / "env"),
+    )
+
+    spec = SimpleNamespace(
+        name="demo_robot",
+        is_real_robot=False,
+        supports_exploration=False,
+        supports_human_interactive_exploration=False,
+        supports_no_am=False,
+        prompts=PromptBundle(
+            system=lambda _: "sys",
+            user=lambda _: "user",
+            code_system=lambda _: "code_sys",
+        ),
+        prepare_prompt_vars=None,
+        finalize_run=None,
+        parse_config=lambda a: RunConfig(
+            recipe_tag="demo",
+            output_dir=Path(a.output_dir),
+            prompt_vars={},
+            task_desc={},
+            use_memory=False,
+        ),
+        init_runtime=lambda *args, **kwargs: ([], {}),
+    )
+    state = SimpleNamespace(
+        task_replacement_requested=False,
+        task_finalization_cancelled=False,
+        session_state="running",
+        operator_verdict=None,
+        operator=None,
+        emit=lambda event: None,
+        bind_toolkit=lambda tk: None,
+        unbind_toolkit=lambda tk: None,
+    )
+
+    # Args does NOT carry _explicit_cli_args; explicit_cli_args is passed explicitly.
+    args = argparse.Namespace(
+        robot_name="demo_robot",
+        planner="api",
+        policy_mode="tools",
+        explore=False,
+        no_am=False,
+        no_images=True,
+        code_timeout_s=120.0,
+        code_max_calls=100,
+        max_turns=50,
+        max_tokens=1024,
+        context_window=None,
+        planner_timeout_s=None,
+        reasoning_effort="low",
+        codex_sandbox=None,
+        claude_code_max_budget_usd=None,
+        base_url="https://api.example.com/v1",
+        model="openai:gpt-5.4",
+        verbose=False,
+        record_trajectory=False,
+        shared_mcp_servers=(),
+    )
+    assert not hasattr(args, "_explicit_cli_args")
+
+    # 1) API planner receives base_url, and explicit_cli_args param is honored.
+    dashboard._run_dashboard_task(
+        args=args,
+        robot_spec=spec,
+        state=state,
+        claimed=SimpleNamespace(
+            number=1,
+            request={"policy_mode": "stateless"},
+            output_dir=tmp_path / "api_stateless",
+        ),
+        shared_runtime_kwargs={},
+        unique_components=set(),
+        session_root=tmp_path,
+        explicit_cli_args=frozenset({"max_turns", "reasoning_effort"}),
+    )
+    assert captured_build[-1]["planner_type"] == "api"
+    assert captured_build[-1]["base_url"] == "https://api.example.com/v1"
+    assert captured_build[-1]["reasoning_effort"] == "low"
+    assert captured_solve[-1]["max_turns"] == 50
+
+    # 2) Switching planner to codex clears base_url to None.
+    dashboard._run_dashboard_task(
+        args=args,
+        robot_spec=spec,
+        state=state,
+        claimed=SimpleNamespace(
+            number=2,
+            request={"planner": "codex", "policy_mode": "stateless"},
+            output_dir=tmp_path / "codex_stateless",
+        ),
+        shared_runtime_kwargs={},
+        unique_components=set(),
+        session_root=tmp_path,
+        explicit_cli_args=frozenset({"max_turns", "reasoning_effort"}),
+    )
+    assert captured_build[-1]["planner_type"] == "codex"
+    assert captured_build[-1]["base_url"] is None

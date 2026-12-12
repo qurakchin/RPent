@@ -586,7 +586,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     args.robot_name = early.robot_name
-    args._explicit_cli_args = _collect_explicit_cli_args(parser, sys.argv[1:])
+    explicit_cli_args = _collect_explicit_cli_args(parser, sys.argv[1:])
     try:
         model_overrides = validate_policy_options(args, robot_spec)
     except ValueError as exc:
@@ -638,22 +638,7 @@ def main() -> int:
             "--base-url applies to the 'api' planner only; "
             f"{args.planner} uses its existing backend configuration instead"
         )
-    if args.context_window is not None:
-        if args.context_window < 1:
-            parser.error("--context-window must be positive")
-        if args.planner != "api" and not (
-            args.planner == "codex" and args.policy_mode == "stateless"
-        ):
-            parser.error(
-                "--context-window is only supported for the 'api' planner or for "
-                "'codex' with --policy-mode stateless; "
-                f"{args.planner} uses its own context configuration instead"
-            )
     if args.planner == "flash":
-        if is_code_policy(args.policy_mode):
-            parser.error(
-                f"--policy-mode {args.policy_mode} cannot be used with --planner flash"
-            )
         if args.explore:
             parser.error("Flash Mode is evaluation-only; remove --explore")
         if args.mcp_config is not None:
@@ -726,7 +711,12 @@ def main() -> int:
     if args.dashboard:
         from rpent.cli.dashboard import run_dashboard_session
 
-        return run_dashboard_session(args, robot_spec, parser=parser)
+        return run_dashboard_session(
+            args,
+            robot_spec,
+            parser=parser,
+            explicit_cli_args=explicit_cli_args,
+        )
 
     from rpent.session.planner_capture import (
         end_planner_task,

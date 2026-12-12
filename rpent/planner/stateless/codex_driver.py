@@ -1181,10 +1181,17 @@ def _is_codex_capacity(exc: Exception) -> bool:
 def _default_turn_timeout_s() -> float:
     raw = os.environ.get("CODEX_TIMEOUT_S")
     if raw:
-        with contextlib.suppress(ValueError):
+        try:
             val = float(raw)
-            if math.isfinite(val) and val > 0:
-                return val
+        except ValueError:
+            val = float("nan")
+        if math.isfinite(val) and val > 0:
+            return val
+        logger.warning(
+            "Ignoring invalid CODEX_TIMEOUT_S=%r; using default %.1fs",
+            raw,
+            DEFAULT_CODEX_TURN_TIMEOUT_S,
+        )
     return DEFAULT_CODEX_TURN_TIMEOUT_S
 
 
@@ -2096,6 +2103,7 @@ async def run_stateless_codex(
                 turn_timeout_s=effective_turn_timeout,
                 wall_timeout_s=wall_timeout,
                 backoffs_s=backoffs,
+                capacity_backoffs_s=backoffs,
             )
         loop = asyncio.get_running_loop()
         active_task: asyncio.Task[Any] | None = None
@@ -2238,27 +2246,35 @@ async def run_stateless_codex(
 
         async def _ensure_runtime() -> Any:
             nonlocal codex, server, config, cleanup_incomplete
-            if server is None:
-                new_server = _LockedMcpServer(HttpMcpServer(submission_toolkit))
-                server = new_server
-                try:
-                    mcp_url = await asyncio.to_thread(new_server.start)
-                except BaseException:
-                    if not await _stop_mcp_server(new_server):
-                        cleanup_incomplete = True
-                    elif server is new_server:
-                        server = None
-                    raise
-                config = build_stateless_codex_config(
-                    mcp_url=mcp_url,
-                    base_url=base_url,
-                    api_key=api_key,
-                    cwd=effective_cwd,
-                    sandbox=sandbox,
-                    trace_root=trace_root,
-                    model=model,
-                    output_dir=output_dir_path,
-                )
+            if server is None or config is None:
+                if server is None:
+                    new_server = _LockedMcpServer(HttpMcpServer(submission_toolkit))
+                    server = new_server
+                    try:
+                        mcp_url = await asyncio.to_thread(new_server.start)
+                        new_config = build_stateless_codex_config(
+                            mcp_url=mcp_url,
+                            base_url=base_url,
+                            api_key=api_key,
+                            cwd=effective_cwd,
+                            sandbox=sandbox,
+                            trace_root=trace_root,
+                            model=model,
+                            output_dir=output_dir_path,
+                        )
+                    except BaseException:
+                        config = None
+                        if not await _stop_mcp_server(new_server):
+                            cleanup_incomplete = True
+                        elif server is new_server:
+                            server = None
+                        raise
+                    config = new_config
+                else:
+                    raise RuntimeError(
+                        "Codex runtime is not initialized cleanly "
+                        "(MCP server active without config)"
+                    )
             if codex is None:
                 codex = openai_codex.AsyncCodex(config)
             return codex
@@ -2350,7 +2366,11 @@ async def run_stateless_codex(
                             else _ensure_runtime()
                         )
                     except TimeoutError:
-                        stop_reason = "wall_budget_exhausted"
+                        stop_reason = (
+                            "wall_budget_exhausted"
+                            if budget.wall_timeout_s is not None
+                            else "planner_error"
+                        )
                         error = (
                             f"wall-clock budget exhausted ({budget.wall_timeout_s:g}s) "
                             "during Codex runtime startup"

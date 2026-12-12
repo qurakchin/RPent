@@ -1307,48 +1307,30 @@ def test_stateless_omit_reasoning_effort_with_extra_body_reasoning_effort_succee
     }
 
     # When omit_reasoning_effort=True, extra_body.reasoning_effort conflicts and raises ValueError.
-    policy_tools2, _, _, _ = _make_stateless_toolkit(
-        tmp_path / "conflict_omit", include_image=False
-    )
-    omit_conflict_planner = ApiAgentLoop(
-        model=FunctionModel(stream_function=respond),
-        dashboard_events=NullDashboardEventSink(),
-        reasoning_effort="high",
-        stateless=True,
-        no_images=True,
-        model_overrides=ModelRequestOverrides(
-            omit_reasoning_effort=True,
-            extra_body={"reasoning_effort": "high"},
-        ),
-    )
     with pytest.raises(ValueError, match="omit_reasoning_effort=true"):
-        omit_conflict_planner.solve(
-            system_prompt=SYSTEM_PROMPT,
-            user_message=TASK_PROMPT,
-            toolkit=policy_tools2,
-            max_turns=3,
+        ApiAgentLoop(
+            model=FunctionModel(stream_function=respond),
+            dashboard_events=NullDashboardEventSink(),
+            reasoning_effort="high",
+            stateless=True,
+            no_images=True,
+            model_overrides=ModelRequestOverrides(
+                omit_reasoning_effort=True,
+                extra_body={"reasoning_effort": "high"},
+            ),
         )
 
     # When extra_body.reasoning_effort differs from reasoning_effort, raises ValueError.
-    policy_tools3, _, _, _ = _make_stateless_toolkit(
-        tmp_path / "conflict_mismatch", include_image=False
-    )
-    mismatch_planner = ApiAgentLoop(
-        model=FunctionModel(stream_function=respond),
-        dashboard_events=NullDashboardEventSink(),
-        reasoning_effort="low",
-        stateless=True,
-        no_images=True,
-        model_overrides=ModelRequestOverrides(
-            extra_body={"reasoning_effort": "high"},
-        ),
-    )
     with pytest.raises(ValueError, match="extra_body.reasoning_effort conflicts"):
-        mismatch_planner.solve(
-            system_prompt=SYSTEM_PROMPT,
-            user_message=TASK_PROMPT,
-            toolkit=policy_tools3,
-            max_turns=3,
+        ApiAgentLoop(
+            model=FunctionModel(stream_function=respond),
+            dashboard_events=NullDashboardEventSink(),
+            reasoning_effort="low",
+            stateless=True,
+            no_images=True,
+            model_overrides=ModelRequestOverrides(
+                extra_body={"reasoning_effort": "high"},
+            ),
         )
 
 
@@ -3761,3 +3743,182 @@ def test_stateless_in_turn_repair_transient_error_fails_fast_before_turn_deadlin
     assert error_attempts
     assert error_attempts[-1].get("exhausted") is True
     assert report["stats"]["retries_used"] == 0
+
+
+def test_stateless_python_host_exception_marks_execution_uncertain(
+    tmp_path: Path,
+) -> None:
+    """R4-01: unexpected host exception in python() sets execution_certain=False and stop_reason='host_error'."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+
+    def _boom(code: str, *, timeout_s: float) -> dict[str, Any]:
+        del code, timeout_s
+        raise RuntimeError("host bridge crashed")
+
+    fake_session.execute = _boom  # type: ignore[method-assign]
+
+    async def _respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.observe()")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert policy_tools.execution_uncertain is True
+    assert result.stop_reason == "host_error"
+    assert result.stop_info is not None
+    assert result.stop_info["execution_certain"] is False
+    assert result.stop_info["allow_new_session"] is False
+
+
+def test_stateless_dashboard_interaction_disables_submit_while_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: API stateless mode constructs PlannerInteractionControl with submit_while_busy=False."""
+    import threading
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    captured_kwargs: list[dict[str, Any]] = []
+    real_control_cls = api_loop_module.PlannerInteractionControl
+
+    def _capture_control(*args: Any, **kwargs: Any) -> Any:
+        captured_kwargs.append(dict(kwargs))
+        return real_control_cls(*args, **kwargs)
+
+    monkeypatch.setattr(api_loop_module, "PlannerInteractionControl", _capture_control)
+
+    class _FakeInteraction:
+        def __init__(self) -> None:
+            self.planner_activity = "idle"
+            self.interaction_version = 0
+            self.task_replacement_requested = False
+            self._changed = threading.Event()
+
+        def set_planner_activity(
+            self, activity: str, *, accepting_input: bool = True
+        ) -> None:
+            del accepting_input
+            self.planner_activity = activity
+            self.interaction_version += 1
+            self._changed.set()
+
+        def seal_interaction(self) -> None:
+            self.planner_activity = "ended"
+            self.interaction_version += 1
+            self._changed.set()
+
+        def wait_for_interaction_change(self, version: int) -> int:
+            while self.interaction_version == version:
+                self._changed.wait(timeout=0.05)
+                self._changed.clear()
+            return self.interaction_version
+
+        def claim_interrupt_request(self) -> bool:
+            return False
+
+        def claim_next_pending_message(self) -> Any:
+            return None
+
+        def mark_message_sent(self, message_id: str) -> None:
+            del message_id
+
+        def mark_message_unsent(self, message_id: str) -> None:
+            del message_id
+
+    async def _respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='done')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+        dashboard_interaction=_FakeInteraction(),  # type: ignore[arg-type]
+    )
+
+    assert result.finish_result is not None
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["submit_while_busy"] is False
+
+
+def test_stateless_emit_usage_reports_primitive_call_count(tmp_path: Path) -> None:
+    """P2-8: UsageEvent.tool_calls reflects cumulative robo.* primitive calls, not python cell count."""
+    from rpent.dashboard.events import UsageEvent
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    usage_events: list[UsageEvent] = []
+
+    class _RecordingSink(NullDashboardEventSink):
+        def emit(self, event: Any) -> None:
+            if isinstance(event, UsageEvent):
+                usage_events.append(event)
+
+    turn = 0
+
+    async def _respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        nonlocal turn
+        del messages, info
+        turn += 1
+        if turn == 1:
+            yield _python_delta("robo.observe()\nrobo.read_pose()\nrobo.read_pose()")
+        else:
+            yield _python_delta("robo.finish(status='success', summary='done')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_respond),
+        dashboard_events=_RecordingSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert result.finish_result is not None
+    assert result.stats["cells_executed"] == 2
+    assert result.stats["tool_calls"] == 4
+    assert usage_events
+    assert usage_events[-1].tool_calls == 4
+
+
+def test_api_agent_loop_init_validates_reasoning_overrides_fail_fast() -> None:
+    """P2-9: ApiAgentLoop.__init__ rejects conflicting extra_body.reasoning_effort immediately."""
+
+    async def _unused(messages: list[Any], info: AgentInfo) -> AsyncIterator[str]:
+        del messages, info
+        yield "unused"
+
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        ApiAgentLoop(
+            model=FunctionModel(stream_function=_unused),
+            dashboard_events=NullDashboardEventSink(),
+            reasoning_effort="low",
+            model_overrides=ModelRequestOverrides(
+                extra_body={"reasoning_effort": "high"}
+            ),
+        )

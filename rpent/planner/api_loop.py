@@ -176,6 +176,7 @@ class ApiAgentLoop(Planner):
     ) -> None:
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
+        validate_reasoning_overrides(reasoning_effort, model_overrides)
         if max_tokens < 1 or not math.isfinite(turn_timeout_s) or turn_timeout_s <= 0:
             raise ValueError("max_tokens and turn_timeout_s must be positive")
         if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
@@ -358,6 +359,7 @@ class ApiAgentLoop(Planner):
             interactive=self.interactive,
             stateless=self.stateless,
             request_limit=request_limit,
+            stateless_compaction=stateless_compaction,
         )
         compaction: AbstractCapability = (
             stateless_compaction
@@ -426,7 +428,7 @@ class ApiAgentLoop(Planner):
                 emit_user=session.emit_user,
                 emit_initial_user=lambda: session.emit_user(user_message),
                 defer_message_ack=True,
-                submit_while_busy=True,
+                submit_while_busy=not self.stateless,
             )
         run_task = asyncio.create_task(
             session.run(_ConversationAgent(agent), user_message)
@@ -1308,6 +1310,7 @@ class _Session(AbstractCapability):
         interactive: bool = False,
         stateless: bool = False,
         request_limit: int | None = None,
+        stateless_compaction: StatelessCompaction | None = None,
     ) -> None:
         self.toolkit = toolkit
         self.conversation_id = conversation_id
@@ -1315,6 +1318,7 @@ class _Session(AbstractCapability):
         self.usage = RunUsage()
         self.interactive = interactive
         self._stateless = stateless
+        self._stateless_compaction = stateless_compaction
         self.diagnostics: list[str] = []
         self.stop_info: dict[str, Any] | None = None
         self.stop_reason = "stopped"
@@ -1521,11 +1525,18 @@ class _Session(AbstractCapability):
     def emit_usage(self, usage: RunUsage | None = None) -> None:
         if usage is None:
             usage = self.usage
+        if self._stateless_compaction is not None:
+            tool_calls = sum(
+                len(record.calls)
+                for record in self._stateless_compaction.history.records
+            )
+        else:
+            tool_calls = self.toolkit.tool_calls
         self.toolkit.dashboard_events.emit(
             UsageEvent(
                 inp=usage.input_tokens,
                 out=usage.output_tokens,
-                tool_calls=self.toolkit.tool_calls,
+                tool_calls=tool_calls,
             )
         )
 

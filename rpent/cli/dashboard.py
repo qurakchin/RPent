@@ -76,6 +76,7 @@ def run_dashboard_session(
     *,
     parser: argparse.ArgumentParser,
     codex_sandbox_explicit: bool | None = None,
+    explicit_cli_args: frozenset[str] | None = None,
 ) -> int:
     """Run one long-lived Dashboard Session with sequential fresh TaskRuns."""
     if robot_spec.resolve_dashboard is None:
@@ -192,6 +193,7 @@ def run_dashboard_session(
             unique_components=unique_components,
             session_root=session_root,
             codex_sandbox_explicit=codex_sandbox_explicit,
+            explicit_cli_args=explicit_cli_args,
         ),
     )
     try:
@@ -218,6 +220,7 @@ def _run_dashboard_task(
     unique_components: set[str],
     session_root: Path,
     codex_sandbox_explicit: bool | None = None,
+    explicit_cli_args: frozenset[str] | None = None,
 ) -> str | None:
     """Execute one fresh Dashboard TaskRun against Session-owned services."""
     human_interactive_run = (
@@ -226,14 +229,18 @@ def _run_dashboard_task(
     task_args = copy.copy(args)
     for name, value in claimed.request.items():
         setattr(task_args, name, value)
-    explicit_cli_args = getattr(args, "_explicit_cli_args", None)
+    effective_explicit_cli_args = (
+        explicit_cli_args
+        if explicit_cli_args is not None
+        else getattr(args, "_explicit_cli_args", None)
+    )
     if task_args.policy_mode == "stateless" and args.policy_mode != "stateless":
         orig_reasoning_default = "high" if args.planner == "api" else "none"
         for key, default_value in STATELESS_MODE_DEFAULTS.items():
             if key in claimed.request:
                 continue
-            if explicit_cli_args is not None:
-                should_apply = key not in explicit_cli_args
+            if effective_explicit_cli_args is not None:
+                should_apply = key not in effective_explicit_cli_args
             elif key == "reasoning_effort":
                 should_apply = getattr(task_args, key, None) == orig_reasoning_default
             else:
@@ -246,8 +253,8 @@ def _run_dashboard_task(
         for key, default_value in STANDARD_MODE_DEFAULTS.items():
             if key in claimed.request:
                 continue
-            if explicit_cli_args is not None:
-                should_apply = key not in explicit_cli_args
+            if effective_explicit_cli_args is not None:
+                should_apply = key not in effective_explicit_cli_args
             else:
                 should_apply = getattr(
                     task_args, key, None
@@ -255,8 +262,10 @@ def _run_dashboard_task(
             if should_apply:
                 setattr(task_args, key, default_value)
         if "reasoning_effort" not in claimed.request:
-            if explicit_cli_args is not None:
-                should_reset_reasoning = "reasoning_effort" not in explicit_cli_args
+            if effective_explicit_cli_args is not None:
+                should_reset_reasoning = (
+                    "reasoning_effort" not in effective_explicit_cli_args
+                )
             else:
                 should_reset_reasoning = (
                     getattr(task_args, "reasoning_effort", None)
@@ -271,8 +280,8 @@ def _run_dashboard_task(
             codex_sandbox_explicit
             if codex_sandbox_explicit is not None
             else (
-                "codex_sandbox" in explicit_cli_args
-                if explicit_cli_args is not None
+                "codex_sandbox" in effective_explicit_cli_args
+                if effective_explicit_cli_args is not None
                 else getattr(args, "codex_sandbox_explicit", None)
             )
         )
@@ -449,7 +458,7 @@ def _run_dashboard_task(
                         output_dir=output_dir,
                         recipe_tag=recipe_tag,
                         robot_name=args.robot_name,
-                        base_url=args.base_url,
+                        base_url=args.base_url if task_args.planner == "api" else None,
                         model=task_args.model,
                         memory_dir=run_config.prompt_vars.get("memory_dir"),
                         use_memory=run_config.use_memory,

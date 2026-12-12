@@ -11,18 +11,20 @@ the default ``tools`` mode can issue multiple calls in one turn, but cannot
 keep Python state or branch on one call's result before issuing the next. For
 the method, see the `PyRUA-Lean paper <https://arxiv.org/abs/2610.01939>`_.
 
-- ``--policy-mode code`` runs persistent Python cells inside a stateful LLM
-  conversation. The CLI, ``--tui``, and :doc:`Dashboard <dashboard>` support
-  it with ``api``, ``claude_code``, ``codex``, ``gemini_cli``, and
-  ``opencode``.
-- ``--policy-mode stateless`` runs one Python cell per turn with persistent
-  Python variables while rebuilding the LLM context from structured history on
-  every turn. The CLI, ``--tui``, and :doc:`Dashboard <dashboard>` support it
-  with ``api`` and ``codex``. See :ref:`pyrua-stateless`.
+- ``--policy-mode code``: stateful LLM conversation across CLI, ``--tui``, and
+  :doc:`Dashboard <dashboard>` with ``api``, ``claude_code``, ``codex``,
+  ``gemini_cli``, and ``opencode``.
+- ``--policy-mode stateless``: one Python cell per turn with a rebuilt LLM
+  context across CLI, ``--tui``, and :doc:`Dashboard <dashboard>` with ``api``
+  and ``codex`` (see :ref:`pyrua-stateless`).
 
-Use ``--policy-mode code`` when you need all online planners or interactive
-multi-turn follow-ups. Use ``--policy-mode stateless`` with ``api`` or
-``codex`` on long-horizon tasks to avoid context bloat and state drift.
+In stateful ``code`` mode, the ``api`` planner relies on 80% tiered context
+compaction to preserve the full conversation flow for interactive multi-turn
+follow-ups. In ``stateless`` mode, each turn deterministically rebuilds the
+prompt from structured history without historical images or raw
+``stdout``/``stderr`` logs, making it better suited for long-horizon tasks;
+choose ``code`` when you need online planners other than ``api`` and ``codex``
+or interactive multi-turn follow-ups.
 
 Neither ``code`` nor ``stateless`` supports task memory, action sequence
 export, ``--explore``, or ``--planner flash``; use the default ``tools`` mode
@@ -118,10 +120,9 @@ see :ref:`pyrua-stateless`.
 Stateless PyRUA Mode
 --------------------
 
-Use ``--policy-mode stateless`` for long-horizon tasks where multi-turn
-conversation history grows too large or drifts. Each turn runs one Python cell
-in the same persistent ``nono``-sandboxed Python namespace, while the planner
-rebuilds the LLM prompt from scratch from structured history.
+With ``--policy-mode stateless``, each turn executes one Python cell inside
+the persistent ``nono``-sandboxed Python namespace while the planner
+reconstructs a fresh LLM prompt from structured execution history.
 
 Key differences from ``--policy-mode code``:
 
@@ -301,16 +302,17 @@ Troubleshoot a Run
   a larger window, or pass ``--no-images`` to reduce per-turn image tokens.
 - **Stateless run ends without code or rejects extra tool calls**
   (``model_returned_without_code`` / ``model_output``). Stateless mode accepts
-  at most one ``python(code=...)`` call per turn: extra calls in the same turn
-  are rejected; repeated invalid tool calls terminate the run with
+  at most one ``python(code=...)`` call per turn and rejects extra calls in the
+  same turn. Repeated invalid tool calls terminate the run with
   ``model_returned_without_code``, while consecutive plain-text replies without
-  code terminate with ``model_output``. To prevent the model from skipping the
-  ``python`` tool, stateless ``api`` mode forces selection of ``python`` by
-  default; pass ``--model-settings '{"tool_choice": "auto"}'`` only when your
-  endpoint does not support forced tool choice and rejects the request (see
+  code terminate with ``model_output``.
+- **API endpoint rejects forced tool choice in stateless mode.** Stateless
+  ``api`` mode forces selection of the ``python`` tool by default. If your
+  endpoint does not support forced tool choice and rejects the request, pass
+  ``--model-settings '{"tool_choice": "auto"}'`` (see
   :ref:`planner-api-model-settings`).
 
-If a cell times out or is cancelled, RPent stops the Python process,
+If a cell times out, crashes, or is cancelled, RPent stops the Python process,
 clears its variables, and waits for active robot calls to end. Completed
 actions still take effect. Check the robot state before continuing.
 
@@ -322,7 +324,7 @@ actions still take effect. Check the robot state before continuing.
 LIBERO-PRO Evaluation
 ---------------------
 
-With PyRUA, LIBERO-PRO recorded 668 successes in 800 episodes (83.50%). See
+With PyRUA (``--policy-mode code``), LIBERO-PRO recorded 668 successes in 800 episodes (83.50%). See
 :doc:`Performance <../leaderboard/performance>` and
 :doc:`Time & Token Costs <../leaderboard/time-token-costs>`.
 

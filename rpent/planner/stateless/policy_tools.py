@@ -269,6 +269,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
             callback: Callable[[CellRecord], None] | None = None
             with self._turn_lock:
                 self._cell_reserved = False
+                self._execution_uncertain = True
                 if not self._cell_recorded:
                     turn = self._turn
                     callback = self._on_cell_record
@@ -381,7 +382,11 @@ class StatelessCodePolicyTools(CodePolicyTools):
             self._cell_reserved = True
 
         try:
-            return super().execute_tool(name, input_dict)
+            result = super().execute_tool(name, input_dict)
+            if result.execution_uncertain:
+                with self._turn_lock:
+                    self._execution_uncertain = True
+            return result
         finally:
             with self._turn_lock:
                 self._cell_reserved = False

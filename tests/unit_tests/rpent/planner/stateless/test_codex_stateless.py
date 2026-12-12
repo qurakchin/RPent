@@ -2545,16 +2545,27 @@ async def test_codex_stateless_finish_result_custom_stop_reason_and_stop_info_fl
 
 
 def test_codex_stateless_default_turn_timeout_and_wall_timeout_none(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """DEFAULT_TURN_TIMEOUT_S is 1800.0, validates CODEX_TIMEOUT_S, and timeout_s=None disables wall cap."""
+    import logging
+
     assert codex_driver.DEFAULT_TURN_TIMEOUT_S == 1800.0
     monkeypatch.delenv("CODEX_TIMEOUT_S", raising=False)
     assert codex_driver._default_turn_timeout_s() == 1800.0
 
     for bad_val in ("nan", "inf", "-inf", "0", "-10", "not-a-float"):
+        caplog.clear()
         monkeypatch.setenv("CODEX_TIMEOUT_S", bad_val)
-        assert codex_driver._default_turn_timeout_s() == 1800.0
+        with caplog.at_level(logging.WARNING, logger="stateless.codex_driver"):
+            assert codex_driver._default_turn_timeout_s() == 1800.0
+        assert any(
+            "Ignoring invalid CODEX_TIMEOUT_S" in rec.getMessage()
+            and repr(bad_val) in rec.getMessage()
+            for rec in caplog.records
+        )
 
     monkeypatch.setenv("CODEX_TIMEOUT_S", "900.5")
     assert codex_driver._default_turn_timeout_s() == 900.5
@@ -4985,3 +4996,171 @@ async def test_execute_ephemeral_turn_timeout_includes_retry_diagnostics(
     assert "retries=1" in msg
     assert "last_retry=" in msg
     assert "upstream overloaded" in msg
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_custom_retry_backoffs_govern_capacity_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4-10: custom retry_backoffs_s also sets RetryBudget.capacity_backoffs_s."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    captured_budgets: list[RetryBudget] = []
+    orig_retry = codex_driver.run_with_transient_retries
+
+    async def _spy_retry(operation: Any, *, budget: RetryBudget, **kwargs: Any) -> Any:
+        captured_budgets.append(budget)
+        return await orig_retry(operation, budget=budget, **kwargs)
+
+    monkeypatch.setattr(codex_driver, "run_with_transient_retries", _spy_retry)
+
+    attempt_count = 0
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        nonlocal attempt_count
+        del turn_num, inputs, turn_opts
+        attempt_count += 1
+        if attempt_count == 1:
+
+            async def fail_stream() -> AsyncIterator[dict[str, Any]]:
+                yield {
+                    "method": "error",
+                    "payload": {
+                        "will_retry": True,
+                        "error": {
+                            "message": "Upstream pool is currently at capacity",
+                        },
+                    },
+                }
+
+            return _ScriptedTurn(fail_stream)
+
+        code = "robo.finish(status='success', summary='recovered')"
+
+        async def ok_stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(ok_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+    custom_backoffs = (0.01, 0.02)
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_backoffs_s=custom_backoffs,
+    )
+
+    assert result.stop_reason == "finish"
+    assert attempt_count == 2
+    assert captured_budgets
+    assert captured_budgets[0].backoffs_s == custom_backoffs
+    assert captured_budgets[0].capacity_backoffs_s == custom_backoffs
+    assert result.stats["capacity_fast_retries"] == 1
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_startup_timeout_without_wall_budget_preserves_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4-11: startup TimeoutError with timeout_s=None sets stop_reason='planner_error' and keeps result.error."""
+    import threading
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    release_start = threading.Event()
+
+    class _HangingStartMcpServer:
+        def __init__(self, toolkit: Any) -> None:
+            self.toolkit = toolkit
+            self.stopped = False
+
+        def start(self) -> str:
+            release_start.wait(timeout=5.0)
+            return "http://127.0.0.1:0/mcp/"
+
+        def stop(self) -> bool:
+            release_start.set()
+            self.stopped = True
+            return True
+
+    monkeypatch.setattr(codex_driver, "HttpMcpServer", _HangingStartMcpServer)
+
+    try:
+        result = await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            cwd=str(tmp_path),
+            thread_options={"model": "fake-codex"},
+            turn_options={"model": "fake-codex"},
+            no_images=True,
+            timeout_s=None,
+            turn_timeout_s=0.08,
+        )
+    finally:
+        release_start.set()
+
+    assert result.stop_reason == "planner_error"
+    assert result.error
+    assert "startup" in result.error
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_config_build_failure_stops_started_mcp_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-4: if build_stateless_codex_config raises after start(), the started MCP server is stopped cleanly."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    server_events: list[str] = []
+
+    class _TrackingMcpServer:
+        def __init__(self, toolkit: Any) -> None:
+            self.toolkit = toolkit
+
+        def start(self) -> str:
+            server_events.append("start")
+            return "http://127.0.0.1:0/mcp/"
+
+        def stop(self) -> bool:
+            server_events.append("stop")
+            return True
+
+    def _boom_config(**kwargs: Any) -> Any:
+        del kwargs
+        raise RuntimeError("config boom")
+
+    monkeypatch.setattr(codex_driver, "HttpMcpServer", _TrackingMcpServer)
+    monkeypatch.setattr(codex_driver, "build_stateless_codex_config", _boom_config)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+    )
+
+    assert server_events == ["start", "stop"]
+    assert result.stop_reason == "planner_error"
+    assert result.error is not None and "config boom" in result.error
+    assert result.stop_info is not None
+    assert result.stop_info["cleanup_complete"] is True

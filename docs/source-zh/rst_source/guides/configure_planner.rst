@@ -92,23 +92,25 @@ API 规划器（直接调用模型 API）
 覆盖请求参数
 ~~~~~~~~~~~~
 
-对接自定义服务端点，或需要调整采样参数、``tool_choice`` 及厂商扩展字段时，可配合 ``--planner api`` 使用 ``--model-settings``\ 。该参数支持行内 JSON 对象或 ``@path/to/file.json`` 文件；其他规划器会拒绝此参数，未知键也会报错。
+对接自定义 endpoint，或需要调整采样参数、``tool_choice`` 及厂商扩展字段时，可配合 ``--planner api`` 使用 ``--model-settings``\ 。该参数支持行内 JSON 对象或 ``@path/to/file.json`` 文件；其他规划器会拒绝此参数，未知键也会报错。
 
-行内 JSON 示例（在无状态模式下启用 ``tool_choice: "auto"``\ ，省略顶层推理参数并通过 ``extra_body`` 关闭思考模式）：
+行内 JSON 示例（设置采样参数、省略顶层推理强度并通过 ``extra_body`` 关闭思考模式）：
 
 .. code-block:: bash
 
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
-     --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
-     --model-settings '{"temperature": 0.2, "tool_choice": "auto", "omit_reasoning_effort": true, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}}'
+     --planner api --model openai-chat:glm-5.2 \
+     --model-settings '{"temperature": 0.2, "seed": 42, "omit_reasoning_effort": true, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}}'
 
 也可以从 JSON 文件读取相同配置：
 
 .. code-block:: bash
 
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
-     --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
+     --planner api --model openai-chat:glm-5.2 \
      --model-settings @./model_settings.json
+
+在 ``--policy-mode stateless`` 下，如果 endpoint 不支持强制工具选择，还可以额外传入 ``--model-settings '{"tool_choice": "auto"}'``\ 。
 
 .. dropdown:: 支持的字段与校验规则
 
@@ -117,7 +119,7 @@ API 规划器（直接调用模型 API）
    - ``parallel_tool_calls``\ ：布尔值。
    - ``omit_reasoning_effort``\ ：布尔值；为 ``true`` 时省略发送给服务方的顶层推理强度或思考参数。
    - ``tool_choice``\ ：仅允许在 ``--policy-mode stateless`` 下使用，且仅接受 ``"auto"``\ （不能写在 ``extra_body`` 内）。
-   - ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。若包含 ``extra_body.reasoning_effort``\ ，其取值必须与生效的 ``--reasoning-effort`` 一致；当 ``omit_reasoning_effort`` 为 ``true``\ 、``extra_body.chat_template_kwargs.enable_thinking`` 为 ``false`` 或顶层推理强度已被配置为省略时，传入该字段也会报错拒绝。
+   - ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。若包含 ``extra_body.reasoning_effort``\ ，其取值必须与生效的 ``--reasoning-effort`` 一致，且不能与 ``omit_reasoning_effort: true`` 或 ``extra_body.chat_template_kwargs.enable_thinking: false`` 同时使用。
 
 .. _planner-claude-code:
 
@@ -239,7 +241,7 @@ Codex 独立配置与登录
 
 .. dropdown:: Codex 无状态模式隔离与宿主机 MCP 校验
 
-   运行 ``--planner codex --policy-mode stateless`` 时，RPent 每轮都在临时 Codex 线程中执行。客户端内置能力（shell、exec、浏览器、插件、记忆、网页搜索与宿主机 skills）均会被禁用，仅暴露 RPent 的 ``python`` 工具提交服务（``mcp_servers.rpent``\ ，每轮限提交一个代码单元）。
+   运行 ``--planner codex --policy-mode stateless`` 时，RPent 每轮都会在临时 Codex 线程中执行，并禁用客户端内置能力（shell、exec、浏览器、插件、记忆、网页搜索与宿主机 skills），仅暴露 RPent 的单单元 ``python`` MCP 提交服务（``mcp_servers.rpent``）。
 
    启动前，RPent 会检查 ``$CODEX_HOME/config.toml``\ 、当前目录及父目录中的 ``.codex/config.toml``\ 、``/etc/codex/config.toml`` 与 ``/etc/codex/managed_config.toml``\ 。若任一文件存在以下配置，启动会被拒绝：
 

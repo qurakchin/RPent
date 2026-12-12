@@ -116,23 +116,26 @@ parameters, ``tool_choice``, or provider-specific fields, pass
 ``@path/to/file.json``. Other planners reject this flag, and unknown keys are
 rejected with an error.
 
-Inline JSON example (enabling ``tool_choice: "auto"`` in stateless mode and
-omitting top-level reasoning effort while disabling thinking via
-``extra_body``):
+Inline JSON example (setting sampling parameters, omitting top-level reasoning
+effort, and disabling thinking via ``extra_body``):
 
 .. code-block:: bash
 
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
-     --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
-     --model-settings '{"temperature": 0.2, "tool_choice": "auto", "omit_reasoning_effort": true, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}}'
+     --planner api --model openai-chat:glm-5.2 \
+     --model-settings '{"temperature": 0.2, "seed": 42, "omit_reasoning_effort": true, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}}'
 
 Or load the same settings from a JSON file:
 
 .. code-block:: bash
 
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
-     --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
+     --planner api --model openai-chat:glm-5.2 \
      --model-settings @./model_settings.json
+
+Under ``--policy-mode stateless``, you can additionally pass
+``--model-settings '{"tool_choice": "auto"}'`` when an endpoint does not
+support forced tool choice.
 
 .. dropdown:: Supported Fields and Validation Rules
 
@@ -145,10 +148,9 @@ Or load the same settings from a JSON file:
      accepts ``"auto"`` (must not be set inside ``extra_body``).
    - ``extra_body``: JSON object merged into provider-specific request fields.
      If ``extra_body.reasoning_effort`` is set, it must match the effective
-     ``--reasoning-effort`` value; it is also rejected when
-     ``omit_reasoning_effort`` is ``true``,
-     ``extra_body.chat_template_kwargs.enable_thinking`` is ``false``, or
-     reasoning effort is otherwise omitted.
+     ``--reasoning-effort`` value and cannot be combined with
+     ``omit_reasoning_effort: true`` or
+     ``extra_body.chat_template_kwargs.enable_thinking: false``.
 
 .. _planner-claude-code:
 

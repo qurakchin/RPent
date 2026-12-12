@@ -322,3 +322,20 @@ def test_build_planner_rejects_model_overrides_for_non_api_planner(tmp_path) -> 
             dashboard_events=NullDashboardEventSink(),
             model_overrides=ModelRequestOverrides(temperature=0.2),
         )
+
+
+def test_build_planner_codex_ignores_base_url(tmp_path, monkeypatch) -> None:
+    """R4-02: --base-url applies to the 'api' planner only and is not forwarded to CodexPlanner."""
+    from rpent.dashboard.events import NullDashboardEventSink
+    from rpent.planner.base import build_planner
+
+    monkeypatch.delenv("CODEX_BASE_URL", raising=False)
+    planner = build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="tag",
+        robot_name="demo",
+        base_url="https://example.invalid/v1",
+        dashboard_events=NullDashboardEventSink(),
+    )
+    assert planner._base_url is None

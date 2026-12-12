@@ -5,10 +5,10 @@
 
 **PyRUA 模式**\ （``--policy-mode code`` 或 ``--policy-mode stateless``）让规划器编写 Python 代码控制机器人。每一轮中，规划器可以提交一个 Python 代码单元，连续调用多个机器人工具，并直接根据返回结果做判断或循环；Python 变量会跨轮保留，直到超时、崩溃或任务取消时才清空。默认的 ``tools`` 模式虽然也能在一轮里发出多个工具调用，但没有持久化状态，也无法在同一轮里根据前一步结果动态调整后续动作。方法原理详见 `PyRUA-Lean 论文 <https://arxiv.org/abs/2610.01939>`_\ 。
 
-- ``--policy-mode code`` 在有状态的 LLM 对话中执行持久化 Python 代码单元；命令行、``--tui`` 和 :doc:`Dashboard <dashboard>` 均支持，适配 ``api``\ 、``claude_code``\ 、``codex``\ 、``gemini_cli`` 和 ``opencode`` 规划器。
-- ``--policy-mode stateless`` 每轮只执行一个 Python 代码单元，跨轮保留 Python 变量，但每轮按结构化历史重建 LLM 上下文；命令行、``--tui`` 和 :doc:`Dashboard <dashboard>` 均支持，仅适配 ``api`` 和 ``codex`` 规划器。详见 :ref:`pyrua-stateless`\ 。
+- ``--policy-mode code``\ ：有状态 LLM 对话模式，命令行、``--tui`` 和 :doc:`Dashboard <dashboard>` 均支持，适配 ``api``\ 、``claude_code``\ 、``codex``\ 、``gemini_cli`` 和 ``opencode``\ 。
+- ``--policy-mode stateless``\ ：每轮执行一个 Python 代码单元并重建 LLM 上下文，命令行、``--tui`` 和 :doc:`Dashboard <dashboard>` 均支持，适配 ``api`` 和 ``codex``\ （详见 :ref:`pyrua-stateless`\ ）。
 
-若需要使用全部在线规划器或交互式多轮追问，请选择 ``--policy-mode code``\ ；若使用 ``api`` 或 ``codex`` 运行长程任务、希望避免上下文膨胀与状态漂移，则推荐 ``--policy-mode stateless``\ 。
+在有状态的 ``code`` 模式下，``api`` 规划器依靠 80% 分级上下文压缩保留完整对话流，适合交互式多轮追问；而 ``stateless`` 模式每轮按结构化历史确定性重建提示词，不携带历史图像和原始 ``stdout``/``stderr`` 日志，更适合长程任务。若需使用 ``api`` 和 ``codex`` 之外的在线规划器，或需要交互式多轮追问，请选择 ``--policy-mode code``\ 。
 
 ``code`` 和 ``stateless`` 模式均不支持任务记忆、动作序列导出、``--explore`` 和 ``--planner flash``\ ，这些场景请使用默认的 ``tools`` 模式。
 
@@ -76,21 +76,21 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
       if result.get("terminated"):
           robo.finish(status="success", summary="Task completed.")
 
-无状态模式（``--policy-mode stateless``）额外生成的逐轮产物见 :ref:`pyrua-stateless`\ 。
+无状态 PyRUA 模式（``--policy-mode stateless``）额外生成的逐轮产物见 :ref:`pyrua-stateless`\ 。
 
 .. _pyrua-stateless:
 
 无状态 PyRUA 模式
 ------------------
 
-针对长程任务中对话历史不断膨胀、状态易漂移的问题，可使用 ``--policy-mode stateless`` 启用无状态 PyRUA 模式。该模式在 ``nono`` 沙箱中跨轮保留 Python 命名空间，但每轮都按结构化历史重新构建提示词，保持上下文精简稳定。
+启用 ``--policy-mode stateless`` 后，无状态 PyRUA 模式会在 ``nono`` 沙箱中跨轮保留同一个 Python 命名空间，每轮仅执行一个 Python 代码单元，并按结构化执行历史从零重建 LLM 提示词。
 
 与 ``--policy-mode code`` 的主要差异：
 
 - **适用规划器与交互模式：** 仅限 ``api`` 和 ``codex`` 规划器（传给 ``claude_code``\ 、``gemini_cli``\ 、``opencode`` 或 ``flash`` 会报错）。可搭配 ``--tui`` 和 ``--dashboard`` 启动并中断初始任务，但不接受运行中追加消息或任务结束后的多轮追问。
-- **每轮单个代码单元：** 仅暴露 ``python`` 工具，每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。使用 ``codex`` 时，每轮在临时线程中运行，并禁用客户端内置工具与宿主机 skills（详见 :ref:`planner-codex-isolation`\ ）。
-- **按结构化历史重建提示词与上下文预算：** 每轮按任务说明、历史 Python 代码单元及结构化工具调用结果和最新观测从零拼装提示词。原始 ``stdout``/``stderr`` 日志和重复的历史图像不会带入后续轮次；若提示词超过 ``--context-window``\ ，系统会先压缩再丢弃较早条目，仍超限时以 ``token_window_exceeded`` 报错终止（详见下方《提示词结构与上下文预算》）。
-- **命名空间保留与重置：** 普通 Python 异常不会清空命名空间，变量会在下一轮继续保留。但若代码单元超时、进程崩溃或被取消，工作进程会重启并重建 Python 命名空间（清空已有变量），已执行的机器人物理动作则不会回滚。
+- **每轮单个 Python 代码单元：** 仅暴露 ``python`` 工具，每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。使用 ``codex`` 时，每轮在临时线程中运行，并禁用客户端内置工具与宿主机 skills（详见 :ref:`planner-codex-isolation`\ ）。
+- **按结构化历史重建提示词与上下文预算：** 每轮按任务说明、历史 Python 代码单元与结构化工具调用结果、最新观测从零拼装提示词，不携带原始 ``stdout``/``stderr`` 日志和重复的历史图像。若重建后的提示词超出 ``--context-window``\ ，系统会先压缩再丢弃较早条目，仍超限时以 ``token_window_exceeded`` 报错终止（详见下方《提示词结构与上下文预算》）。
+- **命名空间保留与重置：** 普通 Python 异常不会清空命名空间，变量会在下一轮继续保留。但若 Python 代码单元超时、进程崩溃或被取消，worker 会重启并重建 Python 命名空间（清空已有变量），已执行的机器人物理动作则不会回滚。
 
 在 LIBERO-PRO 上使用 Codex 的示例命令：
 
@@ -101,7 +101,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
      --planner codex --policy-mode stateless \
      --output-dir ./runs/pyrua-stateless
 
-使用 ``api`` 规划器时，还可配合 ``--model-settings``\ （例如服务端点不支持强制工具选择时传入 ``tool_choice: "auto"``），详见 :ref:`planner-api-model-settings`\ 。
+使用 ``api`` 规划器时，还可配合 ``--model-settings``\ （例如 endpoint 不支持强制工具选择时传入 ``tool_choice: "auto"``），详见 :ref:`planner-api-model-settings`\ 。
 
 .. dropdown:: 无状态模式默认参数覆盖
 
@@ -141,7 +141,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
    每轮从零拼装提示词，按顺序包含以下三部分：
 
    - ``TASK``\ ：当前任务说明。
-   - 历史代码单元与结果摘要：按执行顺序保留所有历史 Python 代码单元，以及每次 ``robo.*`` 工具调用的结构化返回结果（不含图像和重复环境状态）。各条目仅保留一份，不附带原始 ``stdout``/``stderr`` 进程日志。
+   - 历史代码单元与结果摘要：按执行顺序保留所有历史 Python 代码单元，以及每次 ``robo.*`` 工具调用的结构化返回结果（不含图像）。历史记录不重复写入环境状态，也不附带原始 ``stdout``/``stderr`` 日志。
    - ``CURRENT_CONTEXT``\ ：最新环境观测、当前 Python 命名空间版本号（``namespace_epoch``）、执行限制、剩余代码单元额度，以及未指定 ``--no-images`` 时的当前观测图像。
 
    提示词大小按 ``UTF-8 字节数 // 3`` 加每张附带图像 ``1200`` token 估算。当重建后的提示词超出 ``--context-window``\ （默认值见上方《无状态模式默认参数覆盖》）时，系统会先压缩再丢弃较早条目；若仍超限，则以 ``token_window_exceeded`` 报错终止。
@@ -194,9 +194,10 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 - **代码执行超时或调用次数超限。** 查看对应的 ``code_policy/cell_*.json``\ （无状态模式还可查看 ``stateless/turn_*.json``）。``code`` 模式下每个 Python 代码单元默认限时 120 秒、最多调用 100 次机器人工具，``stateless`` 模式下默认限时 600 秒、最多调用 32 次机器人工具（均包含工具调用耗时），可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
 - **Codex 无状态模式因宿主机 MCP 配置拒绝启动。** 无状态 Codex 会拦截宿主机或项目 ``config.toml`` 中声明的 ``[mcp_servers.rpent]`` 以及任何未关闭的额外 ``mcp_servers``\ 。请删除或禁用冲突项，或使用独立 ``CODEX_HOME`` 隔离（见 :ref:`planner-codex-isolation`\ ）。
 - **无状态运行因超出上下文窗口终止**\ （``token_window_exceeded``）。即使压缩并丢弃较早历史条目，重建后的提示词仍超出 token 预算（估算与默认窗口规则见 :ref:`pyrua-stateless` 中的《提示词结构与上下文预算》）。若模型支持更大上下文，可调高 ``--context-window``\ ，或传入 ``--no-images`` 减少每轮图像 token 占用。
-- **无状态运行未返回代码或多余工具调用被拒**\ （``model_returned_without_code`` / ``model_output``）。无状态模式每轮最多接受一次 ``python(code=...)`` 调用：同轮多余的工具调用会被拒绝；多次发出非法工具调用会以 ``model_returned_without_code`` 终止，连续纯文本无代码回复则会以 ``model_output`` 终止。为避免模型不调用 ``python`` 工具，无状态 ``api`` 模式默认强制选择 ``python``\ ；仅当服务端点不支持强制工具选择（导致请求报错）时，再传入 ``--model-settings '{"tool_choice": "auto"}'``\ （见 :ref:`planner-api-model-settings`\ ）。
+- **无状态运行未返回代码或多余工具调用被拒**\ （``model_returned_without_code`` / ``model_output``）。无状态模式每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。多次发出非法工具调用会以 ``model_returned_without_code`` 终止，连续纯文本无代码回复则会以 ``model_output`` 终止。
+- **API endpoint 在无状态模式下拒绝强制工具选择。** 无状态 ``api`` 模式默认强制选择 ``python`` 工具。如果所使用的 endpoint 不支持强制工具选择并导致请求报错，请传入 ``--model-settings '{"tool_choice": "auto"}'``\ （见 :ref:`planner-api-model-settings`\ ）。
 
-代码执行超时或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。
+代码执行超时、进程崩溃或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。
 
 .. warning::
 
@@ -205,7 +206,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 LIBERO-PRO 评测结果
 -------------------
 
-PyRUA 在 LIBERO-PRO 全部 800 个回合中成功 668 次（83.50%），更多对比见 :doc:`评测成绩 <../leaderboard/performance>` 和 :doc:`耗时与 Token 开销 <../leaderboard/time-token-costs>`\ 。
+使用 ``--policy-mode code`` 时，PyRUA 在 LIBERO-PRO 全部 800 个回合中成功 668 次（83.50%），更多对比见 :doc:`评测成绩 <../leaderboard/performance>` 和 :doc:`耗时与 Token 开销 <../leaderboard/time-token-costs>`\ 。
 
 .. dropdown:: 评测协议与各套件明细
 
