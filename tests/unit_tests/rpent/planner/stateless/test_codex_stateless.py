@@ -408,7 +408,6 @@ def test_build_stateless_codex_config_overrides(tmp_path: Path) -> None:
         "view_image",
     ):
         assert f"features.{feature}=false" in overrides_short
-    assert "tools.view_image=false" in overrides_short
     assert 'web_search="disabled"' in overrides_short
     assert "memories.use_memories=false" in overrides_short
     assert "memories.generate_memories=false" in overrides_short
@@ -673,6 +672,8 @@ async def test_codex_stateless_no_code_notes_and_retry_limit(
     # A budget stop must be distinguishable from a successful run downstream.
     assert result.stop_info == {"reason": "no_code_budget", "category": "budget"}
     assert result.finish_result is None
+    # turns_used counts admitted RPent tool calls, not turns.
+    assert result.stats["turns_used"] == 0
     assert len(seen_prompts) == 3
     assert "### Turn 1 — Assistant Note" in seen_prompts[1]
     assert "planning step 1 without python" in seen_prompts[1]
@@ -1120,7 +1121,8 @@ async def test_codex_stateless_failed_cancellation_keeps_the_planner_result(
     assert result.stop_reason == "planner_error"
     assert result.error is not None
     assert "Robot cancellation failed" in result.error
-    assert result.stats["turns_used"] == 1
+    # No turn started, so no RPent tool call was admitted.
+    assert result.stats["turns_used"] == 0
     assert _ScriptedCodex.instances == []
 
 

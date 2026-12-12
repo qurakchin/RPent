@@ -104,8 +104,9 @@ detects the model's context length and falls back to 200K tokens when that
 length is unavailable; pass ``--context-window`` with an integer token count if
 your endpoint has a different limit. This 80% compaction does not apply under
 ``--policy-mode stateless``, which rebuilds each turn's prompt from the
-recorded history instead; there 70% of ``--context-window`` bounds the rebuilt
-prompt, and the flag also applies to ``codex`` (see :ref:`pyrua-stateless`).
+recorded history instead; in that mode 70% of ``--context-window`` bounds
+the rebuilt prompt, and the flag also applies to ``codex``
+(see :ref:`pyrua-stateless`).
 
 If the model supports only text, add ``--no-images``. The planner must then rely
 on textual state, which may reduce task performance.

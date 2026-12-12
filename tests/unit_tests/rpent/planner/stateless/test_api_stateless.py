@@ -431,6 +431,7 @@ def test_stateless_early_stop_zero_extra_llm_calls_after_finish(
         "summary": "picked up red cube",
     }
     assert result.error is None
+    assert result.stop_reason == "finish"
 
 
 def test_stateless_no_code_retry_records_notes_and_stops_when_exhausted(
@@ -760,6 +761,48 @@ def test_stateless_turn_drain_runs_off_the_loop_and_gives_up_at_the_deadline(
     assert turn_thread != loop_thread
     assert turn_timeout is not None
     assert turn_timeout <= 1.0
+
+
+@pytest.mark.parametrize("source", ["run_start_drain", "model_request"])
+def test_stateless_non_drain_timeout_stays_a_planner_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """Only the turn-boundary drain timeout ends a stateless run as a timeout."""
+    policy_tools, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def blocked_wait(timeout: float | None = None) -> None:
+        del timeout
+        raise TimeoutError("tool calls are still active or pending")
+
+    if source == "run_start_drain":
+        monkeypatch.setattr(policy_tools, "wait_for_calls", blocked_wait)
+
+    async def respond(messages: list[Any], info: AgentInfo) -> AsyncIterator[str]:
+        del messages, info
+        if source == "model_request":
+            raise TimeoutError("model request timed out")
+        pytest.fail("no model request may start")
+        yield ""
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        timeout_s=1.0,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "planner_error"
+    assert result.stop_info is not None
+    assert result.stop_info["category"] == "error"
+    assert result.error is not None
+    assert "TimeoutError" in result.error
 
 
 def test_stateless_resumes_an_external_stop_before_each_turn(tmp_path: Path) -> None:

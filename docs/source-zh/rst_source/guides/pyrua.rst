@@ -140,7 +140,7 @@ Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下�
 
 - **Python 沙箱启动失败。** 查看 ``code_policy/worker.stderr.log`` 中的报错，并在 RPent 主机上执行 ``nono --version``\ ，确认 ``nono`` 已正确安装且在 ``PATH`` 中。
 - **代码执行超时或调用次数超限。** 查看对应的 ``code_policy/cell_*.json``\ 。每段代码默认限时 120 秒（包含工具调用耗时），最多调用 100 次机器人工具，可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
-- **无状态运行提前结束。** 传入 ``--record-trajectory`` 时查看 ``trajectories/<task_id>/task.json`` 中的 ``task.stop_reason``\ ；在 LIBERO 上，同一个原因记在 ``result.json`` 的 ``termination_reason`` 中。``no_code_budget`` 表示规划器连续 4 轮只回复文字、没有提交 Python 代码。同一轮内的第二次 ``python`` 调用会被拒绝，请把这一轮的全部动作写进同一段代码。
+- **无状态运行提前结束。** 传入 ``--record-trajectory`` 时查看 ``trajectories/<task_id>/task.json`` 中的 ``task.stop_reason``\ ；在 LIBERO 上，同一个原因记在 ``result.json`` 的 ``termination_reason`` 中。``no_code_budget`` 表示规划器连续 4 轮只回复文字、没有提交 Python 代码。``timeout`` 表示运行达到 ``--planner-timeout-s``\ ：轮次边界上仍有机器人调用未结束时，RPent 会在该截止时间放弃等待，轨迹把这次任务记为 ``completed`` 而非 ``failed``\ 。同一轮内的第二次 ``python`` 调用会被拒绝，请把这一轮的全部动作写进同一段代码。
 
 代码执行超时或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。
 

@@ -75,7 +75,6 @@ _STATELESS_OVERRIDES: tuple[str, ...] = (
     "memories.use_memories=false",
     "memories.generate_memories=false",
     'developer_instructions=""',
-    "tools.view_image=false",
     'web_search="disabled"',
 )
 
@@ -364,7 +363,6 @@ async def run_stateless_codex(
     server = HttpMcpServer(policy_tools)
 
     codex: Any | None = None
-    turns_used = 0
     no_code_retries = 0
     error: str | None = None
     stop_reason: str | None = None
@@ -398,7 +396,6 @@ async def run_stateless_codex(
                     stop_reason = "timeout"
                     error = f"Codex stateless timed out after {timeout_s}s"
                     break
-                turns_used = turn
                 # An external robot stop is sticky until a caller resumes it;
                 # the api loop resumes at every run start, and a stateless turn
                 # boundary is the only place this driver can do the same.
@@ -558,7 +555,10 @@ async def run_stateless_codex(
     last_message_path = artifacts.sidecar(".last")
     if recorder.final_response is not None:
         last_message_path.write_text(recorder.final_response)
-    stats: dict[str, Any] = {**recorder.stats(), "turns_used": turns_used}
+    stats: dict[str, Any] = {
+        **recorder.stats(),
+        "turns_used": policy_tools.tool_calls_used,
+    }
     stop_info = (
         {"reason": "no_code_budget", "category": "budget"}
         if stop_reason == "no_code_budget"

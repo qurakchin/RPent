@@ -152,8 +152,8 @@ tools are unreachable from the exposed ``python`` tool, so the task could
 never complete. RPent refuses this combination while it assembles the planner
 policy, after the robot services start and before the first turn, and names
 the operator tools it found. Run such a robot with ``--planner api``, which
-exposes the operator tools as top-level tools and records their answers in the
-turn history, or run ``codex`` in ``code`` mode.
+exposes the operator tools as top-level tools and records their arguments and
+answers in the turn history, or run ``codex`` in ``code`` mode.
 
 .. code-block:: bash
 
@@ -228,7 +228,10 @@ Troubleshoot a Run
 - **A stateless run ends without finishing.** With ``--record-trajectory``, read
   ``task.stop_reason`` in ``trajectories/<task_id>/task.json``; on LIBERO the same
   reason is ``termination_reason`` in ``result.json``. ``no_code_budget`` means
-  the planner kept replying without submitting a Python cell. A second
+  the planner kept replying without submitting a Python cell. ``timeout`` means
+  the run reached ``--planner-timeout-s``: a turn boundary that still has robot
+  calls in flight gives up at that deadline, and the trajectory records the task
+  as ``completed`` rather than ``failed``. A second
   ``python`` call within one turn is rejected, so put the whole turn's actions
   in a single cell.
 
