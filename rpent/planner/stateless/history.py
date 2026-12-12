@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -38,7 +39,6 @@ BUDGET_SCOPE_NOTE = (
 
 _TOKENS_PER_IMAGE = 1200
 _BULKY_RESULT_KEYS = frozenset({"images", "image"})
-_STRIPPED_TOP_LEVEL_KEYS = frozenset({"images", "image", "state"})
 _HEADER_PREFIX = f"FULL_FEEDBACK {FULL_FEEDBACK_LAYOUT}\n"
 _HISTORY_SECTION = "Prior cells and their complete ACT receipts, in execution order:\n"
 _CURRENT_SECTION = "CURRENT_CONTEXT (latest state, limits and budget):\n"
@@ -80,7 +80,21 @@ def estimate_tokens(text: str, *, image_count: int = 0) -> int:
     return len(text.encode("utf-8")) // 3 + max(0, image_count) * _TOKENS_PER_IMAGE
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {key: _sanitize_json_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
+
 def _strip_bulky_fields(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
     if isinstance(value, Mapping):
         return {
             key: _strip_bulky_fields(item)
@@ -97,9 +111,10 @@ def _strip_bulky_fields(value: Any) -> Any:
 def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
     """Project one raw ``robo.*`` call record into a structured ACT receipt.
 
-    If the tool returned ``{"result", "state"}``, keep only ``result`` (dropping
-    the repeated environment snapshot) and recursively strip bulky image fields.
-    Otherwise strip top-level ``state`` and nested ``image``/``images`` fields.
+    If the tool returned a mapping containing both ``"result"`` and ``"state"``,
+    keep only ``"result"`` (dropping the repeated environment snapshot) and
+    recursively strip bulky image fields. Otherwise keep top-level ``"state"``
+    and recursively strip ``image``/``images`` fields.
     """
     tool_name = call.get("tool")
     arguments = call.get("arguments")
@@ -107,22 +122,16 @@ def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(arguments, Mapping):
         for key, value in arguments.items():
             if key != "primitive":
-                act[key] = deepcopy(value)
+                act[key] = _sanitize_json_value(deepcopy(value))
 
     if "result" in call:
         raw = call["result"]
         if isinstance(raw, Mapping) and "result" in raw and "state" in raw:
             projected_result = _strip_bulky_fields(raw["result"])
         elif isinstance(raw, Mapping):
-            projected_result = _strip_bulky_fields(
-                {
-                    key: item
-                    for key, item in raw.items()
-                    if key not in _STRIPPED_TOP_LEVEL_KEYS
-                }
-            )
+            projected_result = _strip_bulky_fields(raw)
         else:
-            projected_result = deepcopy(raw)
+            projected_result = _strip_bulky_fields(raw)
         if (
             "error" in call
             and isinstance(projected_result, dict)
@@ -138,7 +147,13 @@ def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _dump(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return json.dumps(
+        _sanitize_json_value(value),
+        ensure_ascii=False,
+        sort_keys=True,
+        allow_nan=False,
+        default=str,
+    )
 
 
 def _truncate_code_head_tail(code: str, keep_chars: int) -> str:

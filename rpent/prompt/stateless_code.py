@@ -161,7 +161,8 @@ def system_prompt(
 
 
 _PROTECTED_SECTION_RE = re.compile(
-    r"(?m)^(?:#{1,6}\s+)?(?:API REFERENCE|TASK)\s*:",
+    r"(?im)(?:^═+\s*\n\s*(?:Robot operating knowledge|API reference)\s*\n\s*═+"
+    r"|^(?:#{1,6}\s+)?(?:API REFERENCE|TASK)\s*:)",
 )
 
 

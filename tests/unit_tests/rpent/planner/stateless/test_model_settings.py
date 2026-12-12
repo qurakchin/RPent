@@ -198,13 +198,7 @@ def test_should_omit_reasoning_effort_and_validate_reasoning_overrides() -> None
     validate_reasoning_overrides("high", ModelRequestOverrides(temperature=0.1))
     validate_reasoning_overrides(
         "high",
-        ModelRequestOverrides(
-            omit_reasoning_effort=True, extra_body={"reasoning_effort": "low"}
-        ),
-    )
-    validate_reasoning_overrides(
-        None,
-        ModelRequestOverrides(extra_body={"reasoning_effort": "low"}),
+        ModelRequestOverrides(extra_body={"reasoning_effort": "high"}),
     )
     # Rejects contradictory enable_thinking=False + extra_body.reasoning_effort.
     with pytest.raises(ValueError, match="enable_thinking=false"):
@@ -229,7 +223,32 @@ def test_should_omit_reasoning_effort_and_validate_reasoning_overrides() -> None
             ),
         )
 
-    # Rejects conflict when extra_body.reasoning_effort is set without omitting.
+    # Rejects extra_body.reasoning_effort when reasoning effort is omitted.
+    with pytest.raises(ValueError, match="omit_reasoning_effort=true"):
+        validate_reasoning_overrides(
+            "high",
+            ModelRequestOverrides(
+                omit_reasoning_effort=True,
+                extra_body={"reasoning_effort": "high"},
+            ),
+        )
+    with pytest.raises(ValueError, match="omitted reasoning_effort"):
+        validate_reasoning_overrides(
+            None,
+            ModelRequestOverrides(extra_body={"reasoning_effort": "low"}),
+        )
+    with pytest.raises(ValueError, match="omitted reasoning_effort"):
+        validate_reasoning_overrides(
+            "none",
+            ModelRequestOverrides(
+                extra_body={
+                    "reasoning_effort": "none",
+                    "chat_template_kwargs": {},
+                }
+            ),
+        )
+
+    # Rejects conflict when extra_body.reasoning_effort differs from --reasoning-effort.
     with pytest.raises(ValueError, match="extra_body.reasoning_effort conflicts"):
         validate_reasoning_overrides(
             "high",
@@ -334,19 +353,41 @@ def test_build_model_settings_for_generic_anthropic_and_openai_models() -> None:
         reasoning_effort="high",
         overrides=ModelRequestOverrides(
             omit_reasoning_effort=True,
-            extra_body={"reasoning_effort": "low"},
+            extra_body={"custom": "value"},
         ),
     )
     assert "openai_reasoning_effort" not in oai_omitted
-    assert oai_omitted["extra_body"] == {"reasoning_effort": "low"}
+    assert oai_omitted["extra_body"] == {"custom": "value"}
 
-    # Conflicting extra_body.reasoning_effort raises ValueError.
+    # Matching extra_body.reasoning_effort is allowed.
+    oai_matching = build_model_settings(
+        openai_model,
+        max_tokens=4096,
+        reasoning_effort="high",
+        overrides=ModelRequestOverrides(extra_body={"reasoning_effort": "high"}),
+    )
+    assert oai_matching["openai_reasoning_effort"] == "high"
+    assert oai_matching["extra_body"] == {"reasoning_effort": "high"}
+
+    # Mismatched extra_body.reasoning_effort raises ValueError.
     with pytest.raises(ValueError, match="extra_body.reasoning_effort conflicts"):
         build_model_settings(
             openai_model,
             max_tokens=4096,
             reasoning_effort="high",
             overrides=ModelRequestOverrides(extra_body={"reasoning_effort": "low"}),
+        )
+
+    # omit_reasoning_effort=True with extra_body.reasoning_effort raises ValueError.
+    with pytest.raises(ValueError, match="omit_reasoning_effort=true"):
+        build_model_settings(
+            openai_model,
+            max_tokens=4096,
+            reasoning_effort="high",
+            overrides=ModelRequestOverrides(
+                omit_reasoning_effort=True,
+                extra_body={"reasoning_effort": "high"},
+            ),
         )
 
     # Confirm type imports are referenced cleanly.

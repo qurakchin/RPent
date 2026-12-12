@@ -23,7 +23,12 @@ import pytest
 from pydantic_ai import ModelRequest, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 
-from rpent.planner.base import PlannerCancellation, build_api_model, run_planner_loop
+from rpent.planner.base import (
+    PlannerCancellation,
+    build_api_model,
+    cancel_and_wait,
+    run_planner_loop,
+)
 
 
 @pytest.mark.parametrize("source", ["argument", "environment", "override"])
@@ -141,3 +146,12 @@ def test_planner_cancellation_from_another_thread_finishes_solve():
         with pytest.raises(asyncio.CancelledError):
             result.result(timeout=3)
     assert finished.is_set()
+
+
+def test_cancel_and_wait_propagates_boolean_result() -> None:
+    async def _run() -> None:
+        assert await cancel_and_wait(lambda: False) is False
+        assert await cancel_and_wait(lambda: True) is True
+        assert await cancel_and_wait(lambda: None) is True
+
+    asyncio.run(_run())

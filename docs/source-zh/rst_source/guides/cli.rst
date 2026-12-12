@@ -50,14 +50,14 @@
      - ``8192``
      - 仅 ``api``：每次模型回复的 token 上限。
    * - ``--context-window``
-     - ``—``\ （``--policy-mode stateless`` 下为 ``300000``）
-     - 适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝此参数）。有状态 ``api`` 下用于指定上下文窗口上限（整数 token 数，占用达 80% 时触发压缩，默认识别模型上下文长度或回退到 200K token）；``--policy-mode stateless`` 下用于设置按 ``UTF-8 字节数 // 3`` 估算的历史预算，默认 ``300000``。见 :ref:`planner-api` 和 :ref:`pyrua-stateless`。
+     - ``—``\ （``stateless`` 下 ``api`` 为模型长度 / ``300000``，``codex`` 为 ``300000``）
+     - 适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝此参数）。有状态 ``api`` 下用于指定上下文窗口上限（整数 token 数，占用达 80% 时触发压缩，默认识别模型上下文长度或回退到 200K token）；``--policy-mode stateless`` 下用于设置按 ``UTF-8 字节数 // 3`` 估算的历史预算，其中 ``api`` 优先解析模型上下文窗口并在无法获取时回退到 ``300000``\ ，``codex`` 直接默认 ``300000``。见 :ref:`planner-api` 和 :ref:`pyrua-stateless`。
    * - ``--reasoning-effort``
      - ``api``：``high``；``--policy-mode stateless``\ （``api`` / ``codex``）：``high``；其他 CLI/SDK 规划器：``none``
      - 在线规划器的推理强度：``none``、``low``、``medium``、``high`` 或 ``xhigh``，实际支持取决于后端和模型（Gemini CLI 最高支持 ``high``；对 Gemini CLI 和 OpenCode，``none`` 表示沿用 CLI 配置）。在我们的 LIBERO Pro Long 评测中，关闭 reasoning 将平均运行时间从约 13.2 分钟缩短至 7.9 分钟（约 40%）。较高强度可能提升任务成功率，但也有可能增大任务完成时间。
    * - ``--model-settings``
      - ``—``
-     - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖模型请求参数。支持 ``parallel_tool_calls``、``temperature``、``top_p``、``presence_penalty``、``seed``、``extra_body``、``omit_reasoning_effort`` 和 ``tool_choice``\ （``tool_choice`` 仅允许在 ``--policy-mode stateless`` 下使用，且仅接受 ``"auto"``）。拒绝未知键；若设置 ``extra_body.reasoning_effort``，必须同时设置 ``omit_reasoning_effort: true``\ （或通过其他方式省略顶层推理强度参数）。见 :ref:`planner-api`。
+     - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖模型请求参数。支持 ``parallel_tool_calls``、``temperature``、``top_p``、``presence_penalty``、``seed``、``extra_body``、``omit_reasoning_effort`` 和 ``tool_choice``\ （``tool_choice`` 仅允许在 ``--policy-mode stateless`` 下使用，且仅接受 ``"auto"``）。拒绝未知键；``extra_body.reasoning_effort`` 仅在与生效的 ``--reasoning-effort`` 一致时允许使用，若 ``omit_reasoning_effort`` 为 ``true``\ 、``extra_body.chat_template_kwargs.enable_thinking`` 为 ``false``\ 、顶层推理强度已被其他方式省略，或取值与 ``--reasoning-effort`` 不一致则会报错拒绝。见 :ref:`planner-api`。
    * - ``--planner-timeout-s``
      - ``—``
      - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。默认按优先级取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``。

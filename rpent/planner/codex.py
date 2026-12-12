@@ -103,7 +103,7 @@ class CodexPlanner(Planner):
         output_dir: str,
         dashboard_events: DashboardEventSink,
         repo_root: str | Path | None = None,
-        timeout_s: int = 600,
+        timeout_s: float | None = None,
         extra_dirs: list[str] | None = None,
         output_path: str | Path | None = None,
         model: str | None = None,
@@ -119,7 +119,9 @@ class CodexPlanner(Planner):
         self._output_dir = str(output_dir)
         self._explicit_repo_root = str(repo_root) if repo_root is not None else None
         self._repo_root = self._explicit_repo_root or str(get_repo_root())
-        self._timeout_s = timeout_s
+        self._timeout_s = (
+            timeout_s if stateless else (600 if timeout_s is None else timeout_s)
+        )
         self._extra_dirs = extra_dirs or []
         self._output_path = Path(output_path) if output_path else None
         self._model = model or os.environ.get("CODEX_MODEL", None)
@@ -187,6 +189,7 @@ class CodexPlanner(Planner):
                 dashboard_interaction=dashboard_interaction,
                 input_queue=input_queue,
                 trace_root=trace_root,
+                cancellation=cancellation,
             )
             if self._stateless
             else self._solve(
@@ -204,7 +207,7 @@ class CodexPlanner(Planner):
         )
         result = None
         try:
-            result = run_planner_loop(coro, cancellation)
+            result = run_planner_loop(coro, None if self._stateless else cancellation)
             return result
         finally:
             try:
@@ -229,6 +232,7 @@ class CodexPlanner(Planner):
         dashboard_interaction: DashboardInteractionPort | None = None,
         input_queue: queue.Queue[str | None] | None = None,
         trace_root: Path | None = None,
+        cancellation: PlannerCancellation | None = None,
     ) -> PlannerResult:
         """Run one stateless Codex session with ephemeral threads per turn."""
         from rpent.planner.stateless.codex_driver import run_stateless_codex
@@ -254,6 +258,7 @@ class CodexPlanner(Planner):
             finalize_trace=False,
             dashboard_interaction=dashboard_interaction,
             input_queue=input_queue,
+            cancellation=cancellation,
         )
 
     async def _solve(

@@ -220,6 +220,13 @@ def _run_dashboard_task(
     task_args = copy.copy(args)
     for name, value in claimed.request.items():
         setattr(task_args, name, value)
+    if task_args.policy_mode == "stateless" and "codex_sandbox" not in claimed.request:
+        explicit = getattr(args, "codex_sandbox_explicit", None)
+        if explicit is False or (
+            explicit is None
+            and getattr(task_args, "codex_sandbox", None) in (None, "full-access")
+        ):
+            task_args.codex_sandbox = "read-only"
     if task_args.explore and not robot_spec.supports_exploration:
         raise ValueError(f"--explore is not supported for robot {robot_spec.name!r}")
     if task_args.explore and is_code_policy(task_args.policy_mode):
@@ -396,7 +403,7 @@ def _run_dashboard_task(
                         context_window=args.context_window,
                         planner_timeout_s=args.planner_timeout_s,
                         reasoning_effort=args.reasoning_effort,
-                        codex_sandbox=args.codex_sandbox,
+                        codex_sandbox=task_args.codex_sandbox,
                         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
                         dashboard_events=state,
                         no_images=args.no_images,

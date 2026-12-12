@@ -321,23 +321,18 @@ class StatelessCodePolicyTools(CodePolicyTools):
     def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
         declaration = self._declarations.get(name)
         is_readonly = bool(declaration.readonly) if declaration is not None else False
-        uncertain_on_error = self._uncertain_on_error(name)
         if not is_readonly and name != "finish" and name not in OPERATOR_TOOLS:
             terminal_status = self._terminal_episode_status()
             if terminal_status is not None:
-                raise RuntimeError(
-                    f"Episode already {terminal_status}; cannot call '{name}'. "
-                    "Call robo.finish(...) to conclude the task."
-                )
-        try:
-            return super()._dispatch(name, arguments)
-        except CodePolicyCallLimitError:
-            raise
-        except BaseException:
-            if uncertain_on_error:
-                with self._turn_lock:
-                    self._execution_uncertain = True
-            raise
+                return {
+                    "error": (
+                        f"Episode already {terminal_status}; cannot call '{name}'."
+                    ),
+                    "terminated": terminal_status == "terminated",
+                    "truncated": terminal_status == "truncated",
+                    "hint": "Call robo.finish(...) to complete the task.",
+                }
+        return super()._dispatch(name, arguments)
 
     def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         uncertain_on_error = self._uncertain_on_error(name)

@@ -141,7 +141,7 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
                     "arguments": {"dx": 0.1},
                     "result": {
                         "moved": True,
-                        "state": {"should_be_stripped": True},
+                        "state": {"kept_without_result_key": True},
                         "image": "top-level-img",
                     },
                     "error": "soft warning",
@@ -225,7 +225,11 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
         },
         {
             "act": {"primitive": "move", "dx": 0.1},
-            "result": {"moved": True, "error": "soft warning"},
+            "result": {
+                "moved": True,
+                "state": {"kept_without_result_key": True},
+                "error": "soft warning",
+            },
         },
     ]
 
@@ -481,3 +485,51 @@ def test_oversized_last_record_code_is_bounded_truncated_when_fail_closed_false(
     assert last_entry["act_feedback"] == [
         {"act": {"primitive": "move", "dx": 0.1}, "result": {"ok": True}}
     ]
+
+
+def test_history_sanitizes_non_finite_floats_with_strict_json() -> None:
+    store = HistoryStore()
+    store.append_cell(
+        CellRecord(
+            cell_id=1,
+            turn=0,
+            code="robo.move(dx=float('nan'))",
+            calls=(
+                {
+                    "tool": "move",
+                    "arguments": {"dx": float("nan"), "dy": float("inf")},
+                    "result": {
+                        "distance": float("-inf"),
+                        "nested": [1.0, float("nan")],
+                    },
+                },
+            ),
+        )
+    )
+    obs = ObservationSnapshot(
+        state={"ee_pos": [0.1, float("nan"), float("inf")]},
+        text="obs",
+    )
+
+    rendered = render_history_first_prompt(
+        task_prompt="Handle non-finite floats.",
+        history=store,
+        observation=obs,
+        turn=1,
+        max_turns=5,
+    )
+
+    def _reject_constant(token: str) -> Any:
+        raise AssertionError(f"invalid JSON token emitted: {token}")
+
+    # Parse every JSON line with strict constant rejection (no bare NaN/Infinity).
+    _, entries, ctx, _ = _parse_rendered_prompt(rendered)
+    for line in rendered.splitlines():
+        if line.startswith("{"):
+            json.loads(line, parse_constant=_reject_constant)
+
+    assert entries[0]["act_feedback"][0]["act"]["dx"] == "nan"
+    assert entries[0]["act_feedback"][0]["act"]["dy"] == "inf"
+    assert entries[0]["act_feedback"][0]["result"]["distance"] == "-inf"
+    assert entries[0]["act_feedback"][0]["result"]["nested"] == [1.0, "nan"]
+    assert ctx["observation"]["ee_pos"] == [0.1, "nan", "inf"]

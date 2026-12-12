@@ -119,23 +119,25 @@ Key differences from ``--policy-mode code``:
 
 - **Supported planners:** ``api`` and ``codex`` only (passing ``stateless``
   with ``claude_code``, ``gemini_cli``, ``opencode``, or ``flash`` is an
-  error). Both ``--tui`` and ``--dashboard`` are supported.
+  error). Both ``--tui`` and ``--dashboard`` are supported; in stateless mode,
+  ``--tui`` runs the initial task and supports cancellation/interruption,
+  without interactive multi-turn follow-up prompts after the run finishes.
 - **One cell per turn:** Only the ``python`` tool is exposed, and at most one
   ``python(code=...)`` cell is accepted per turn; additional calls in the same
   turn are rejected. For ``codex``, each turn runs on an ephemeral Codex thread
   with client-side Codex tools and host skills disabled (see
   :ref:`planner-codex-isolation`).
-- **Single-copy history rewriting (``full_feedback.history_first.v1``):** Each
-  turn renders a fresh prompt containing ``TASK``, all prior cells with their
-  complete structured ``robo.*`` ACT receipts (using
-  ``single_copy_cells_and_acts.v1`` and ``structured_no_process_logs.v1``,
-  which omits raw ``stdout``/``stderr`` logs and repeated state/image blobs),
-  and ``CURRENT_CONTEXT`` (latest observation, ``namespace_epoch``, execution
-  limits, remaining cell budget, and current observation images unless
-  ``--no-images`` is set). When the estimated prompt size (``UTF-8 bytes // 3``
-  plus ``1200`` tokens per attached image) exceeds ``--context-window``
-  (default ``300000``), older entries are compacted and dropped before failing
-  closed with ``token_window_exceeded``.
+- **Single-copy history-first rewriting:** Each turn renders a fresh prompt
+  containing ``TASK``, all prior cells with their complete structured
+  ``robo.*`` ACT receipts (kept as a single copy without raw
+  ``stdout``/``stderr`` process logs or repeated historical state/image
+  blobs), and ``CURRENT_CONTEXT`` (latest observation, ``namespace_epoch``,
+  execution limits, remaining cell budget, and current observation images
+  unless ``--no-images`` is set). When the estimated prompt size
+  (``UTF-8 bytes // 3`` plus ``1200`` tokens per attached image) exceeds
+  ``--context-window`` (for ``api``, the model's context window falling back
+  to ``300000`` if unavailable; for ``codex``, ``300000``), older entries are
+  compacted and dropped before failing closed with ``token_window_exceeded``.
 - **Namespace persistence and resets:** Normal Python exceptions keep the
   Python namespace intact for the next turn. If a cell times out, crashes, or
   is cancelled, the worker restarts, ``namespace_reset`` becomes ``true``, and
@@ -169,7 +171,7 @@ Key differences from ``--policy-mode code``:
      - ``read-only``
    * - ``--context-window``
      - Model length / 200K (``api`` only)
-     - ``300000`` (both ``api`` and ``codex``)
+     - Model length / ``300000`` fallback (``api``); ``300000`` (``codex``)
 
 Example command on LIBERO-PRO with Codex:
 
@@ -256,21 +258,23 @@ Troubleshoot a Run
   seconds and 100 robot calls per cell in ``code`` mode, or 600 seconds and 32
   robot calls per cell in ``stateless`` mode (both including tool calls). Set
   ``--code-timeout-s`` or ``--code-max-calls`` to adjust them.
-- **Codex stateless mode refuses to start because of host ``mcp_servers``.**
+- **Codex stateless mode refuses to start due to host MCP servers.**
   Stateless Codex rejects host or project ``config.toml`` files that declare
   ``[mcp_servers.rpent]`` or any active extra ``mcp_servers``. Remove or
   disable conflicting entries, or isolate RPent with a separate ``CODEX_HOME``
   (see :ref:`planner-codex-isolation`).
-- **Stateless run stops with ``token_window_exceeded``.** Even after compacting
-  and dropping older history entries, the rendered
-  ``full_feedback.history_first.v1`` prompt exceeded the token budget (default
-  ``300000``, estimated via ``UTF-8 bytes // 3``). Increase ``--context-window``
-  if your model supports a larger window, or pass ``--no-images`` to reduce
-  per-turn image tokens.
-- **Stateless run ends with ``model_returned_without_code`` or rejects extra
-  tool calls.** Stateless mode accepts at most one ``python(code=...)`` call
-  per turn. For API endpoints that need an explicit tool-choice setting, pass
-  ``--model-settings '{"tool_choice": "auto"}'`` (see :ref:`planner-api`).
+- **Stateless run stops with a token-window error** (``token_window_exceeded``).
+  Even after compacting and dropping older history entries, the rendered
+  history-first prompt exceeded the token budget (for ``api``, the model's
+  context window falling back to ``300000`` if unavailable; for ``codex``,
+  ``300000``; estimated via ``UTF-8 bytes // 3``). Increase
+  ``--context-window`` if your model supports a larger window, or pass
+  ``--no-images`` to reduce per-turn image tokens.
+- **Stateless run ends without code or rejects extra tool calls**
+  (``model_returned_without_code``). Stateless mode accepts at most one
+  ``python(code=...)`` call per turn. For API endpoints that need an explicit
+  tool-choice setting, pass ``--model-settings '{"tool_choice": "auto"}'``
+  (see :ref:`planner-api`).
 
 If a cell times out or is cancelled, RPent stops the Python process,
 clears its variables, and waits for active robot calls to end. Completed

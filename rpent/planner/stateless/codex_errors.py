@@ -17,14 +17,13 @@
 from __future__ import annotations
 
 import contextlib
-import re
 from collections.abc import Mapping
-from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
 
 import openai_codex
 
+from rpent.planner.stateless.retry import classify_error as _classify_retry_error
 from rpent.planner.utils.sdk import get_field, unwrap
 
 ErrorKind = Literal["transient", "non_retryable", "unknown"]
@@ -35,73 +34,19 @@ _CODEX_NON_RETRYABLE_TOKENS: tuple[str, ...] = (
     "lacked confirmed terminal state",
     "post-accept interrupt timed out",
     "ended with unexpected status",
-)
-
-_BASE_NON_RETRYABLE_PATTERNS: tuple[str, ...] = (
-    "invalid api key",
     "incorrect api key",
-    "invalid_api_key",
-    "authentication failed",
-    "authentication_failed",
-    "insufficient_quota",
     "context_length_exceeded",
     "context length exceeded",
     "context window exceeded",
-    "model_not_found",
     "model not found",
     "permission denied",
     "access denied",
     "invalid_request_error",
     "billing hard limit",
-    "unauthorized",
-    "forbidden",
-    "quota exceeded",
-    "usage limit exceeded",
-    "usage_limit_exceeded",
-    "hit your usage limit",
-    "spend limit exceeded",
-    "api_key_spend_limit_exceeded",
-    "session_budget_exceeded",
 )
 
-_NON_RETRYABLE_HTTP_RE = re.compile(
-    r"(?:^\s*(401|403)\s*$"
-    r"|(?:http(?:\s+status)?|status(?:\s+code)?|unexpected\s+status"
-    r"|http_status_code|httpstatuscode|error\s+code|code)\s*[:=]?\s*(401|403)\b"
-    r"|\b(401|403)\s+(?:unauthorized|forbidden)\b)",
-    re.IGNORECASE,
-)
-
-_TRANSIENT_HTTP_RE = re.compile(
-    r"(?:^\s*(408|429|500|502|503|504)\s*$"
-    r"|(?:http(?:\s+status)?|status(?:\s+code)?|unexpected\s+status"
-    r"|http_status_code|httpstatuscode|error\s+code|code)\s*[:=]?\s*"
-    r"(408|429|500|502|503|504)\b"
-    r"|\b(408|429|500|502|503|504)\s+(?:request\s+timeout|too\s+many\s+requests"
-    r"|internal\s+server\s+error|bad\s+gateway|service\s+unavailable"
-    r"|gateway\s+timeout)\b)",
-    re.IGNORECASE,
-)
-
-_BASE_TRANSIENT_PATTERNS: tuple[str, ...] = (
-    "at capacity",
-    "rate limit",
-    "rate_limit",
-    "too many requests",
-    "server overloaded",
-    "overloaded",
-    "service unavailable",
-    "temporarily unavailable",
-    "bad gateway",
-    "gateway timeout",
-    "connection reset",
+_CODEX_EXTRA_TRANSIENT_PATTERNS: tuple[str, ...] = (
     "connection refused",
-    "connection aborted",
-    "broken pipe",
-    "stream disconnected",
-    "timed out",
-    "timeout",
-    "internal server error",
     "eof occurred",
     "try again",
 )
@@ -155,16 +100,6 @@ _TEXT_KEYS: tuple[str, ...] = (
     "detail",
     "details",
 )
-
-
-@dataclass(frozen=True)
-class CodexErrorClassification:
-    """Structured classification outcome for a Codex turn/stream failure."""
-
-    kind: ErrorKind
-    is_capacity: bool
-    retryable: bool
-    retry_kind: str | None = None
 
 
 def _norm_code(value: str) -> str:
@@ -247,11 +182,10 @@ def _walk_codex_error(
 
 
 def _classify_base_error(items: tuple[Any, ...], texts: list[str]) -> ErrorKind:
-    lower_texts = [t.lower() for t in texts if t]
-    if any(
-        p in txt for txt in lower_texts for p in _BASE_NON_RETRYABLE_PATTERNS
-    ) or any(_NON_RETRYABLE_HTTP_RE.search(txt) for txt in texts if txt):
+    base_kind = _classify_retry_error(*items, *texts)
+    if base_kind == "non_retryable":
         return "non_retryable"
+    lower_texts = [t.lower() for t in texts if t]
     for item in items:
         if isinstance(
             item,
@@ -268,9 +202,9 @@ def _classify_base_error(items: tuple[Any, ...], texts: list[str]) -> ErrorKind:
             with contextlib.suppress(Exception):
                 if openai_codex.is_retryable_error(item):
                     return "transient"
-    if any(p in txt for txt in lower_texts for p in _BASE_TRANSIENT_PATTERNS) or any(
-        _TRANSIENT_HTTP_RE.search(txt) for txt in texts if txt
-    ):
+    if base_kind == "transient":
+        return "transient"
+    if any(p in txt for txt in lower_texts for p in _CODEX_EXTRA_TRANSIENT_PATTERNS):
         return "transient"
     return "unknown"
 
@@ -303,33 +237,6 @@ def classify_codex_error(*items: Any) -> tuple[ErrorKind, bool]:
     ):
         return "transient", capacity
     return "unknown", capacity
-
-
-def classify_codex_failure(
-    *items: Any, retry_count: int = 0
-) -> CodexErrorClassification:
-    """Classify a Codex turn/stream failure into retryable decision and retry kind."""
-    kind, is_capacity = classify_codex_error(*items)
-    if kind == "non_retryable":
-        return CodexErrorClassification(
-            kind="non_retryable",
-            is_capacity=False,
-            retryable=False,
-            retry_kind=None,
-        )
-    retryable = is_capacity or kind == "transient" or retry_count > 0
-    if is_capacity:
-        retry_kind: str | None = "capacity_fast_retry"
-    elif retryable:
-        retry_kind = "timeout_or_other"
-    else:
-        retry_kind = None
-    return CodexErrorClassification(
-        kind=kind,
-        is_capacity=is_capacity,
-        retryable=retryable,
-        retry_kind=retry_kind,
-    )
 
 
 def is_capacity_error(*items: Any) -> bool:

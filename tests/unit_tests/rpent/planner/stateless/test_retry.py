@@ -491,51 +491,181 @@ def test_build_stop_info_categories_and_handoff_defaults() -> None:
     from rpent.planner.stateless.artifacts import build_stop_info
     from rpent.planner.stop import STOP_CATEGORIES
 
-    for reason, expected_cat, expected_delivery, expected_allow in (
-        ("finish", "finish", True, False),
-        ("native_task_success", "finish", True, False),
-        ("model_output", "completed", True, False),
-        ("model_returned_without_code", "completed", True, False),
+    for reason, expected_cat, expected_delivery, expected_certain in (
+        ("finish", "finish", True, True),
+        ("native_task_success", "finish", True, True),
+        ("model_output", "completed", True, True),
+        ("model_returned_without_code", "completed", True, True),
         ("wall_budget_exhausted", "timeout", True, True),
         ("timeout", "timeout", True, True),
         ("response_truncated", "budget", True, True),
-        ("retry_wall_budget_exhausted", "error", False, False),
-        ("host_error", "error", False, False),
-        ("planner_error", "error", False, False),
+        ("retry_wall_budget_exhausted", "error", False, True),
+        ("host_error", "error", False, True),
+        ("planner_error", "error", False, True),
         ("execution_state_unknown", "error", False, False),
-        ("cancelled", "cancelled", True, False),
-        ("token_window_exceeded", "budget", True, False),
-        ("tool_limit", "budget", True, False),
+        ("cancelled", "cancelled", True, True),
+        ("token_window_exceeded", "budget", True, True),
+        ("tool_limit", "budget", True, True),
     ):
         info = build_stop_info(reason=reason)
         assert info["category"] in STOP_CATEGORIES
         assert info["category"] == expected_cat
         assert info["result_delivery_complete"] is expected_delivery
-        assert info["allow_new_session"] is expected_allow
+        assert info["execution_certain"] is expected_certain
+        assert info["allow_new_session"] is False
         assert info["cleanup_complete"] is True
         assert info["process_interrupted"] is False
         assert "error_preceded_cancel" not in info
 
         handoff = exploration_handoff(PlannerResult(stop_info=info))
-        assert handoff == ("recover" if expected_allow else "stop")
+        assert handoff == "stop"
 
-    # execution_certain=False or cleanup_complete=False blocks allow_new_session even on wall_budget_exhausted.
-    assert (
-        build_stop_info(reason="wall_budget_exhausted", execution_certain=False)[
-            "allow_new_session"
-        ]
-        is False
+    # Explicit allow_new_session=True is still honored when caller requests it.
+    explicit_allow = build_stop_info(
+        reason="wall_budget_exhausted", allow_new_session=True
     )
-    assert (
-        build_stop_info(reason="wall_budget_exhausted", cleanup_complete=False)[
-            "allow_new_session"
-        ]
-        is False
+    assert explicit_allow["allow_new_session"] is True
+    assert exploration_handoff(PlannerResult(stop_info=explicit_allow)) == "recover"
+
+    # execution_state_unknown forces execution_certain=False even if True is passed.
+    unknown_state = build_stop_info(
+        reason="execution_state_unknown", execution_certain=True
     )
+    assert unknown_state["execution_certain"] is False
+
+    # process_interrupted=True forces result_delivery_complete=False even if True is passed.
     flagged = build_stop_info(
         reason="cancelled",
+        result_delivery_complete=True,
         process_interrupted=True,
         error_preceded_cancel=True,
     )
     assert flagged["process_interrupted"] is True
+    assert flagged["result_delivery_complete"] is False
     assert flagged["error_preceded_cancel"] is True
+
+
+def test_run_with_transient_retries_enforce_outer_timeout_false_and_non_retryable_precedence() -> (
+    None
+):
+    class _PostAcceptTimeoutError(TimeoutError):
+        def __init__(self, message: str) -> None:
+            super().__init__(message)
+            self.cleanup_incomplete = True
+
+    async def _run() -> None:
+        now = time.monotonic()
+        budget = RetryBudget(
+            turn_timeout_s=10.0,
+            wall_timeout_s=0.1,
+            started=now,
+            max_retries=3,
+            backoffs_s=(0.0,),
+            jitter=False,
+        )
+        seen_timeouts: list[float | None] = []
+
+        async def _post_accept_op(attempt_timeout_s: float | None) -> str:
+            seen_timeouts.append(attempt_timeout_s)
+            # Sleep slightly longer than attempt_timeout_s; with enforce_outer_timeout=False
+            # asyncio.wait_for must NOT preempt this coroutine.
+            await asyncio.sleep(0.15)
+            raise _PostAcceptTimeoutError("post-accept timeout with incomplete cleanup")
+
+        with pytest.raises(_PostAcceptTimeoutError, match="incomplete cleanup"):
+            await run_with_transient_retries(
+                _post_accept_op,
+                budget=budget,
+                turn=1,
+                is_retryable=lambda exc: not getattr(exc, "cleanup_incomplete", False),
+                enforce_outer_timeout=False,
+            )
+        assert len(seen_timeouts) == 1
+        assert seen_timeouts[0] is not None and seen_timeouts[0] > 0
+
+    asyncio.run(_run())
+
+
+def test_clamped_wall_timeout_respects_has_executed_cells() -> None:
+    async def _run() -> None:
+        # 0 cells executed -> retry_blocked=True (retry_wall_budget_exhausted).
+        budget_zero = RetryBudget(
+            turn_timeout_s=10.0,
+            wall_timeout_s=0.12,
+            started=time.monotonic(),
+            max_retries=3,
+            backoffs_s=(0.0,),
+            jitter=False,
+        )
+
+        async def _slow(_: float | None) -> str:
+            await asyncio.sleep(1.0)
+            return "never"
+
+        with pytest.raises(WallBudgetExhaustedError) as exc_zero:
+            await run_with_transient_retries(
+                _slow,
+                budget=budget_zero,
+                turn=0,
+                has_executed_cells=lambda: False,
+            )
+        assert exc_zero.value.retry_blocked is True
+        assert exc_zero.value.stop_reason == "retry_wall_budget_exhausted"
+
+        # >=1 cells executed -> retry_blocked=False (wall_budget_exhausted).
+        budget_nonzero = RetryBudget(
+            turn_timeout_s=10.0,
+            wall_timeout_s=0.12,
+            started=time.monotonic(),
+            max_retries=3,
+            backoffs_s=(0.0,),
+            jitter=False,
+        )
+        with pytest.raises(WallBudgetExhaustedError) as exc_nonzero:
+            await run_with_transient_retries(
+                _slow,
+                budget=budget_nonzero,
+                turn=1,
+                has_executed_cells=lambda: True,
+            )
+        assert exc_nonzero.value.retry_blocked is False
+        assert exc_nonzero.value.stop_reason == "wall_budget_exhausted"
+
+    asyncio.run(_run())
+
+
+def test_clamped_wall_timeout_on_retry_attempt_sets_retry_blocked() -> None:
+    async def _run() -> None:
+        calls = 0
+
+        async def _transient_then_timeout(_: float | None) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _StatusError("overloaded", status_code=503)
+            await asyncio.sleep(1.0)
+            return "never"
+
+        budget = RetryBudget(
+            turn_timeout_s=10.0,
+            wall_timeout_s=0.12,
+            started=time.monotonic(),
+            max_retries=3,
+            backoffs_s=(0.0,),
+            jitter=False,
+        )
+        stats = RetryStats()
+        with pytest.raises(WallBudgetExhaustedError) as exc_info:
+            await run_with_transient_retries(
+                _transient_then_timeout,
+                budget=budget,
+                stats=stats,
+                turn=1,
+                has_executed_cells=lambda: True,
+            )
+        assert calls == 2
+        assert exc_info.value.retry_blocked is True
+        assert exc_info.value.stop_reason == "retry_wall_budget_exhausted"
+        assert stats.attempts[-1].get("clamped_wall") is True
+
+    asyncio.run(_run())

@@ -26,9 +26,7 @@ import pytest
 from rpent.planner.stateless.codex_errors import (
     _NON_RETRYABLE_CODEX_CODES,
     _TRANSIENT_CODEX_CODES,
-    CodexErrorClassification,
     classify_codex_error,
-    classify_codex_failure,
     is_capacity_error,
 )
 
@@ -104,28 +102,12 @@ def test_all_15_non_retryable_codex_codes(code: str) -> None:
     payload = {"codex_error_info": code}
     assert classify_codex_error(payload) == ("non_retryable", False)
 
-    result = classify_codex_failure(payload, retry_count=2)
-    assert result == CodexErrorClassification(
-        kind="non_retryable",
-        is_capacity=False,
-        retryable=False,
-        retry_kind=None,
-    )
-
 
 @pytest.mark.parametrize("code", TRANSIENT_CODES)
 def test_all_9_transient_codex_codes(code: str) -> None:
-    """Every transient Codex error code classifies as transient and retryable."""
+    """Every transient Codex error code classifies as transient."""
     payload = {"codex_error_info": code}
     assert classify_codex_error(payload) == ("transient", False)
-
-    result = classify_codex_failure(payload)
-    assert result == CodexErrorClassification(
-        kind="transient",
-        is_capacity=False,
-        retryable=True,
-        retry_kind="timeout_or_other",
-    )
 
 
 def test_nested_codex_error_info_and_camelcase_normalization() -> None:
@@ -214,11 +196,11 @@ def test_non_retryable_takes_precedence_over_transient_and_capacity() -> None:
         "message": "at capacity",
     }
     assert classify_codex_error(mixed_code) == ("non_retryable", False)
-    assert classify_codex_failure(mixed_code, retry_count=3).retryable is False
+    assert is_capacity_error(mixed_code) is False
 
 
-def test_capacity_pattern_detection_and_fast_retry_kind() -> None:
-    """Capacity error text triggers is_capacity=True and capacity_fast_retry."""
+def test_capacity_pattern_detection() -> None:
+    """Capacity error text triggers is_capacity=True."""
     payload = {
         "message": "The selected model is currently AT CAPACITY. Please retry.",
         "will_retry": True,
@@ -226,18 +208,9 @@ def test_capacity_pattern_detection_and_fast_retry_kind() -> None:
     assert is_capacity_error(payload) is True
     assert classify_codex_error(payload) == ("transient", True)
 
-    classification = classify_codex_failure(payload)
-    assert classification == CodexErrorClassification(
-        kind="transient",
-        is_capacity=True,
-        retryable=True,
-        retry_kind="capacity_fast_retry",
-    )
-
     # Nested additionalDetails text also triggers capacity detection.
     nested = {"error": {"additionalDetails": "Upstream pool at capacity"}}
     assert is_capacity_error(nested) is True
-    assert classify_codex_failure(nested).retry_kind == "capacity_fast_retry"
 
 
 def test_exception_types_and_text_patterns() -> None:
@@ -266,25 +239,9 @@ def test_exception_types_and_text_patterns() -> None:
     )
 
 
-def test_unknown_error_retry_count_behavior() -> None:
-    """Unknown errors are non-retryable at retry_count=0 but retryable if retried."""
+def test_unknown_error_classification() -> None:
+    """Unrecognized errors classify as unknown without capacity flag."""
     assert classify_codex_error("some unrecognized failure") == ("unknown", False)
-
-    no_retries = classify_codex_failure("some unrecognized failure", retry_count=0)
-    assert no_retries == CodexErrorClassification(
-        kind="unknown",
-        is_capacity=False,
-        retryable=False,
-        retry_kind=None,
-    )
-
-    with_retries = classify_codex_failure("some unrecognized failure", retry_count=1)
-    assert with_retries == CodexErrorClassification(
-        kind="unknown",
-        is_capacity=False,
-        retryable=True,
-        retry_kind="timeout_or_other",
-    )
 
 
 @pytest.mark.parametrize(
@@ -303,7 +260,6 @@ def test_unknown_error_retry_count_behavior() -> None:
 def test_plain_text_non_retryable_http_status_regex(text: str) -> None:
     """Plain-text HTTP 401/403 messages classify as non_retryable."""
     assert classify_codex_error(text) == ("non_retryable", False)
-    assert classify_codex_failure(text, retry_count=2).retryable is False
 
 
 @pytest.mark.parametrize(
@@ -325,7 +281,6 @@ def test_plain_text_non_retryable_http_status_regex(text: str) -> None:
 def test_plain_text_transient_http_status_regex(text: str) -> None:
     """Plain-text HTTP 408/429/5xx messages classify as transient."""
     assert classify_codex_error(text) == ("transient", False)
-    assert classify_codex_failure(text).retryable is True
 
 
 def test_exception_response_status_code_extraction() -> None:
@@ -365,6 +320,8 @@ def test_exception_response_status_code_extraction() -> None:
         "Organization spend limit exceeded",
         "error: usage_limit_exceeded for workspace",
         "api_key_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
         "session_budget_exceeded while running turn",
         "authentication_failed: bad token",
     ],
@@ -372,4 +329,19 @@ def test_exception_response_status_code_extraction() -> None:
 def test_non_retryable_text_tokens(text: str) -> None:
     """Quota, usage/spend limit, unauthorized, and forbidden texts are non_retryable."""
     assert classify_codex_error(text) == ("non_retryable", False)
-    assert classify_codex_failure(text, retry_count=3).retryable is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "server_overloaded: please retry later",
+        "response_stream_disconnected while reading events",
+        "http_connection_failed to upstream endpoint",
+        "stream closed before response completed",
+        "reconnecting after dropped socket",
+        "workspace routing failure",
+    ],
+)
+def test_delegated_retry_transient_text_tokens(text: str) -> None:
+    """Transient tokens from retry.classify_error are inherited by codex_errors."""
+    assert classify_codex_error(text) == ("transient", False)

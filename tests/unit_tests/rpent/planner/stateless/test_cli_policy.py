@@ -198,8 +198,8 @@ def test_validate_policy_options_parses_and_validates_model_settings(
             _stub_robot(),
         )
 
-    # extra_body.reasoning_effort conflicts with --reasoning-effort high unless omitted,
-    # both in stateless and non-stateless (tools / code) modes.
+    # extra_body.reasoning_effort conflicts with mismatched --reasoning-effort
+    # or omit_reasoning_effort=true across tools, code, and stateless modes.
     for policy_mode in ("tools", "code", "stateless"):
         with pytest.raises(ValueError, match="extra_body.reasoning_effort conflicts"):
             cli_policy.validate_policy_options(
@@ -215,16 +215,32 @@ def test_validate_policy_options_parses_and_validates_model_settings(
                 ),
                 _stub_robot(),
             )
+        with pytest.raises(ValueError, match="omit_reasoning_effort=true"):
+            cli_policy.validate_policy_options(
+                Namespace(
+                    policy_mode=policy_mode,
+                    planner="api",
+                    reasoning_effort="high",
+                    model_settings=(
+                        '{"omit_reasoning_effort": true, '
+                        '"extra_body": {"reasoning_effort": "high"}}'
+                    ),
+                    explore=False,
+                    tui=False,
+                    interactive=False,
+                    no_am=False,
+                ),
+                _stub_robot(),
+            )
 
-    # Valid @file.json with tool_choice="auto" and omit_reasoning_effort=true succeeds.
+    # Valid @file.json with tool_choice="auto" and matching extra_body.reasoning_effort succeeds.
     cfg_path = tmp_path / "settings.json"
     cfg_path.write_text(
         json.dumps(
             {
                 "temperature": 0.1,
                 "tool_choice": "auto",
-                "omit_reasoning_effort": True,
-                "extra_body": {"reasoning_effort": "medium"},
+                "extra_body": {"reasoning_effort": "high"},
             }
         ),
         encoding="utf-8",
@@ -245,8 +261,7 @@ def test_validate_policy_options_parses_and_validates_model_settings(
     assert overrides == ModelRequestOverrides(
         temperature=0.1,
         tool_choice="auto",
-        omit_reasoning_effort=True,
-        extra_body={"reasoning_effort": "medium"},
+        extra_body={"reasoning_effort": "high"},
     )
 
 
@@ -583,7 +598,418 @@ def test_planner_policy_renders_api_reference_without_init_output_dir(
         assert policy is not toolkit
 
 
-def test_cli_main_uses_native_cli_for_api_stateless_tui() -> None:
-    src = inspect.getsource(cli_main.main)
-    assert 'native_cli = args.tui and args.planner == "api"' in src
-    assert 'args.policy_mode != "stateless"' not in src
+def test_cli_main_uses_native_cli_for_api_stateless_tui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from rpent.cli import tui as cli_tui
+
+    class _StopAfterTuiWire(RuntimeError):
+        pass
+
+    robot_spec = SimpleNamespace(
+        name="demo_robot",
+        supports_no_am=True,
+        is_real_robot=False,
+        supports_human_interactive_exploration=False,
+        supports_exploration=False,
+        resolve_dashboard=None,
+        validate_args=None,
+        run_flash=None,
+        add_cli_args=lambda parser, use_dashboard=False: None,
+        parse_config=lambda args: RunConfig(
+            recipe_tag="demo",
+            output_dir=tmp_path,
+            prompt_vars={},
+            task_desc="demo task",
+            use_memory=False,
+        ),
+        prompts=SimpleNamespace(render=lambda name, variables=None: "run demo task"),
+        init_runtime=lambda *a, **kw: (_ for _ in ()).throw(_StopAfterTuiWire()),
+    )
+
+    monkeypatch.setattr(cli_policy, "nono", lambda: "/usr/bin/nono")
+    monkeypatch.setattr(cli_main, "enumerate_robots", lambda: ["demo_robot"])
+    monkeypatch.setattr(cli_main, "get_robot_spec", lambda name: robot_spec)
+    monkeypatch.setattr(cli_main, "init_output_dir", lambda path, verbose=False: path)
+
+    planner_calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        cli_main,
+        "build_planner",
+        lambda planner_name, **kwargs: (
+            planner_calls.append((planner_name, kwargs)) or object()
+        ),
+    )
+
+    reader_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        cli_tui,
+        "start_interactive_reader",
+        lambda *args, **kwargs: reader_calls.append(kwargs),
+    )
+    monkeypatch.setattr(
+        cli_tui,
+        "start_first_prompt_resolver",
+        lambda q: (lambda: "run demo task"),
+    )
+
+    # API + stateless + --tui uses native_cli (no background interactive reader).
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rpent",
+            "--robot",
+            "demo_robot",
+            "--planner",
+            "api",
+            "--policy-mode",
+            "stateless",
+            "--tui",
+        ],
+    )
+    with pytest.raises(_StopAfterTuiWire):
+        cli_main.main()
+    assert planner_calls[-1][0] == "api"
+    assert planner_calls[-1][1]["interactive"] is True
+    assert planner_calls[-1][1]["stateless"] is True
+    assert reader_calls == []
+
+    # Codex + stateless + --tui does not use native_cli (starts interactive reader).
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rpent",
+            "--robot",
+            "demo_robot",
+            "--planner",
+            "codex",
+            "--policy-mode",
+            "stateless",
+            "--tui",
+        ],
+    )
+    with pytest.raises(_StopAfterTuiWire):
+        cli_main.main()
+    assert planner_calls[-1][0] == "codex"
+    assert planner_calls[-1][1]["interactive"] is True
+    assert planner_calls[-1][1]["stateless"] is True
+    assert len(reader_calls) == 1
+
+
+def test_stateless_artifacts_truncates_long_image_labels(tmp_path: Path) -> None:
+    from rpent.planner.stateless.artifacts import StatelessArtifacts
+
+    store = StatelessArtifacts(tmp_path)
+    long_label = "wrist_camera_" + ("x" * 120)
+    images = [
+        SimpleNamespace(label=long_label, media_type="image/png", data=b"\x89PNG"),
+        SimpleNamespace(label="!!!///", media_type="image/jpeg", data=b"\xff\xd8"),
+    ]
+    written = store.save_input_images(turn=3, images=images)
+    assert len(written) == 2
+
+    # First image label is truncated to at most 48 characters.
+    expected_prefix = "turn_0003_00_"
+    stem0 = written[0].stem
+    assert stem0.startswith(expected_prefix)
+    safe_label0 = stem0.removeprefix(expected_prefix)
+    assert len(safe_label0) == 48
+    assert safe_label0 == long_label[:48]
+    assert written[0].suffix == ".png"
+    assert written[0].read_bytes() == b"\x89PNG"
+
+    # Non-alphanumeric label falls back to "image".
+    assert written[1].name == "turn_0003_01_image.jpg"
+    assert written[1].read_bytes() == b"\xff\xd8"
+
+
+def test_build_planner_stateless_timeout_defaults_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import math
+
+    from rpent.planner import api_loop as api_loop_mod
+
+    monkeypatch.setattr(
+        planner_base, "build_api_model", lambda model, base_url: object()
+    )
+    monkeypatch.delenv("CELL_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("CODEX_TIMEOUT_S", raising=False)
+
+    captured_api_kwargs: list[dict[str, Any]] = []
+
+    class _StubApiLoop:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_api_kwargs.append(kwargs)
+
+    monkeypatch.setattr(api_loop_mod, "ApiAgentLoop", _StubApiLoop)
+
+    # Stateless api/codex default timeout_s to None (no forced 1200s wall cap).
+    planner_base.build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert captured_api_kwargs[-1]["timeout_s"] is None
+
+    codex_stateless = planner_base.build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert isinstance(codex_stateless, CodexPlanner)
+    assert codex_stateless._timeout_s is None
+
+    # Explicit planner_timeout_s is forwarded in stateless mode.
+    planner_base.build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        planner_timeout_s=300,
+    )
+    assert captured_api_kwargs[-1]["timeout_s"] == 300
+
+    # Non-stateless preserves 1200 default for both api and codex.
+    planner_base.build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=False,
+    )
+    assert captured_api_kwargs[-1]["timeout_s"] == 1200
+
+    codex_stateful = planner_base.build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=False,
+    )
+    assert codex_stateful._timeout_s == 1200
+
+    # Validation rejects non-positive / non-finite timeout_s and invalid max_tokens.
+    for bad_timeout in (0, -5, math.nan, math.inf, True):
+        with pytest.raises(ValueError, match="planner_timeout_s"):
+            planner_base.build_planner(
+                "codex",
+                output_dir=tmp_path,
+                recipe_tag="demo",
+                robot_name="demo_robot",
+                dashboard_events=NullDashboardEventSink(),
+                planner_timeout_s=bad_timeout,  # type: ignore[arg-type]
+            )
+    for bad_tokens in (0, -10, True):
+        with pytest.raises(ValueError, match="max_tokens"):
+            planner_base.build_planner(
+                "codex",
+                output_dir=tmp_path,
+                recipe_tag="demo",
+                robot_name="demo_robot",
+                dashboard_events=NullDashboardEventSink(),
+                max_tokens=bad_tokens,  # type: ignore[arg-type]
+            )
+
+
+def test_prompt_bundle_render_normalizes_stateless_policy_mode_for_user_and_system() -> (
+    None
+):
+    seen_user_vars: list[dict[str, Any]] = []
+    seen_code_sys_vars: list[dict[str, Any]] = []
+
+    def _user_factory(v: Any) -> str:
+        seen_user_vars.append(dict(v or {}))
+        return "CODE USER" if (v or {}).get("policy_mode") == "code" else "TOOLS USER"
+
+    def _code_sys_factory(v: Any) -> str:
+        seen_code_sys_vars.append(dict(v or {}))
+        return f"code_sys mode={(v or {}).get('policy_mode')}"
+
+    bundle = PromptBundle(
+        system=lambda _: "Direct tool system",
+        user=_user_factory,
+        code_system=_code_sys_factory,
+    )
+
+    caller_vars = {"policy_mode": "stateless", "code_policy_api": "API"}
+    user_rendered = bundle.render("user", variables=caller_vars)
+    assert "CODE USER" in user_rendered
+    assert seen_user_vars[-1]["policy_mode"] == "code"
+    # Caller's dict was not mutated.
+    assert caller_vars["policy_mode"] == "stateless"
+
+    sys_rendered = bundle.render("system", variables=caller_vars)
+    assert "Stateless turn model" in sys_rendered
+    assert "code_sys mode=code" in sys_rendered
+    assert seen_code_sys_vars[-1]["policy_mode"] == "code"
+    assert caller_vars["policy_mode"] == "stateless"
+
+
+def test_dashboard_task_switch_to_stateless_defaults_codex_sandbox_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rpent.cli import dashboard as cli_dashboard
+    from rpent.planner.base import PlannerResult
+    from rpent.session import EnvState
+    from rpent.tools import Toolkit
+
+    monkeypatch.setattr(cli_policy, "nono", lambda: "/usr/bin/nono")
+    built_sandboxes: list[str | None] = []
+
+    class _FakePlanner:
+        def solve(self, **kwargs: Any) -> PlannerResult:
+            del kwargs
+            return PlannerResult(
+                finish_result={"status": "success", "summary": "done"},
+                stop_reason="finish",
+            )
+
+    def _fake_build_planner(*args: Any, **kwargs: Any) -> _FakePlanner:
+        del args
+        built_sandboxes.append(kwargs.get("codex_sandbox"))
+        return _FakePlanner()
+
+    class _StubToolkit(Toolkit):
+        _capture_observations = False
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(
+                dashboard_events=NullDashboardEventSink(),
+                state=EnvState(root),
+                memory=None,
+            )
+
+    monkeypatch.setattr(cli_dashboard, "build_planner", _fake_build_planner)
+    monkeypatch.setattr(
+        cli_dashboard,
+        "get_toolkit",
+        lambda *args, **kwargs: _StubToolkit(tmp_path / "env"),
+    )
+
+    bundle = PromptBundle(
+        system=lambda _: "sys",
+        user=lambda _: "user",
+        code_system=lambda _: "code_sys",
+    )
+    robot_spec = SimpleNamespace(
+        name="demo_robot",
+        is_real_robot=False,
+        supports_exploration=False,
+        supports_human_interactive_exploration=False,
+        supports_no_am=False,
+        prompts=bundle,
+        prepare_prompt_vars=None,
+        finalize_run=None,
+        parse_config=lambda a: RunConfig(
+            recipe_tag="demo",
+            output_dir=Path(a.output_dir),
+            prompt_vars={},
+            task_desc={},
+            use_memory=False,
+        ),
+        init_runtime=lambda *args, **kwargs: ([], {}),
+    )
+    state = SimpleNamespace(
+        task_replacement_requested=False,
+        task_finalization_cancelled=False,
+        session_state="running",
+        operator_verdict=None,
+        operator=None,
+        emit=lambda event: None,
+        bind_toolkit=lambda tk: None,
+        unbind_toolkit=lambda tk: None,
+    )
+
+    def _run_case(
+        *,
+        codex_sandbox: str,
+        codex_sandbox_explicit: bool | None,
+        request: dict[str, Any],
+        subdir: str,
+    ) -> str | None:
+        built_sandboxes.clear()
+        base_kwargs: dict[str, Any] = {
+            "robot_name": "demo_robot",
+            "planner": "codex",
+            "policy_mode": "tools",
+            "explore": False,
+            "no_am": False,
+            "no_images": True,
+            "code_timeout_s": 60.0,
+            "code_max_calls": 8,
+            "max_turns": 5,
+            "max_tokens": 1024,
+            "context_window": None,
+            "planner_timeout_s": None,
+            "reasoning_effort": "high",
+            "codex_sandbox": codex_sandbox,
+            "claude_code_max_budget_usd": None,
+            "base_url": None,
+            "model": None,
+            "verbose": False,
+            "record_trajectory": False,
+            "shared_mcp_servers": (),
+        }
+        if codex_sandbox_explicit is not None:
+            base_kwargs["codex_sandbox_explicit"] = codex_sandbox_explicit
+        claimed = SimpleNamespace(
+            number=1,
+            request=request,
+            output_dir=tmp_path / subdir,
+        )
+        cli_dashboard._run_dashboard_task(
+            args=Namespace(**base_kwargs),
+            robot_spec=robot_spec,  # type: ignore[arg-type]
+            state=state,  # type: ignore[arg-type]
+            claimed=claimed,  # type: ignore[arg-type]
+            shared_runtime_kwargs={},
+            unique_components=set(),
+            session_root=tmp_path,
+        )
+        return built_sandboxes[-1]
+
+    # Switching from tools -> stateless without explicit CLI flag defaults to read-only.
+    assert (
+        _run_case(
+            codex_sandbox="full-access",
+            codex_sandbox_explicit=False,
+            request={"policy_mode": "stateless"},
+            subdir="case_default",
+        )
+        == "read-only"
+    )
+    # Explicit CLI --codex-sandbox full-access is preserved on stateless task switch.
+    assert (
+        _run_case(
+            codex_sandbox="full-access",
+            codex_sandbox_explicit=True,
+            request={"policy_mode": "stateless"},
+            subdir="case_explicit_cli",
+        )
+        == "full-access"
+    )
+    # Per-task codex_sandbox override in claimed.request is preserved.
+    assert (
+        _run_case(
+            codex_sandbox="full-access",
+            codex_sandbox_explicit=False,
+            request={"policy_mode": "stateless", "codex_sandbox": "workspace-write"},
+            subdir="case_explicit_task",
+        )
+        == "workspace-write"
+    )

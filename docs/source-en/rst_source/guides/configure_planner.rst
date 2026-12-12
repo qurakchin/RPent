@@ -120,26 +120,28 @@ this flag; unknown keys are rejected fail-closed):
 - ``tool_choice``: only allowed with ``--policy-mode stateless`` and only
   accepts ``"auto"`` (must not be set inside ``extra_body``).
 - ``extra_body``: JSON object merged into provider-specific request fields.
-  Setting ``extra_body.reasoning_effort`` conflicts with ``--reasoning-effort``
-  unless ``omit_reasoning_effort`` is ``true`` (or reasoning effort is
-  otherwise omitted, such as ``extra_body.chat_template_kwargs.enable_thinking``
-  set to ``false``).
+  ``extra_body.reasoning_effort`` is allowed when it matches the effective
+  ``--reasoning-effort`` value, and is rejected if ``omit_reasoning_effort``
+  is ``true``, ``extra_body.chat_template_kwargs.enable_thinking`` is
+  ``false``, reasoning effort is otherwise omitted, or its value differs
+  from ``--reasoning-effort``.
 
-Inline JSON example (passing provider-specific ``reasoning_effort`` via
-``extra_body`` and enabling ``tool_choice: "auto"`` in stateless mode):
+Inline JSON example (enabling ``tool_choice: "auto"`` in stateless mode and
+omitting top-level reasoning effort while disabling thinking via
+``extra_body``):
 
 .. code-block:: bash
 
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
      --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
-     --model-settings '{"temperature": 0.2, "tool_choice": "auto", "omit_reasoning_effort": true, "extra_body": {"reasoning_effort": "medium"}}'
+     --model-settings '{"temperature": 0.2, "tool_choice": "auto", "omit_reasoning_effort": true, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}}'
 
 Or load the same settings from a JSON file:
 
 .. code-block:: bash
 
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
-     --planner api --model openai-chat:glm-5.2 \
+     --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
      --model-settings @./model_settings.json
 
 .. _planner-claude-code:
@@ -456,7 +458,7 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - ``--max-tokens``
      - ``api`` only: token limit per response, default ``8192``.
    * - ``--context-window``
-     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable); ``stateless`` defaults to ``300000`` (estimated via ``UTF-8 bytes // 3``).
+     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable). In ``stateless`` mode (estimated via ``UTF-8 bytes // 3``), ``api`` resolves the model's context window first and falls back to ``300000`` if unavailable, while ``codex`` defaults directly to ``300000``.
    * - ``--reasoning-effort``
      - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. Defaults to ``high`` for ``api``, ``high`` for ``--policy-mode stateless`` (``api`` and ``codex``), and ``none`` for other CLI/SDK planners.
 

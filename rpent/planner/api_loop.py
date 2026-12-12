@@ -21,10 +21,11 @@ RPent's runner saves the returned transcript through its existing output flow.
 
 import asyncio
 import json
+import math
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
@@ -121,7 +122,7 @@ from rpent.planner.model_settings import (
 from rpent.planner.stateless.artifacts import StatelessArtifacts, build_stop_info
 from rpent.planner.stateless.compaction import (
     StatelessCompaction,
-    _format_wall_budget_detail,
+    format_wall_budget_detail,
 )
 from rpent.planner.stateless.history import DEFAULT_MAX_INPUT_TOKENS
 from rpent.planner.stateless.observation import ObservationCollector
@@ -166,7 +167,7 @@ class ApiAgentLoop(Planner):
         context_window: int | None = None,
         reasoning_effort: str = "none",
         no_images: bool = False,
-        timeout_s: float = 1200,
+        timeout_s: float | None = 1200,
         interactive: bool = False,
         stateless: bool = False,
         model_overrides: ModelRequestOverrides | None = None,
@@ -175,10 +176,10 @@ class ApiAgentLoop(Planner):
     ) -> None:
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
-        if max_tokens < 1 or timeout_s <= 0 or turn_timeout_s <= 0:
-            raise ValueError(
-                "max_tokens, timeout_s, and turn_timeout_s must be positive"
-            )
+        if max_tokens < 1 or not math.isfinite(turn_timeout_s) or turn_timeout_s <= 0:
+            raise ValueError("max_tokens and turn_timeout_s must be positive")
+        if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
+            raise ValueError("timeout_s must be positive and finite")
         if context_window is not None and context_window < 1:
             raise ValueError("context_window must be positive")
         if retry_backoffs_s is not None and any(b < 0 for b in retry_backoffs_s):
@@ -313,6 +314,7 @@ class ApiAgentLoop(Planner):
                 wall_timeout_s=None if self.interactive else self.timeout_s,
                 started=started,
                 backoffs_s=self.retry_backoffs_s,
+                capacity_backoffs_s=self.retry_backoffs_s,
                 stop_event=adapter.stopping,
             )
             retrying_model = _StatelessTimeoutModel(
@@ -323,6 +325,7 @@ class ApiAgentLoop(Planner):
                 toolkit,
                 no_images=self.no_images,
                 policy_tools=stateless_policy_tools,
+                include_pixel_source=True,
             )
             stateless_compaction = StatelessCompaction(
                 policy_tools=stateless_policy_tools,
@@ -337,11 +340,15 @@ class ApiAgentLoop(Planner):
                 retry_stats=retry_stats,
                 artifacts=stateless_artifacts,
             )
+            retrying_model.set_turn_deadline_getter(
+                lambda: stateless_compaction.turn_deadline
+            )
         request_limit = max(max_turns * 6 + 10, 20) if self.stateless else None
         session = _Session(
             adapter,
             conversation_id,
             interactive=self.interactive,
+            stateless=self.stateless,
             request_limit=request_limit,
         )
         compaction: AbstractCapability = (
@@ -437,7 +444,7 @@ class ApiAgentLoop(Planner):
             logger.info("%s", exc)
         except WallBudgetExhaustedError as exc:
             reason = exc.stop_reason
-            detail = _format_wall_budget_detail(exc)
+            detail = format_wall_budget_detail(exc)
             execution_certain = not bool(
                 getattr(stateless_policy_tools, "execution_uncertain", False)
             )
@@ -452,6 +459,8 @@ class ApiAgentLoop(Planner):
                     allow_new_session=False,
                     error_preceded_cancel=True,
                 )
+                if detail not in session.diagnostics:
+                    session.diagnostics.append(detail)
             else:
                 session.stop_info = build_stop_info(
                     reason=reason,
@@ -459,8 +468,6 @@ class ApiAgentLoop(Planner):
                     detail=detail,
                     execution_certain=execution_certain,
                 )
-            if detail not in session.diagnostics:
-                session.diagnostics.append(detail)
             logger.warning("%s", detail)
         except Exception as exc:
             session.record_failure(exc)
@@ -508,23 +515,67 @@ class ApiAgentLoop(Planner):
         stop_reason = session.stop_reason
         stop_info = session.stop_info
         if stateless_compaction is not None:
+            prior_terminal_reason = stateless_compaction.terminal_stop_reason
+            prior_terminal_info = stateless_compaction.terminal_stop_info
+            prior_terminal_is_error = prior_terminal_reason in {
+                "host_error",
+                "execution_state_unknown",
+            } or (
+                isinstance(prior_terminal_info, dict)
+                and prior_terminal_info.get("category") == "error"
+            )
             if (
+                stop_reason == "cancelled"
+                and prior_terminal_reason is not None
+                and prior_terminal_is_error
+            ):
+                stop_reason = prior_terminal_reason
+                base_info = prior_terminal_info or {}
+                stop_info = build_stop_info(
+                    reason=str(base_info.get("reason") or stop_reason),
+                    category=base_info.get("category") or "error",
+                    detail=base_info.get("detail")
+                    or ("; ".join(session.diagnostics) or None),
+                    execution_certain=(
+                        bool(base_info.get("execution_certain", True))
+                        and not execution_uncertain
+                    ),
+                    result_delivery_complete=base_info.get("result_delivery_complete"),
+                    cleanup_complete=(
+                        bool(base_info.get("cleanup_complete", True))
+                        and session.cleanup_complete
+                    ),
+                    allow_new_session=False,
+                    process_interrupted=bool(
+                        base_info.get("process_interrupted", False)
+                    ),
+                    error_preceded_cancel=True,
+                )
+                if (
+                    stop_info.get("detail")
+                    and str(stop_info["detail"]) not in session.diagnostics
+                ):
+                    session.diagnostics.append(str(stop_info["detail"]))
+            elif (
                 stop_reason
                 not in {"planner_error", "response_truncated", "timeout", "cancelled"}
-                and stateless_compaction.terminal_stop_reason is not None
+                and prior_terminal_reason is not None
             ):
-                stop_reason = stateless_compaction.terminal_stop_reason
-                stop_info = stateless_compaction.terminal_stop_info or build_stop_info(
+                stop_reason = prior_terminal_reason
+                stop_info = prior_terminal_info or build_stop_info(
                     reason=stop_reason,
                     execution_certain=not execution_uncertain,
                 )
                 if (
-                    stop_reason
-                    in {
-                        "wall_budget_exhausted",
-                        "retry_wall_budget_exhausted",
-                        "host_error",
-                    }
+                    (
+                        stop_info.get("category") == "error"
+                        or stop_reason
+                        in {
+                            "retry_wall_budget_exhausted",
+                            "host_error",
+                            "execution_state_unknown",
+                        }
+                    )
                     and stop_info.get("detail")
                     and not session.diagnostics
                 ):
@@ -534,6 +585,7 @@ class ApiAgentLoop(Planner):
                     reason=stop_reason,
                     detail="; ".join(session.diagnostics) or None,
                     execution_certain=not execution_uncertain,
+                    cleanup_complete=session.cleanup_complete,
                     process_interrupted=(stop_reason == "cancelled"),
                 )
             else:
@@ -547,7 +599,10 @@ class ApiAgentLoop(Planner):
                         and not execution_uncertain
                     ),
                     result_delivery_complete=stop_info.get("result_delivery_complete"),
-                    cleanup_complete=bool(stop_info.get("cleanup_complete", True)),
+                    cleanup_complete=(
+                        bool(stop_info.get("cleanup_complete", True))
+                        and session.cleanup_complete
+                    ),
                     allow_new_session=(
                         False
                         if execution_uncertain
@@ -564,10 +619,30 @@ class ApiAgentLoop(Planner):
                 stop_info = dict(stop_info)
                 stop_info["execution_certain"] = False
                 stop_info["allow_new_session"] = False
+            if stop_info is not None and not session.cleanup_complete:
+                stop_info = dict(stop_info)
+                stop_info["cleanup_complete"] = False
+                stop_info["allow_new_session"] = False
+            if stop_reason in {"cancelled", "execution_state_unknown", "host_error"}:
+                finish_result = None
+        elif not session.cleanup_complete:
+            if stop_info is None:
+                stop_info = build_stop_info(
+                    reason=stop_reason,
+                    detail="; ".join(session.diagnostics) or None,
+                    cleanup_complete=False,
+                    allow_new_session=False,
+                    process_interrupted=(stop_reason == "cancelled"),
+                )
+            else:
+                stop_info = dict(stop_info)
+                stop_info["cleanup_complete"] = False
+                stop_info["allow_new_session"] = False
 
         error_text = (
             None
-            if stop_reason in {"model_output", "token_window_exceeded"}
+            if stop_reason
+            in {"model_output", "token_window_exceeded", "wall_budget_exhausted"}
             else ("; ".join(session.diagnostics) or None)
         )
         if stateless_compaction is not None:
@@ -585,8 +660,15 @@ class ApiAgentLoop(Planner):
                 "reasoning_output_tokens": reasoning_output_tokens,
             }
             if stateless_artifacts is not None:
+                model_label = (
+                    self.model
+                    if isinstance(self.model, str)
+                    else (getattr(self.model, "model_name", None) or str(self.model))
+                )
                 stateless_artifacts.save_report(
                     {
+                        "backend": "api",
+                        "model": model_label,
                         "stop_reason": stop_reason,
                         "stop_info": stop_info,
                         "finish_result": finish_result,
@@ -643,11 +725,41 @@ def _build_model_settings(
 class _StatelessTimeoutModel(WrapperModel):
     """Clamp per-turn timeouts against wall budget and track request/reasoning usage."""
 
-    def __init__(self, wrapped: Model, *, budget: RetryBudget) -> None:
+    def __init__(
+        self,
+        wrapped: Model,
+        *,
+        budget: RetryBudget,
+        turn_deadline_getter: Callable[[], float | None] | None = None,
+    ) -> None:
         super().__init__(wrapped)
         self._budget = budget
+        self._turn_deadline_getter = turn_deadline_getter
         self.requests = 0
         self.reasoning_output_tokens = 0
+
+    def set_turn_deadline_getter(
+        self, getter: Callable[[], float | None] | None
+    ) -> None:
+        self._turn_deadline_getter = getter
+
+    def _compute_attempt_timeout_s(self) -> float | None:
+        attempt_timeout_s, wall_detail = self._budget.compute_attempt_timeout_s()
+        if wall_detail is not None:
+            raise WallBudgetExhaustedError(wall_detail)
+        if self._turn_deadline_getter is not None:
+            deadline = self._turn_deadline_getter()
+            if deadline is not None:
+                remaining_turn = deadline - time.monotonic()
+                if remaining_turn <= 0.0:
+                    turn_budget = self._budget.turn_timeout_s
+                    label = f"{turn_budget:g}s" if turn_budget is not None else "turn"
+                    raise TimeoutError(f"turn timeout budget ({label}) exhausted")
+                if attempt_timeout_s is None:
+                    attempt_timeout_s = remaining_turn
+                else:
+                    attempt_timeout_s = min(attempt_timeout_s, remaining_turn)
+        return attempt_timeout_s
 
     def _record_response_usage(self, response: ModelResponse | None) -> None:
         if response is None:
@@ -665,9 +777,7 @@ class _StatelessTimeoutModel(WrapperModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        attempt_timeout_s, wall_detail = self._budget.compute_attempt_timeout_s()
-        if wall_detail is not None:
-            raise WallBudgetExhaustedError(wall_detail)
+        attempt_timeout_s = self._compute_attempt_timeout_s()
         settings = dict(model_settings or {})
         if attempt_timeout_s is not None:
             settings["timeout"] = attempt_timeout_s
@@ -692,9 +802,7 @@ class _StatelessTimeoutModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext | None = None,
     ) -> AsyncIterator[StreamedResponse]:
-        attempt_timeout_s, wall_detail = self._budget.compute_attempt_timeout_s()
-        if wall_detail is not None:
-            raise WallBudgetExhaustedError(wall_detail)
+        attempt_timeout_s = self._compute_attempt_timeout_s()
         settings = dict(model_settings or {})
         if attempt_timeout_s is not None:
             settings["timeout"] = attempt_timeout_s
@@ -1114,10 +1222,11 @@ class _HarnessToolkit(FunctionToolset):
                 self.capture.feedback(ctx, "pydantic_ai.tool_return", result)
             return result
 
-    def cancel_active_and_wait(self) -> None:
+    def cancel_active_and_wait(self) -> bool:
         """Stop admitting tools before requesting physical cancellation."""
         self.stopping.set()
-        self.toolkit.cancel_active_and_wait()
+        drained = self.toolkit.cancel_active_and_wait()
+        return True if drained is None else bool(drained)
 
     @staticmethod
     def _text(result: ToolResult) -> str:
@@ -1138,6 +1247,7 @@ class _Session(AbstractCapability):
         conversation_id: str,
         *,
         interactive: bool = False,
+        stateless: bool = False,
         request_limit: int | None = None,
     ) -> None:
         self.toolkit = toolkit
@@ -1145,9 +1255,11 @@ class _Session(AbstractCapability):
         self.limits = UsageLimits(request_limit=request_limit)
         self.usage = RunUsage()
         self.interactive = interactive
+        self._stateless = stateless
         self.diagnostics: list[str] = []
         self.stop_info: dict[str, Any] | None = None
         self.stop_reason = "stopped"
+        self.cleanup_complete = True
         self._closing = False
         self.control: PlannerInteractionControl | None = None
         self.inbox: asyncio.Queue[DashboardMessage] = asyncio.Queue()
@@ -1177,6 +1289,7 @@ class _Session(AbstractCapability):
                 "allow_new_session": False,
             }
             if cleanup:
+                self.cleanup_complete = False
                 self.stop_info["cleanup_complete"] = False
         if diagnostic not in self.diagnostics:
             self.diagnostics.append(diagnostic)
@@ -1215,8 +1328,8 @@ class _Session(AbstractCapability):
         except WallBudgetExhaustedError as exc:
             if not self._closing:
                 self.stop_reason = exc.stop_reason
-            detail = _format_wall_budget_detail(exc)
-            if detail not in self.diagnostics:
+            detail = format_wall_budget_detail(exc)
+            if exc.retry_blocked and detail not in self.diagnostics:
                 self.diagnostics.append(detail)
             raise
         except Exception as exc:
@@ -1377,11 +1490,14 @@ class _Session(AbstractCapability):
 
         console = Console()
         console.print("Task context:\n" + prompt, markup=False, highlight=False)
-        console.print(
-            "Starting the task. You can enter follow-up instructions after it "
-            "responds, or use /exit to close.",
-            markup=False,
-        )
+        if self._stateless:
+            console.print("Starting the stateless task.", markup=False)
+        else:
+            console.print(
+                "Starting the task. You can enter follow-up instructions after it "
+                "responds, or use /exit to close.",
+                markup=False,
+            )
         with console.status("Running task…"):
             result = await agent.run(
                 prompt,
@@ -1389,6 +1505,8 @@ class _Session(AbstractCapability):
                 usage_limits=self.limits,
             )
         console.print(result.output, markup=False, highlight=False)
+        if self._stateless:
+            return
         await agent.to_cli(
             prog_name="rpent",
             message_history=result.all_messages(),
@@ -1425,7 +1543,15 @@ class _Session(AbstractCapability):
             except Exception as exc:
                 self.record_failure(exc, cleanup=True)
             try:
-                await cancel_and_wait(self.toolkit.cancel_active_and_wait)
+                drained = await cancel_and_wait(self.toolkit.cancel_active_and_wait)
+                if drained is False:
+                    self.cleanup_complete = False
+                    if self.stop_info is not None:
+                        self.stop_info = {
+                            **self.stop_info,
+                            "cleanup_complete": False,
+                            "allow_new_session": False,
+                        }
             except Exception as exc:
                 self.record_failure(exc, cleanup=True)
             finally:
@@ -1461,6 +1587,7 @@ class _Session(AbstractCapability):
                 self.enqueued.clear()
             if (
                 self._closing
+                or self._stateless
                 or self.toolkit.finish_result is not None
                 or self.control is None
             ):

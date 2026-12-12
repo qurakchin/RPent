@@ -165,11 +165,19 @@ def validate_reasoning_overrides(
             "extra_body.reasoning_effort conflicts with "
             "extra_body.chat_template_kwargs.enable_thinking=false"
         )
-    if not should_omit_reasoning_effort(reasoning_effort, overrides):
+    if overrides.omit_reasoning_effort:
         raise ValueError(
-            "extra_body.reasoning_effort conflicts with --reasoning-effort; "
-            "set omit_reasoning_effort=true in --model-settings to send "
-            "reasoning_effort via extra_body"
+            "extra_body.reasoning_effort conflicts with omit_reasoning_effort=true"
+        )
+    if should_omit_reasoning_effort(reasoning_effort, overrides):
+        raise ValueError(
+            "extra_body.reasoning_effort conflicts with omitted reasoning_effort"
+        )
+    extra_effort = overrides.extra_body.get("reasoning_effort")
+    if extra_effort != reasoning_effort:
+        raise ValueError(
+            "extra_body.reasoning_effort conflicts with --reasoning-effort "
+            f"({extra_effort!r} != {reasoning_effort!r})"
         )
 
 

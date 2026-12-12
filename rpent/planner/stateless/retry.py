@@ -389,6 +389,8 @@ async def run_with_transient_retries(
     is_retryable: Callable[[Exception], bool] | None = None,
     is_capacity_error: Callable[[Exception], bool] | None = None,
     on_retry: Callable[[Exception, int, float], Awaitable[None] | None] | None = None,
+    enforce_outer_timeout: bool = True,
+    has_executed_cells: Callable[[], bool] | None = None,
 ) -> T:
     """Run ``operation(attempt_timeout_s)`` with bounded transient-error retries."""
     turn_retries = 0
@@ -417,12 +419,12 @@ async def run_with_transient_retries(
 
         started = time.monotonic()
         try:
-            if attempt_timeout_s is not None:
+            if attempt_timeout_s is not None and enforce_outer_timeout:
                 result = await asyncio.wait_for(
                     operation(attempt_timeout_s), timeout=attempt_timeout_s
                 )
             else:
-                result = await operation(None)
+                result = await operation(attempt_timeout_s)
         except asyncio.CancelledError:
             if stats is not None:
                 stats.attempts.append(
@@ -460,6 +462,8 @@ async def run_with_transient_retries(
             }
             if stats is not None:
                 stats.attempts.append(record)
+            if not retryable:
+                raise
             if clamped_wall and isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
                 remaining_after = budget.remaining_wall_s()
                 if (
@@ -474,14 +478,15 @@ async def run_with_transient_retries(
                         f"during {turn_label}attempt {attempt} "
                         f"(remaining={max(0.0, remaining_after):.1f}s)"
                     )
+                    retry_blocked = (attempt > 1) or (
+                        has_executed_cells is not None and not has_executed_cells()
+                    )
                     logger.warning(
                         "Stateless turn stopping cleanly: %s", clamped_detail
                     )
                     raise WallBudgetExhaustedError(
-                        clamped_detail, retry_blocked=False
+                        clamped_detail, retry_blocked=retry_blocked
                     ) from exc
-            if not retryable:
-                raise
             if capacity_err:
                 if (
                     budget.max_capacity_retries is not None

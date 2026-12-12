@@ -558,6 +558,10 @@ def main() -> int:
     )
     args = parser.parse_args()
     args.robot_name = early.robot_name
+    args.codex_sandbox_explicit = any(
+        arg == "--codex-sandbox" or arg.startswith("--codex-sandbox=")
+        for arg in sys.argv[1:]
+    )
     try:
         model_overrides = validate_policy_options(args, robot_spec)
     except ValueError as exc:
@@ -568,6 +572,12 @@ def main() -> int:
         parser.error("--code-timeout-s must be finite and greater than 0")
     if args.code_max_calls <= 0:
         parser.error("--code-max-calls must be greater than 0")
+    if args.planner_timeout_s is not None and (
+        not math.isfinite(args.planner_timeout_s) or args.planner_timeout_s <= 0
+    ):
+        parser.error("--planner-timeout-s must be finite and greater than 0")
+    if args.max_tokens <= 0:
+        parser.error("--max-tokens must be greater than 0")
     human_interactive_exploration = (
         args.explore and robot_spec.supports_human_interactive_exploration
     )

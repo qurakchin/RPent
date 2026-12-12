@@ -47,22 +47,28 @@ class PromptBundle:
     ) -> str:
         """Render one prompt variant (``"system"`` or ``"user"``)."""
         vars_map = variables or {}
+        is_stateless = (
+            bool(vars_map.get("stateless"))
+            or vars_map.get("policy_mode") == "stateless"
+        )
+        template_vars: Mapping[str, object] | None = variables
+        if variables is not None and vars_map.get("policy_mode") == "stateless":
+            template_vars = {**variables, "policy_mode": "code"}
         if variant == "system" and vars_map.get("policy_mode") in ("code", "stateless"):
             raw_limits = vars_map.get("execution_limits")
             execution_limits = raw_limits if isinstance(raw_limits, Mapping) else None
             base_prompt = (
                 stateless_system_prompt(execution_limits=execution_limits)
-                if vars_map.get("stateless")
-                or vars_map.get("policy_mode") == "stateless"
+                if is_stateless
                 else code_policy_system_prompt()
             )
             prompt = {
                 **base_prompt,
-                "Robot operating knowledge": self.code_system(variables)
+                "Robot operating knowledge": self.code_system(template_vars)
                 if self.code_system
                 else None,
                 "API reference": "{{code_policy_api}}",
             }
         else:
-            prompt = getattr(self, variant)(variables)
-        return format_prompt(prompt, variables=variables)
+            prompt = getattr(self, variant)(template_vars)
+        return format_prompt(prompt, variables=template_vars)

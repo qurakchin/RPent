@@ -97,22 +97,22 @@ API 规划器（直接调用模型 API）
 - ``parallel_tool_calls``\ ：布尔值。
 - ``omit_reasoning_effort``\ ：布尔值；为 ``true`` 时省略发送给服务方的顶层推理强度/思考参数。
 - ``tool_choice``\ ：仅允许在 ``--policy-mode stateless`` 下使用，且仅接受 ``"auto"``\ （不能写在 ``extra_body`` 内）。
-- ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。若设置 ``extra_body.reasoning_effort``\ ，会与 ``--reasoning-effort`` 冲突，必须同时设置 ``omit_reasoning_effort: true``\ （或通过其他方式省略顶层推理参数，例如将 ``extra_body.chat_template_kwargs.enable_thinking`` 设为 ``false``）。
+- ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。当 ``extra_body.reasoning_effort`` 与生效的 ``--reasoning-effort`` 一致时允许使用；若 ``omit_reasoning_effort`` 为 ``true``\ 、``extra_body.chat_template_kwargs.enable_thinking`` 为 ``false``\ 、顶层推理强度已被其他方式省略，或取值与 ``--reasoning-effort`` 不一致，则会报错拒绝。
 
-行内 JSON 示例（在无状态模式下通过 ``extra_body`` 传递 ``reasoning_effort`` 并启用 ``tool_choice: "auto"``）：
+行内 JSON 示例（在无状态模式下启用 ``tool_choice: "auto"``\ ，并省略顶层推理参数、通过 ``extra_body`` 关闭思考模式）：
 
 .. code-block:: bash
 
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
      --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
-     --model-settings '{"temperature": 0.2, "tool_choice": "auto", "omit_reasoning_effort": true, "extra_body": {"reasoning_effort": "medium"}}'
+     --model-settings '{"temperature": 0.2, "tool_choice": "auto", "omit_reasoning_effort": true, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}}'
 
 也可以从 JSON 文件读取相同配置：
 
 .. code-block:: bash
 
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
-     --planner api --model openai-chat:glm-5.2 \
+     --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
      --model-settings @./model_settings.json
 
 .. _planner-claude-code:
@@ -233,7 +233,11 @@ Codex 独立配置与登录
 
 独立配置目录不会隔离工作区或迁移旧会话；任务记忆仍由 ``--memory-dir`` 选择。另外，不要将凭据或配置目录提交到版本库。
 
-**Codex 无状态模式隔离与宿主机 MCP 拦截：** 运行 ``--planner codex --policy-mode stateless`` 时，RPent 每轮都在临时 Codex 线程中执行，并禁用客户端内置能力（shell、exec、浏览器、插件、记忆、网页搜索与宿主机 skills），仅暴露 RPent 的单 cell ``python`` MCP 提交服务（``mcp_servers.rpent``）。启动前，RPent 会检查 ``$CODEX_HOME/config.toml``\ 、当前目录及父目录中的 ``.codex/config.toml``\ 、``/etc/codex/config.toml`` 以及 ``/etc/codex/managed_config.toml``\ 。若任一文件满足以下情况，启动会被拒绝：
+**Codex 无状态模式隔离与宿主机 MCP 拦截：**
+
+运行 ``--planner codex --policy-mode stateless`` 时，RPent 每轮都在临时 Codex 线程中执行，仅暴露单 cell ``python`` MCP 提交服务（``mcp_servers.rpent``），并禁用客户端内置能力（shell、exec、浏览器、插件、记忆、网页搜索与宿主机 skills）。
+
+启动前，RPent 会检查以下配置文件：``$CODEX_HOME/config.toml``\ 、当前目录及父目录中的 ``.codex/config.toml``\ 、``/etc/codex/config.toml`` 与 ``/etc/codex/managed_config.toml``\ 。若任一文件满足以下情况，启动会被拒绝：
 
 - 声明了 ``[mcp_servers.rpent]``\ （即使设置了 ``enabled = false``\ ，也会覆盖 RPent 的提交服务）；或
 - 配置了任何未显式关闭（``enabled = false``）的额外 ``mcp_servers``\ 。
@@ -372,7 +376,7 @@ RPent 需要 OpenCode 的 ``acp`` 子命令支持 ``--pure``，已测试版本�
    * - ``--max-tokens``
      - 仅 ``api``：单次回复 token 上限，默认 ``8192``。
    * - ``--context-window``
-     - 适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝此参数）。有状态 ``api`` 下占用达 80% 时触发压缩，默认识别模型上下文长度或回退到 200K token；``stateless`` 下默认 ``300000``\ （按 ``UTF-8 字节数 // 3`` 估算）。
+     - 适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝此参数）。有状态 ``api`` 下占用达 80% 时触发压缩，默认识别模型上下文长度或回退到 200K token。``stateless`` 下按 ``UTF-8 字节数 // 3`` 估算，其中 ``api`` 优先解析模型上下文窗口并在无法获取时回退到 ``300000``\ ，``codex`` 直接默认 ``300000``\ 。
    * - ``--reasoning-effort``
      - 可选 ``none``、``low``、``medium``、``high``、``xhigh``，实际支持取决于后端和模型。``api`` 默认 ``high``，``--policy-mode stateless``\ （``api`` 与 ``codex``）默认 ``high``，其他 CLI/SDK 规划器默认 ``none``。
 

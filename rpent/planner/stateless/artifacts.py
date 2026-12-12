@@ -31,9 +31,6 @@ _MEDIA_EXT: dict[str, str] = {
 }
 
 
-_RECOVERABLE_STOP_REASONS = frozenset(
-    {"wall_budget_exhausted", "timeout", "response_truncated"}
-)
 _INCOMPLETE_DELIVERY_REASONS = frozenset(
     {
         "retry_wall_budget_exhausted",
@@ -81,23 +78,23 @@ def build_stop_info(
         else:
             category = "error"
 
-    if result_delivery_complete is None:
+    effective_process_interrupted = bool(process_interrupted)
+    if effective_process_interrupted:
+        effective_delivery_complete = False
+    elif result_delivery_complete is None:
         effective_delivery_complete = not (
             category == "error" or reason in _INCOMPLETE_DELIVERY_REASONS
         )
     else:
         effective_delivery_complete = bool(result_delivery_complete)
 
-    effective_execution_certain = bool(execution_certain)
+    effective_execution_certain = (
+        False if reason == "execution_state_unknown" else bool(execution_certain)
+    )
     effective_cleanup_complete = bool(cleanup_complete)
 
     if allow_new_session is None:
-        effective_allow_new_session = (
-            effective_execution_certain
-            and effective_cleanup_complete
-            and effective_delivery_complete
-            and reason in _RECOVERABLE_STOP_REASONS
-        )
+        effective_allow_new_session = False
     else:
         effective_allow_new_session = bool(allow_new_session)
 
@@ -109,7 +106,7 @@ def build_stop_info(
         "result_delivery_complete": effective_delivery_complete,
         "cleanup_complete": effective_cleanup_complete,
         "allow_new_session": effective_allow_new_session,
-        "process_interrupted": bool(process_interrupted),
+        "process_interrupted": effective_process_interrupted,
     }
     if error_preceded_cancel:
         info["error_preceded_cancel"] = True
@@ -163,7 +160,8 @@ class StatelessArtifacts:
             ext = _MEDIA_EXT.get(media_type.lower(), ".png")
             raw_label = str(getattr(img, "label", "") or f"image_{idx}")
             safe_label = (
-                re.sub(r"[^A-Za-z0-9._-]+", "_", raw_label).strip("_") or f"image_{idx}"
+                re.sub(r"[^A-Za-z0-9._-]+", "_", raw_label).strip("_")[:48].strip("_")
+                or "image"
             )
             img_bytes = img.data if hasattr(img, "data") else img.image_bytes
             path = img_dir / f"turn_{turn:04d}_{idx:02d}_{safe_label}{ext}"

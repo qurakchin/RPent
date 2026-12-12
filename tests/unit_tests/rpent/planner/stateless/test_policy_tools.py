@@ -34,7 +34,6 @@ from rpent.planner.stateless.policy_tools import (
     _derive_stop_reason,
 )
 from rpent.planner.utils.http_mcp_server import HttpMcpServer
-from rpent.planner.utils.sdk import status_field
 from rpent.prompt.stateless_code import (
     PYTHON_TOOL_FORMAT_GUIDANCE,
     adapt_stateless_system_prompt,
@@ -706,23 +705,52 @@ def test_terminal_episode_blocks_motion_tools_and_allows_readonly_and_finish(
             truncated=False,
         ):
             pass
-        with pytest.raises(RuntimeError, match=r"terminated.*robo\.finish"):
-            policy._dispatch("move", {"dx": 0.1})
+        blocked_term = policy._dispatch("move", {"dx": 0.1})
+        assert isinstance(blocked_term, dict)
+        assert "terminated" in blocked_term["error"]
+        assert blocked_term["terminated"] is True
+        assert blocked_term["truncated"] is False
+        assert "robo.finish" in blocked_term["hint"]
         assert policy.execution_uncertain is False
 
         # Readonly and finish tools remain allowed in terminal state.
         assert policy._dispatch("sense", {}) == {"ok": True}
         assert policy._dispatch("finish", {"success": True}) is None
 
-        # Truncated episodes are also blocked for motion tools.
+        # Truncated episodes are also blocked for motion tools with a structured dict.
         with robot.state.record_step(
             state={"timeout": True},
             terminated=False,
             truncated=True,
         ):
             pass
-        with pytest.raises(RuntimeError, match=r"truncated.*robo\.finish"):
+        blocked_trunc = policy._dispatch("move", {"dx": 0.1})
+        assert isinstance(blocked_trunc, dict)
+        assert "truncated" in blocked_trunc["error"]
+        assert blocked_trunc["terminated"] is False
+        assert blocked_trunc["truncated"] is True
+        assert "robo.finish" in blocked_trunc["hint"]
+        assert policy.execution_uncertain is False
+    finally:
+        policy.close()
+
+
+def test_dispatch_paused_or_closed_scheduler_does_not_latch_execution_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        policy._scheduler.cancel(close=False)
+        with pytest.raises(RuntimeError, match="cancelled"):
             policy._dispatch("move", {"dx": 0.1})
+        assert policy.execution_uncertain is False
+
+        policy._scheduler.cancel(close=True)
+        with pytest.raises(RuntimeError, match="cancelled"):
+            policy._dispatch("move", {"dx": 0.1})
+        assert policy.execution_uncertain is False
     finally:
         policy.close()
 
@@ -885,6 +913,38 @@ def test_stateless_prompt_guidance_anti_escaping_and_protected_sections() -> Non
         == adapted
     )
 
+    # PromptBundle.render top-level banners for Robot operating knowledge and
+    # API reference are also protected (case-insensitive).
+    banner_prompt = (
+        "Submit one python(code) per turn.\n\n"
+        "═══════════════════════════════════════════════════════════════════════\n"
+        "Robot operating knowledge\n"
+        "═══════════════════════════════════════════════════════════════════════\n"
+        "Do not rewrite python(code='robot') here.\n\n"
+        "═══════════════════════════════════════════════════════════════════════\n"
+        "API reference\n"
+        "═══════════════════════════════════════════════════════════════════════\n"
+        "Do not rewrite python(code='api') here.\n"
+    )
+    adapted_banner = adapt_stateless_system_prompt(banner_prompt, transport="codex")
+    head_b, tail_b = adapted_banner.split("Robot operating knowledge", 1)
+    assert "tools.mcp__rpent__python(code)" in head_b
+    assert "tools.mcp__rpent__python(code" not in tail_b
+    assert "python(code='robot')" in tail_b
+    assert "python(code='api')" in tail_b
+
+    api_only_banner = (
+        "Submit one python(code) per turn.\n\n"
+        "══════════\n"
+        "api reference\n"
+        "══════════\n"
+        "Keep python(code='literal') untouched.\n"
+    )
+    adapted_api_only = adapt_stateless_system_prompt(api_only_banner, transport="codex")
+    head_a, tail_a = adapted_api_only.split("api reference", 1)
+    assert "tools.mcp__rpent__python(code)" in head_a
+    assert "Keep python(code='literal') untouched." in tail_a
+
 
 def test_http_mcp_server_stop_returns_false_and_retains_refs_on_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -925,16 +985,7 @@ def test_http_mcp_server_stop_returns_false_and_retains_refs_on_timeout(
     assert server._thread is None
 
 
-def test_sdk_status_field_and_stateless_prompt_adaptation() -> None:
-    import enum
-
-    class _Status(enum.Enum):
-        COMPLETED = " Completed "
-
-    assert status_field(None) == ""
-    assert status_field(_Status.COMPLETED) == "completed"
-    assert status_field("  IN_PROGRESS\n") == "in_progress"
-
+def test_stateless_prompt_adaptation() -> None:
     sections = stateless_system_prompt({"timeout_s": 60, "max_act_calls": 10})
     combined = "\n".join(str(v) for v in sections.values())
     assert 'robo.finish(status="stuck")' in combined

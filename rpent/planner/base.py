@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import queue
 from abc import ABC, abstractmethod
@@ -100,7 +101,7 @@ def _normalize_google_endpoint(
     return model, provider_base_url
 
 
-async def _wait_for_cleanup(worker: asyncio.Future) -> None:
+async def _wait_for_cleanup(worker: asyncio.Future) -> bool:
     """Finish cleanup asynchronously even if the caller is cancelled again."""
     cancelled = False
     while not worker.done():
@@ -108,16 +109,17 @@ async def _wait_for_cleanup(worker: asyncio.Future) -> None:
             await asyncio.shield(worker)
         except asyncio.CancelledError:
             cancelled = True
-    worker.result()
+    result = worker.result()
     if cancelled:
         raise asyncio.CancelledError
+    return True if result is None else bool(result)
 
 
-async def cancel_and_wait(cancel: Callable[[], None]) -> None:
+async def cancel_and_wait(cancel: Callable[[], Any]) -> bool:
     """Drain tools without competing for their potentially saturated worker pool."""
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-control") as pool:
         worker = asyncio.get_running_loop().run_in_executor(pool, cancel)
-        await _wait_for_cleanup(worker)
+        return await _wait_for_cleanup(worker)
 
 
 async def execute_tool(toolkit: Toolkit, name: str, arguments: dict) -> ToolResult:
@@ -388,7 +390,7 @@ def build_planner(
     use_memory: bool = True,
     max_tokens: int = 8192,
     context_window: int | None = None,
-    planner_timeout_s: int | None = None,
+    planner_timeout_s: int | float | None = None,
     reasoning_effort: str = "none",
     codex_sandbox: str | None = None,
     claude_code_max_budget_usd: float | None = None,
@@ -405,6 +407,19 @@ def build_planner(
             "--policy-mode stateless is only supported for api and codex "
             f"planners, got {planner_type!r}"
         )
+    if planner_timeout_s is not None and (
+        isinstance(planner_timeout_s, bool)
+        or not isinstance(planner_timeout_s, (int, float))
+        or not math.isfinite(planner_timeout_s)
+        or planner_timeout_s <= 0
+    ):
+        raise ValueError("planner_timeout_s must be finite and greater than 0")
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool)
+        or not isinstance(max_tokens, int)
+        or max_tokens <= 0
+    ):
+        raise ValueError("max_tokens must be a positive integer")
     # Imports are deferred to avoid a circular import: api_loop / claude_code /
     # codex / gemini_cli / opencode all import from this module (PlannerResult).
     from rpent.planner.check import ACP_PLANNERS
@@ -416,7 +431,7 @@ def build_planner(
 
         api_model = build_api_model(model, base_url)
         api_timeout_s = planner_timeout_s
-        if api_timeout_s is None:
+        if api_timeout_s is None and not stateless:
             api_timeout_s = int(os.environ.get("CELL_TIMEOUT_S", "1200"))
         return ApiAgentLoop(
             model=api_model,
@@ -454,7 +469,7 @@ def build_planner(
         from rpent.planner.codex import CodexPlanner
 
         cx_timeout_s = planner_timeout_s
-        if cx_timeout_s is None:
+        if cx_timeout_s is None and not stateless:
             cx_timeout_s = int(
                 os.environ.get(
                     "CODEX_TIMEOUT_S",

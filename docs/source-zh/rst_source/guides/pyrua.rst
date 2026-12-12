@@ -83,9 +83,15 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 
 与 ``--policy-mode code`` 的主要差异：
 
-- **支持的规划器：** 仅支持 ``api`` 和 ``codex``\ （传给 ``claude_code``\ 、``gemini_cli``\ 、``opencode`` 或 ``flash`` 会报错）。同时支持 ``--tui`` 和 ``--dashboard``\ 。
+- **支持的规划器：** 仅支持 ``api`` 和 ``codex``\ （传给 ``claude_code``\ 、``gemini_cli``\ 、``opencode`` 或 ``flash`` 会报错）。同时支持 ``--tui`` 和 ``--dashboard``\ ；在无状态模式下，``--tui`` 会运行初始任务并支持取消或中断，但运行结束后不提供交互式多轮追问。
 - **每轮单 cell：** 仅暴露 ``python`` 工具，且每轮最多接受一次 ``python(code=...)`` 提交，同轮多余调用会被拒绝。使用 ``codex`` 时，每轮在临时线程中运行，并禁用客户端内置工具与宿主机 skills（详见 :ref:`planner-codex-isolation`\ ）。
-- **单拷贝历史重写（\ ``full_feedback.history_first.v1``\ ）：** 每轮重新拼装提示词，依次包含 ``TASK``\ 、按执行顺序排列的历史 cell 及其完整结构化 ``robo.*`` ACT 回执（采用 ``single_copy_cells_and_acts.v1`` 与 ``structured_no_process_logs.v1`` 策略，不包含原始 ``stdout``/``stderr`` 进程日志，也不重复附带历史状态与图像），以及 ``CURRENT_CONTEXT``\ （最新环境观测、``namespace_epoch``\ 、执行限制、剩余 cell 额度，以及未指定 ``--no-images`` 时的当前观测图像）。当估算输入大小（``UTF-8 字节数 // 3`` 加上每张附带图像 ``1200`` token）超过 ``--context-window``\ （默认 ``300000``）时，会先压缩再丢弃较早条目，仍超限时以 ``token_window_exceeded`` 失败退出。
+- **单拷贝历史优先重写：** 每轮从零拼装提示词，按顺序包含以下三部分：
+
+  - ``TASK``\ ：当前任务说明。
+  - 历史 cell 与回执：按执行顺序保留所有历史 cell 及其完整的结构化 ``robo.*`` ACT 回执，各条目仅保留单份拷贝，不附带原始 ``stdout``/``stderr`` 进程日志，也不重复包含历史状态或历史图像。
+  - ``CURRENT_CONTEXT``\ ：最新环境观测、``namespace_epoch``\ 、执行限制、剩余 cell 额度，以及未指定 ``--no-images`` 时的当前观测图像。
+
+  估算输入大小（``UTF-8 字节数 // 3`` 加上每张附带图像 ``1200`` token）超过 ``--context-window`` 时，会先压缩再丢弃较早条目，仍超限时以 ``token_window_exceeded`` 失败退出。默认窗口对 ``api`` 优先解析模型上下文长度并在无法获取时回退到 ``300000``\ ，对 ``codex`` 直接默认 ``300000``\ 。
 - **命名空间保留与重置：** 普通 Python 异常不会清空命名空间；若代码超时、进程崩溃或被取消，工作进程会重启，``namespace_reset`` 置为 ``true`` 且 ``namespace_epoch`` 递增，但已执行的机器人物理动作不会回滚。
 
 ``--policy-mode stateless`` 在解析命令行前会覆盖以下默认参数（显式传参仍优先）：
@@ -114,7 +120,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
      - ``read-only``
    * - ``--context-window``
      - 模型上下文长度 / 200K（仅 ``api``）
-     - ``300000``\ （``api`` 与 ``codex`` 均支持）
+     - ``api`` 优先模型长度 / 回退 ``300000``；``codex`` 默认 ``300000``
 
 在 LIBERO-PRO 上使用 Codex 的示例命令：
 
@@ -171,9 +177,9 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 
 - **Python 沙箱启动失败。** 查看 ``code_policy/worker.stderr.log`` 中的报错，并在 RPent 主机上执行 ``nono --version``\ ，确认 ``nono`` 已正确安装且在 ``PATH`` 中。
 - **代码执行超时或调用次数超限。** 查看对应的 ``code_policy/cell_*.json``\ （无状态模式还可查看 ``stateless/turn_*.json``）。``code`` 模式下每段代码默认限时 120 秒、最多调用 100 次机器人工具，``stateless`` 模式下默认限时 600 秒、最多调用 32 次机器人工具（均包含工具调用耗时），可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
-- **Codex 无状态模式因宿主机 ``mcp_servers`` 拒绝启动。** 无状态 Codex 会拦截在宿主机或项目 ``config.toml`` 中声明 ``[mcp_servers.rpent]`` 或任何已启用额外 ``mcp_servers`` 的配置。请移除/禁用冲突项，或使用独立 ``CODEX_HOME`` 隔离（见 :ref:`planner-codex-isolation`\ ）。
-- **无状态运行因 ``token_window_exceeded`` 终止。** 即使压缩并丢弃较早历史条目，拼装后的 ``full_feedback.history_first.v1`` 提示词仍超出 token 预算（默认 ``300000``，按 ``UTF-8 字节数 // 3`` 估算）。若模型支持更大上下文，可调高 ``--context-window``\ ；或传入 ``--no-images`` 减少每轮图像 token 占用。
-- **无状态运行以 ``model_returned_without_code`` 结束或多余工具调用被拒。** 无状态模式每轮仅允许调用一次 ``python(code=...)``\ 。若使用需要显式指定工具选择策略的 API 接口，可传入 ``--model-settings '{"tool_choice": "auto"}'``\ （见 :ref:`planner-api`\ ）。
+- **Codex 无状态模式因宿主机 MCP 配置拒绝启动。** 无状态 Codex 会拦截在宿主机或项目 ``config.toml`` 中声明 ``[mcp_servers.rpent]`` 或任何已启用额外 ``mcp_servers`` 的配置。请移除/禁用冲突项，或使用独立 ``CODEX_HOME`` 隔离（见 :ref:`planner-codex-isolation`\ ）。
+- **无状态运行因超出上下文窗口终止**\ （``token_window_exceeded``）。即使压缩并丢弃较早历史条目，拼装后的历史优先提示词仍超出 token 预算（``api`` 优先解析模型上下文窗口并在无法获取时回退到 ``300000``，``codex`` 直接默认 ``300000``，按 ``UTF-8 字节数 // 3`` 估算）。若模型支持更大上下文，可调高 ``--context-window``\ ；或传入 ``--no-images`` 减少每轮图像 token 占用。
+- **无状态运行未返回代码或多余工具调用被拒**\ （``model_returned_without_code``）。无状态模式每轮仅允许调用一次 ``python(code=...)``\ 。若使用需要显式指定工具选择策略的 API 接口，可传入 ``--model-settings '{"tool_choice": "auto"}'``\ （见 :ref:`planner-api`\ ）。
 
 代码执行超时或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。
 
