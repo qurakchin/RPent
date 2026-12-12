@@ -194,7 +194,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 - **代码执行超时或调用次数超限。** 查看对应的 ``code_policy/cell_*.json``\ （无状态模式还可查看 ``stateless/turn_*.json``）。``code`` 模式下每个 Python 代码单元默认限时 120 秒、最多调用 100 次机器人工具，``stateless`` 模式下默认限时 600 秒、最多调用 32 次机器人工具（均包含工具调用耗时），可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
 - **Codex 无状态模式因宿主机 MCP 配置拒绝启动。** 无状态 Codex 会拦截宿主机或项目 ``config.toml`` 中声明的 ``[mcp_servers.rpent]`` 以及任何未关闭的额外 ``mcp_servers``\ 。请删除或禁用冲突项，或使用独立 ``CODEX_HOME`` 隔离（见 :ref:`planner-codex-isolation`\ ）。
 - **无状态运行因超出上下文窗口终止**\ （``token_window_exceeded``）。即使压缩并丢弃较早历史条目，重建后的提示词仍超出 token 预算（估算与默认窗口规则见 :ref:`pyrua-stateless` 中的《提示词结构与上下文预算》）。若模型支持更大上下文，可调高 ``--context-window``\ ，或传入 ``--no-images`` 减少每轮图像 token 占用。
-- **无状态运行未返回代码或多余工具调用被拒**\ （``model_returned_without_code`` / ``model_output``）。无状态模式每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。多次发出非法工具调用会以 ``model_returned_without_code`` 终止，连续纯文本无代码回复则会以 ``model_output`` 终止。
+- **无状态运行未返回代码或多余工具调用被拒**\ （``model_output`` / ``model_returned_without_code``）。无状态模式每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。多次发出非法工具调用会以 ``model_returned_without_code`` 终止，连续纯文本无代码回复则会以 ``model_output`` 终止。
 - **API endpoint 在无状态模式下拒绝强制工具选择。** 无状态 ``api`` 模式默认强制选择 ``python`` 工具。如果所使用的 endpoint 不支持强制工具选择并导致请求报错，请传入 ``--model-settings '{"tool_choice": "auto"}'``\ （见 :ref:`planner-api-model-settings`\ ）。
 
 代码执行超时、进程崩溃或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。

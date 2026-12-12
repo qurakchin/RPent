@@ -2174,7 +2174,10 @@ async def run_stateless_codex(
                         continue
                     except Exception:
                         return
-                    if item is None:
+                    if item is None or (
+                        isinstance(item, str)
+                        and item.strip().lower().startswith("/interrupt")
+                    ):
                         _trigger_cancel()
                         return
                     warning_msg = (
@@ -2496,8 +2499,10 @@ async def run_stateless_codex(
                             on_cancel=_cancel_active_policy_tools,
                         )
                     except TimeoutError:
+                        rem = budget.remaining_wall_s()
+                        if budget.wall_timeout_s is None or rem is None or rem > 0.0:
+                            raise
                         await _cancel_active_policy_tools()
-                        assert budget.wall_timeout_s is not None
                         stop_reason = "wall_budget_exhausted"
                         error = (
                             f"wall-clock budget exhausted ({budget.wall_timeout_s:g}s) "
@@ -2787,8 +2792,14 @@ async def run_stateless_codex(
                                 on_cancel=_cancel_cell_execution,
                             )
                         except TimeoutError:
+                            rem = budget.remaining_wall_s()
+                            if (
+                                budget.wall_timeout_s is None
+                                or rem is None
+                                or rem > 0.0
+                            ):
+                                raise
                             await _cancel_cell_execution()
-                            assert budget.wall_timeout_s is not None
                             stop_reason = "wall_budget_exhausted"
                             error = (
                                 f"wall-clock budget exhausted ({budget.wall_timeout_s:g}s) "

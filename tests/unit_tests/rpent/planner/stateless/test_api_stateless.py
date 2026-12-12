@@ -4110,3 +4110,136 @@ def test_stateless_api_usage_limit_exceeded_maps_to_request_limit_budget(
     assert turn_path.exists()
     turn_data = json.loads(turn_path.read_text(encoding="utf-8"))
     assert turn_data["stop_reason"] == "request_limit"
+
+
+def test_stateless_in_turn_repair_transient_retry_does_not_duplicate_retry_prompt(
+    tmp_path: Path,
+) -> None:
+    """R7-01: transient retry during in-turn repair rolls back message_history and avoids duplicate RetryPromptPart."""
+    from pydantic_ai.exceptions import ModelHTTPError
+    from pydantic_ai.messages import ModelRequest, RetryPromptPart
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    seen_retry_counts: list[int] = []
+    call_idx = 0
+
+    async def _repair_then_transient_then_fix(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        nonlocal call_idx
+        del info
+        call_idx += 1
+        retry_reqs = [
+            m
+            for m in messages
+            if isinstance(m, ModelRequest)
+            and any(isinstance(p, RetryPromptPart) for p in m.parts)
+        ]
+        seen_retry_counts.append(len(retry_reqs))
+        if call_idx == 1:
+            # Syntax error triggers in-turn ModelRetry repair.
+            yield _python_delta("def broken(:\n    pass")
+            return
+        if call_idx == 2:
+            # First repair attempt fails transiently.
+            if False:
+                yield {}
+            raise ModelHTTPError(status_code=503, model_name="test-model")
+        # Retry of repair attempt must see exactly one RetryPromptPart, not two.
+        yield _python_delta("robo.finish(status='success', summary='repaired')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_repair_then_transient_then_fix),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        retry_backoffs_s=(0.0,),
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "finish"
+    assert call_idx == 3
+    assert seen_retry_counts == [0, 1, 1]
+
+
+def test_stateless_api_internal_timeout_with_remaining_wall_not_misclassified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7-02 & R7-07: internal TimeoutError with remaining wall budget is planner_error and saves turn artifact."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def _raise_timeout(self: Any) -> Any:
+        del self
+        raise TimeoutError("camera RPC timed out")
+
+    async def _unreachable(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ObservationCollector, "collect", _raise_timeout)
+        result = ApiAgentLoop(
+            model=FunctionModel(stream_function=_unreachable),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+            no_images=True,
+            timeout_s=30.0,
+        ).solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+        )
+
+    assert result.stop_reason == "planner_error"
+    assert "TimeoutError" in (result.error or "")
+    turn_path = tmp_path / "stateless" / "turn_0001.json"
+    assert turn_path.exists()
+    turn_data = json.loads(turn_path.read_text(encoding="utf-8"))
+    assert turn_data["stop_reason"] == "planner_error"
+    assert "TimeoutError" in (turn_data.get("error") or "")
+
+
+def test_stateless_api_turn_artifact_records_usage_and_execution_flags(
+    tmp_path: Path,
+) -> None:
+    """PAR-02: API stateless turn_NNNN.json includes usage dict and execution flags."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    async def _finish(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='done')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_finish),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+
+    assert result.stop_reason == "finish"
+    turn_data = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert set(turn_data["usage"].keys()) == {
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens",
+    }
+    assert turn_data["execution"]["namespace_reset"] is False
+    assert turn_data["execution"]["interrupted"] is False
+    assert turn_data["execution"]["timed_out"] is False

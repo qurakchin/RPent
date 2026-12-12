@@ -93,6 +93,27 @@ def _sanitize_json_value(value: Any) -> Any:
     return value
 
 
+_MAX_INLINE_ARRAY_SIZE = 64
+
+
+def _array_size(value: Any) -> int | None:
+    shape = getattr(value, "shape", None)
+    if not isinstance(shape, tuple):
+        return None
+    total = 1
+    for dim in shape:
+        if not isinstance(dim, int) or dim < 0:
+            return None
+        total *= dim
+    return total
+
+
+def _format_array_placeholder(value: Any) -> str:
+    shape = getattr(value, "shape", "?")
+    dtype = getattr(value, "dtype", "?")
+    return f"<ndarray shape={shape} dtype={dtype}>"
+
+
 def _strip_bulky_fields(value: Any) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
@@ -106,6 +127,19 @@ def _strip_bulky_fields(value: Any) -> Any:
         return [_strip_bulky_fields(item) for item in value]
     if isinstance(value, tuple):
         return [_strip_bulky_fields(item) for item in value]
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes len={len(value)}>"
+    if hasattr(value, "shape") and hasattr(value, "dtype"):
+        size = _array_size(value)
+        if size is None or size > _MAX_INLINE_ARRAY_SIZE:
+            return _format_array_placeholder(value)
+        tolist = getattr(value, "tolist", None)
+        if callable(tolist):
+            try:
+                return _strip_bulky_fields(tolist())
+            except Exception:
+                return _format_array_placeholder(value)
+        return _format_array_placeholder(value)
     return deepcopy(value)
 
 

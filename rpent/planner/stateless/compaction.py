@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -688,7 +688,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                     raise UnexpectedModelBehavior(exhausted_msg)
 
         if self._in_repair and self._turn_base_messages is not None:
-            tail_start: int | None = None
+            repair_pairs: list[ModelMessage] = []
             idx = len(request_context.messages) - 1
             while idx >= 1:
                 msg = request_context.messages[idx]
@@ -698,22 +698,30 @@ class StatelessCompaction(AbstractCapability[Any]):
                     and any(isinstance(part, RetryPromptPart) for part in msg.parts)
                     and isinstance(prev, ModelResponse)
                 ):
-                    tail_start = idx - 1
+                    repair_pairs.append(msg)
+                    repair_pairs.append(prev)
                     idx -= 2
                     continue
-                if tail_start is not None:
+                if repair_pairs:
                     break
                 idx -= 1
-            if tail_start is None:
+            if repair_pairs:
+                repair_pairs.reverse()
+                request_context.messages = [*self._turn_base_messages, *repair_pairs]
+            else:
+                tail_start: int | None = None
                 for i in range(len(request_context.messages) - 1, -1, -1):
                     if isinstance(request_context.messages[i], ModelResponse):
                         tail_start = i
                         break
-            if tail_start is not None:
-                repair_tail = list(request_context.messages[tail_start:])
-                request_context.messages = [*self._turn_base_messages, *repair_tail]
-            else:
-                request_context.messages = list(self._turn_base_messages)
+                if tail_start is not None:
+                    repair_tail = list(request_context.messages[tail_start:])
+                    request_context.messages = [
+                        *self._turn_base_messages,
+                        *repair_tail,
+                    ]
+                else:
+                    request_context.messages = list(self._turn_base_messages)
             estimated = _estimate_messages_tokens(request_context.messages)
             if estimated > self._context_window:
                 raise ContextBudgetExceededError(
@@ -1011,6 +1019,7 @@ class StatelessCompaction(AbstractCapability[Any]):
 
     async def _run_model_request_node(
         self,
+        ctx: RunContext[Any],
         node: ModelRequestNode[Any, Any],
         handler: WrapNodeRunHandler[Any],
     ) -> NodeResult[Any]:
@@ -1018,12 +1027,19 @@ class StatelessCompaction(AbstractCapability[Any]):
             return await handler(node)
 
         first_attempt = True
+        history = getattr(ctx, "messages", None)
+        if not isinstance(history, list):
+            ctx_state = getattr(ctx, "state", None)
+            history = getattr(ctx_state, "message_history", None)
+        history_len = len(history) if isinstance(history, list) else None
 
         async def _attempt(_attempt_timeout_s: float | None) -> NodeResult[Any]:
             nonlocal first_attempt
             if first_attempt:
                 first_attempt = False
                 return await handler(node)
+            if isinstance(history, list) and history_len is not None:
+                del history[history_len:]
             if not self._in_repair:
                 self._set_turn_clock()
                 if self._turn_base_messages is not None:
@@ -1088,26 +1104,45 @@ class StatelessCompaction(AbstractCapability[Any]):
             self._turn_request_text = ""
             self._turn_image_paths = []
             self._policy_tools.begin_turn(self._turn)
-            if (
-                self._retry_budget is not None
-                and self._retry_budget.wall_timeout_s is not None
-            ):
-                remaining_wall = self._retry_budget.remaining_wall_s()
-                if remaining_wall is not None and remaining_wall <= 0.0:
-                    return await self._terminate_wall_budget_timeout(
-                        phase="observation", cancel_active=False
+            try:
+                if (
+                    self._retry_budget is not None
+                    and self._retry_budget.wall_timeout_s is not None
+                ):
+                    remaining_wall = self._retry_budget.remaining_wall_s()
+                    if remaining_wall is not None and remaining_wall <= 0.0:
+                        return await self._terminate_wall_budget_timeout(
+                            phase="observation", cancel_active=False
+                        )
+                    try:
+                        snapshot = await asyncio.wait_for(
+                            asyncio.to_thread(self._observation_collector.collect),
+                            timeout=remaining_wall,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):
+                        rem = self._retry_budget.remaining_wall_s()
+                        if rem is None or rem > 0.0:
+                            raise
+                        return await self._terminate_wall_budget_timeout(
+                            phase="observation", cancel_active=True
+                        )
+                else:
+                    snapshot = await asyncio.to_thread(
+                        self._observation_collector.collect
                     )
-                try:
-                    snapshot = await asyncio.wait_for(
-                        asyncio.to_thread(self._observation_collector.collect),
-                        timeout=remaining_wall,
+            except asyncio.CancelledError:
+                self._save_early_stop_turn(
+                    stop_reason="cancelled",
+                    error=None,
+                )
+                raise
+            except Exception as exc:
+                if self._terminal_stop_reason is None:
+                    self._save_early_stop_turn(
+                        stop_reason="planner_error",
+                        error=f"{type(exc).__name__}: {exc}",
                     )
-                except (asyncio.TimeoutError, TimeoutError):
-                    return await self._terminate_wall_budget_timeout(
-                        phase="observation", cancel_active=True
-                    )
-            else:
-                snapshot = await asyncio.to_thread(self._observation_collector.collect)
+                raise
             self._last_snapshot = snapshot
             self._last_observation_summary = snapshot.summary
             if getattr(snapshot, "cancelled", False):
@@ -1199,7 +1234,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         try:
             if isinstance(node, ModelRequestNode):
                 self._last_model_response = None
-                result = await self._run_model_request_node(node, handler)
+                result = await self._run_model_request_node(ctx, node, handler)
             elif isinstance(node, CallToolsNode):
                 self._tool_execute_handled_retry = False
                 if (
@@ -1217,6 +1252,9 @@ class StatelessCompaction(AbstractCapability[Any]):
                             timeout=remaining_wall,
                         )
                     except (asyncio.TimeoutError, TimeoutError):
+                        rem = self._retry_budget.remaining_wall_s()
+                        if rem is None or rem > 0.0:
+                            raise
                         return await self._terminate_wall_budget_timeout(
                             phase="tool execution", cancel_active=True
                         )
@@ -1360,11 +1398,26 @@ class StatelessCompaction(AbstractCapability[Any]):
                     return self._terminate_repair_exhausted(
                         exhausted_msg, elapsed_s=elapsed_s
                     )
+            resp_usage = getattr(self._last_model_response, "usage", None)
+            resp_details = getattr(resp_usage, "details", None)
+            turn_usage = {
+                "input_tokens": int(getattr(resp_usage, "input_tokens", 0) or 0),
+                "cached_input_tokens": int(
+                    getattr(resp_usage, "cache_read_tokens", 0) or 0
+                ),
+                "output_tokens": int(getattr(resp_usage, "output_tokens", 0) or 0),
+                "reasoning_output_tokens": int(
+                    resp_details.get("reasoning_tokens") or 0
+                    if isinstance(resp_details, Mapping)
+                    else 0
+                ),
+            }
             turn_payload: dict[str, Any] = {
                 "turn": self._turn,
                 "request_text": self._turn_request_text,
                 "images": list(self._turn_image_paths),
                 "submission_attempts": list(self._turn_submission_attempts),
+                "usage": turn_usage,
                 "cells_in_turn": self._policy_tools.cells_in_turn,
                 "elapsed_s": elapsed_s,
             }
@@ -1377,6 +1430,9 @@ class StatelessCompaction(AbstractCapability[Any]):
                     "elapsed_s": last_record.elapsed_s,
                     "error": last_record.error,
                     "finished": last_record.finished,
+                    "namespace_reset": bool(last_record.namespace_reset),
+                    "interrupted": last_record.stop_reason == "interrupted",
+                    "timed_out": last_record.stop_reason == "timeout",
                 }
             if host_error:
                 assert last_record is not None

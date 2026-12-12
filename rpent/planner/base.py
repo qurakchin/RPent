@@ -262,17 +262,22 @@ class PlannerCancellation:
     async def _run(self, solve: Coroutine[Any, Any, PlannerResult]) -> PlannerResult:
         loop, task = asyncio.get_running_loop(), asyncio.current_task()
         assert task is not None
-        with self._lock:
-            if self._requested:
-                raise asyncio.CancelledError
 
         def _cancel_task() -> None:
             loop.call_soon_threadsafe(task.cancel)
 
-        with self.bind(_cancel_task):
-            if self.requested:
+        with self._lock:
+            if self._requested:
                 raise asyncio.CancelledError
+            self._callbacks.append(_cancel_task)
+        try:
             return await solve
+        finally:
+            with self._lock:
+                for idx in range(len(self._callbacks) - 1, -1, -1):
+                    if self._callbacks[idx] is _cancel_task:
+                        del self._callbacks[idx]
+                        break
 
 
 def run_planner_loop(

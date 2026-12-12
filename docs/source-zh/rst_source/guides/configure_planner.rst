@@ -119,7 +119,7 @@ API 规划器（直接调用模型 API）
    - ``parallel_tool_calls``\ ：布尔值。
    - ``omit_reasoning_effort``\ ：布尔值；为 ``true`` 时省略发送给服务方的顶层推理强度或思考参数。
    - ``tool_choice``\ ：仅允许在 ``--policy-mode stateless`` 下使用，且仅接受 ``"auto"``\ （不能写在 ``extra_body`` 内）。
-   - ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。若包含 ``extra_body.reasoning_effort``\ ，其取值必须与生效的 ``--reasoning-effort`` 一致，且不能与 ``omit_reasoning_effort: true`` 或 ``extra_body.chat_template_kwargs.enable_thinking: false`` 同时使用。
+   - ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。若包含 ``extra_body.reasoning_effort``\ ，其取值必须与生效的 ``--reasoning-effort`` 一致，且不能与 ``omit_reasoning_effort: true``\ 、``extra_body.chat_template_kwargs.enable_thinking: false`` 或其他会省略推理强度的组合（如 ``--reasoning-effort none`` 搭配 ``extra_body.chat_template_kwargs``）同时使用。
 
 .. _planner-claude-code:
 
@@ -376,7 +376,7 @@ RPent 需要 OpenCode 的 ``acp`` 子命令支持 ``--pure``，已测试版本�
    * - 参数
      - 用途
    * - ``--max-turns``
-     - 整个任务的 RPent 工具调用上限，默认 ``100``\ （``--policy-mode stateless`` 下为 ``120``）。追加消息和中断均不重置额度。
+     - 整个任务的 RPent 工具调用上限，默认 ``100``\ （``--policy-mode stateless`` 下为 ``120``）。在 ``code`` 和 ``stateless`` 模式下，每个 Python 代码单元计 1 次调用（单元内的机器人工具调用另受 ``--code-max-calls`` 限制）。追加消息和中断均不重置额度。
    * - ``--planner-timeout-s``
      - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。常规模式下按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ 。在 ``--policy-mode stateless`` 下，省略该参数时不设整回合上限、改用单轮超时（详见 :ref:`pyrua-stateless`\ ）。
    * - ``--max-tokens``

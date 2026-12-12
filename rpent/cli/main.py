@@ -780,12 +780,19 @@ def main() -> int:
         )
 
         input_queue = queue.Queue()
+        is_stateless_codex = args.planner == "codex" and args.policy_mode == "stateless"
         queued_help = (
-            "Messages queue until the current turn completes.\n"
-            "/interrupt [message] stops the current turn, then sends queued input "
-            "(or the supplied message first).\n"
-            if args.planner in EXTERNALLY_CONFIGURED_PLANNERS
-            else ""
+            "Stateless Codex mode accepts only the opening prompt (follow-up "
+            "messages are not supported).\n"
+            "/interrupt or /quit cancels the current run.\n"
+            if is_stateless_codex
+            else (
+                "Messages queue until the current turn completes.\n"
+                "/interrupt [message] stops the current turn, then sends queued input "
+                "(or the supplied message first).\n"
+                if args.planner in EXTERNALLY_CONFIGURED_PLANNERS
+                else ""
+            )
         )
         # Pre-fill the first prompt with the rendered default task (editable
         # preset);
@@ -803,13 +810,21 @@ def main() -> int:
                 else {}
             ),
         )
-        logger.info(
-            "interactive mode on: the built-in task is pre-filled — "
-            "edit it and press Enter, submit it as-is, or clear it to "
-            "type your own. Follow-up messages queue until the turn completes; "
-            "use /interrupt [message] to interrupt and send ahead of the queue. "
-            "/help for commands."
-        )
+        if is_stateless_codex:
+            logger.info(
+                "interactive mode on (stateless codex): the built-in task is "
+                "pre-filled — edit it and press Enter, submit it as-is, or clear "
+                "it to type your own. Follow-up messages are not supported; use "
+                "/interrupt or /quit to cancel. /help for commands."
+            )
+        else:
+            logger.info(
+                "interactive mode on: the built-in task is pre-filled — "
+                "edit it and press Enter, submit it as-is, or clear it to "
+                "type your own. Follow-up messages queue until the turn completes; "
+                "use /interrupt [message] to interrupt and send ahead of the queue. "
+                "/help for commands."
+            )
         # Resolve the opening prompt on a background thread so the user can type
         # it while the (slow) env/VLA servers boot below.
         await_first_prompt = start_first_prompt_resolver(input_queue)

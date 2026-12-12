@@ -33,7 +33,7 @@
      - ``api`` 要求服务提供方前缀；``claude_code``、``codex``、``gemini_cli`` 和 ``opencode`` 未显式指定时使用各自默认值。
    * - ``--max-turns``
      - ``100``\ （``--policy-mode stateless`` 下为 ``120``）
-     - 整个任务的 RPent 工具调用上限，追加消息和中断均不重置额度。见 :ref:`planner-limits`。
+     - 整个任务的 RPent 工具调用上限。在 ``code`` 和 ``stateless`` 模式下，每个 Python 代码单元计 1 次调用（单元内的机器人工具调用另受 ``--code-max-calls`` 限制）。追加消息和中断均不重置额度。见 :ref:`planner-limits`。
    * - ``--policy-mode``
      - ``tools``
      - 可选 ``tools``\ （直接调用工具）、``code``\ （在有状态对话中执行持久化 Python 代码单元）或 ``stateless``\ （无状态 PyRUA 模式：每轮执行一个 Python 代码单元并跨轮保留变量，每轮按结构化历史重建上下文，仅支持 ``api`` 和 ``codex``）。``code`` 和 ``stateless`` 均不支持与 ``--explore`` 或 ``--planner flash`` 同用，详见 :doc:`pyrua`\ 。

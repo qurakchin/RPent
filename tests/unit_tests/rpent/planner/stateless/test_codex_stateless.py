@@ -5451,3 +5451,144 @@ async def test_codex_stateless_dashboard_state_activity_and_interrupt(
 
     assert result.stop_reason == "cancelled"
     assert dashboard.planner_activity == "ended"
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_internal_timeout_without_wall_budget_does_not_assert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7-02: internal TimeoutError during observation or cell execution propagates as planner_error, not AssertionError or wall_budget_exhausted."""
+    from rpent.planner.stateless.observation import ObservationCollector
+
+    # Case 1: wall_timeout_s=None (default) and observation raises TimeoutError.
+    policy_tools_1, _ = _make_stateless_toolkit(
+        tmp_path / "no_wall", include_image=False
+    )
+
+    def _obs_timeout(self: Any) -> Any:
+        del self
+        raise TimeoutError("sensor RPC timeout")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ObservationCollector, "collect", _obs_timeout)
+        res_no_wall = await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools_1,
+            max_turns=2,
+            output_dir=tmp_path / "no_wall",
+            dashboard_events=NullDashboardEventSink(),
+            cwd=str(tmp_path / "no_wall"),
+            thread_options={"model": "fake-codex"},
+            turn_options={"model": "fake-codex"},
+            no_images=True,
+            retry_budget=_fast_retry_budget(),
+        )
+
+    assert res_no_wall.stop_reason == "planner_error"
+    assert "TimeoutError" in (res_no_wall.error or "")
+    assert "AssertionError" not in (res_no_wall.error or "")
+
+    # Case 2: ample wall_timeout_s and cell execution raises internal TimeoutError.
+    policy_tools_2, _ = _make_stateless_toolkit(
+        tmp_path / "with_wall", include_image=False
+    )
+
+    def _cell_timeout(name: str, input_dict: dict[str, Any]) -> ToolResult:
+        del name, input_dict
+        raise TimeoutError("controller RPC timeout")
+
+    monkeypatch.setattr(policy_tools_2, "execute_tool", _cell_timeout)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.move_arm()"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    import time
+
+    res_with_wall = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools_2,
+        max_turns=2,
+        output_dir=tmp_path / "with_wall",
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path / "with_wall"),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=RetryBudget(
+            turn_timeout_s=5.0,
+            wall_timeout_s=60.0,
+            started=time.monotonic(),
+            backoffs_s=(0.0,),
+            jitter=False,
+        ),
+    )
+
+    assert res_with_wall.stop_reason == "planner_error"
+    assert "TimeoutError" in (res_with_wall.error or "")
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_input_queue_interrupt_command_cancels_run(
+    tmp_path: Path,
+) -> None:
+    """R7-03: /interrupt sent via input_queue cancels an in-flight stateless Codex run."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    stream_started = asyncio.Event()
+
+    def handle_hang(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            stream_started.set()
+            await asyncio.Event().wait()
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_hang)
+
+    iq: queue.Queue[str | None] = queue.Queue()
+
+    async def _send_interrupt() -> None:
+        await asyncio.wait_for(stream_started.wait(), timeout=2.0)
+        iq.put("/interrupt")
+
+    trigger = asyncio.create_task(_send_interrupt())
+    try:
+        result = await asyncio.wait_for(
+            run_stateless_codex(
+                system_prompt=SYSTEM_PROMPT,
+                user_message=TASK_PROMPT,
+                toolkit=policy_tools,
+                max_turns=2,
+                output_dir=tmp_path,
+                dashboard_events=NullDashboardEventSink(),
+                cwd=str(tmp_path),
+                thread_options={"model": "fake-codex"},
+                turn_options={"model": "fake-codex"},
+                no_images=True,
+                input_queue=iq,
+                retry_budget=_fast_retry_budget(),
+            ),
+            timeout=5.0,
+        )
+    finally:
+        await trigger
+
+    assert result.stop_reason == "cancelled"

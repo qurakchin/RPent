@@ -33,7 +33,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``api`` requires a provider prefix; ``claude_code``, ``codex``, ``gemini_cli``, and ``opencode`` use their backend defaults unless overridden.
    * - ``--max-turns``
      - ``100`` (``120`` with ``--policy-mode stateless``)
-     - RPent tool-call budget for the whole task. Follow-up messages and interrupts do not reset it; see :ref:`planner-limits`.
+     - RPent tool-call budget for the whole task. In ``code`` and ``stateless`` modes, each Python cell counts as one call (robot tool calls inside a cell are separately capped by ``--code-max-calls``). Follow-up messages and interrupts do not reset it; see :ref:`planner-limits`.
    * - ``--policy-mode``
      - ``tools``
      - ``tools`` (direct tool calls), ``code`` (persistent Python cells in a stateful LLM conversation), or ``stateless`` (PyRUA: one Python cell per turn with persistent Python variables while LLM context is rebuilt from structured history each turn; ``api`` and ``codex`` only). ``code`` and ``stateless`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`pyrua` for setup and supported planners.

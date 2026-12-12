@@ -301,7 +301,7 @@ Troubleshoot a Run
   :ref:`pyrua-stateless`). Increase ``--context-window`` if your model supports
   a larger window, or pass ``--no-images`` to reduce per-turn image tokens.
 - **Stateless run ends without code or rejects extra tool calls**
-  (``model_returned_without_code`` / ``model_output``). Stateless mode accepts
+  (``model_output`` / ``model_returned_without_code``). Stateless mode accepts
   at most one ``python(code=...)`` call per turn and rejects extra calls in the
   same turn. Repeated invalid tool calls terminate the run with
   ``model_returned_without_code``, while consecutive plain-text replies without

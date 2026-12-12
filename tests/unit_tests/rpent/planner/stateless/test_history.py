@@ -533,3 +533,48 @@ def test_history_sanitizes_non_finite_floats_with_strict_json() -> None:
     assert entries[0]["act_feedback"][0]["result"]["distance"] == "-inf"
     assert entries[0]["act_feedback"][0]["result"]["nested"] == [1.0, "nan"]
     assert ctx["observation"]["ee_pos"] == [0.1, "nan", "inf"]
+
+
+def test_strip_bulky_fields_replaces_raw_bytes_and_large_arrays() -> None:
+    """R7-09: _strip_bulky_fields replaces raw bytes and large ndarrays under any key."""
+
+    class _FakeArray:
+        def __init__(self, shape: tuple[int, ...], dtype: str = "float32") -> None:
+            self.shape = shape
+            self.dtype = dtype
+
+        def tolist(self) -> list[Any]:
+            return [1.0, 2.0, 3.0]
+
+    store = HistoryStore()
+    store.append_cell(
+        CellRecord(
+            cell_id=1,
+            turn=1,
+            code="robo.sense()",
+            calls=(
+                {
+                    "tool": "sense",
+                    "arguments": {},
+                    "result": {
+                        "raw_bytes": b"\x00\x01\x02\x03\x04",
+                        "depth_map": _FakeArray((480, 640)),
+                        "small_vec": _FakeArray((3,)),
+                    },
+                },
+            ),
+        )
+    )
+    obs = ObservationSnapshot(state={"ok": True}, text="obs")
+    rendered = render_history_first_prompt(
+        task_prompt="Inspect.",
+        history=store,
+        observation=obs,
+        turn=1,
+        max_turns=5,
+    )
+    _, entries, _, _ = _parse_rendered_prompt(rendered)
+    res = entries[0]["act_feedback"][0]["result"]
+    assert res["raw_bytes"] == "<bytes len=5>"
+    assert res["depth_map"] == "<ndarray shape=(480, 640) dtype=float32>"
+    assert res["small_vec"] == [1.0, 2.0, 3.0]

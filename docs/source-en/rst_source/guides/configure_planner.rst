@@ -149,8 +149,10 @@ support forced tool choice.
    - ``extra_body``: JSON object merged into provider-specific request fields.
      If ``extra_body.reasoning_effort`` is set, it must match the effective
      ``--reasoning-effort`` value and cannot be combined with
-     ``omit_reasoning_effort: true`` or
-     ``extra_body.chat_template_kwargs.enable_thinking: false``.
+     ``omit_reasoning_effort: true``,
+     ``extra_body.chat_template_kwargs.enable_thinking: false``, or any other
+     combination that omits reasoning effort (such as ``--reasoning-effort none``
+     with ``extra_body.chat_template_kwargs``).
 
 .. _planner-claude-code:
 
@@ -463,7 +465,7 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - Option
      - Purpose
    * - ``--max-turns``
-     - RPent tool-call budget for the whole task, default ``100`` (``120`` with ``--policy-mode stateless``). Follow-up messages and interrupts do not reset it.
+     - RPent tool-call budget for the whole task, default ``100`` (``120`` with ``--policy-mode stateless``). In ``code`` and ``stateless`` modes, each Python cell counts as one call (robot tool calls inside a cell are separately capped by ``--code-max-calls``). Follow-up messages and interrupts do not reset it.
    * - ``--planner-timeout-s``
      - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. Under ``--policy-mode stateless``, omitting this flag disables the episode limit and uses per-turn timeouts instead (see :ref:`pyrua-stateless`).
    * - ``--max-tokens``

@@ -339,3 +339,30 @@ def test_build_planner_codex_ignores_base_url(tmp_path, monkeypatch) -> None:
         dashboard_events=NullDashboardEventSink(),
     )
     assert planner._base_url is None
+
+
+@pytest.mark.asyncio
+async def test_planner_cancellation_run_pre_cancelled_leaves_no_stray_task_cancel() -> (
+    None
+):
+    """R7-08: pre-cancelled PlannerCancellation._run raises synchronously without scheduling a stray task.cancel()."""
+    import asyncio
+
+    from rpent.planner.base import PlannerCancellation
+
+    cancellation = PlannerCancellation()
+    cancellation.cancel()
+
+    async def _dummy_solve() -> None:
+        return None  # pragma: no cover
+
+    coro = _dummy_solve()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await cancellation._run(coro)
+    finally:
+        coro.close()
+
+    # If a stray loop.call_soon_threadsafe(task.cancel) had been enqueued,
+    # the next await on this task would raise CancelledError.
+    await asyncio.sleep(0)
