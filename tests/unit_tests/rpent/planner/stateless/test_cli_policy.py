@@ -93,6 +93,7 @@ def test_validate_policy_options_accepts_api_and_codex_and_preserves_args(
         explore=False,
         tui=False,
         interactive=False,
+        dashboard=False,
         no_am=False,
     )
 
@@ -115,6 +116,7 @@ def test_validate_policy_options_rejects_unsupported_planners(
         explore=False,
         tui=False,
         interactive=False,
+        dashboard=False,
         no_am=False,
     )
 
@@ -140,12 +142,33 @@ def test_validate_policy_options_rejects_explore_tui_and_interactive(
         "explore": False,
         "tui": False,
         "interactive": False,
+        "dashboard": False,
         "no_am": False,
         **overrides,
     }
     args = Namespace(**kwargs)
 
     with pytest.raises(ValueError, match=match):
+        cli_policy.validate_policy_options(args, _stub_robot())
+
+
+@pytest.mark.parametrize("planner", ["api", "codex"])
+def test_validate_policy_options_rejects_dashboard(
+    planner: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stateless run has no channel for Dashboard input, so it never starts."""
+    monkeypatch.setattr(cli_policy, "nono", lambda: "/usr/bin/nono")
+    args = Namespace(
+        policy_mode="stateless",
+        planner=planner,
+        explore=False,
+        tui=False,
+        interactive=False,
+        dashboard=True,
+        no_am=False,
+    )
+
+    with pytest.raises(ValueError, match="--dashboard"):
         cli_policy.validate_policy_options(args, _stub_robot())
 
 

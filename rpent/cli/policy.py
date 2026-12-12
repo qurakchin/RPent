@@ -51,6 +51,13 @@ def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
             raise ValueError(
                 "--policy-mode stateless cannot be used with --tui/--interactive"
             )
+        if args.dashboard:
+            # Each stateless request is rebuilt from recorded history, so the
+            # Dashboard's queued operator input has nowhere to reach the model.
+            raise ValueError(
+                "--policy-mode stateless cannot be used with --dashboard; "
+                "start it from the CLI"
+            )
     if is_code_policy(args.policy_mode):
         nono()
     if not args.no_am:
