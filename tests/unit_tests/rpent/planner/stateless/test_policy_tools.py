@@ -1225,3 +1225,54 @@ def test_stateless_policy_tools_act_call_limit_caught_in_cell_still_records_stop
     )
     assert policy.last_cell_record is not None
     assert policy.last_cell_record.stop_reason == "act_call_limit"
+
+
+def test_code_session_close_timeout_kill_closes_pipes_and_clears_process(
+    tmp_path: Path,
+) -> None:
+    """When CodeSession.close() times out waiting for drain, it closes stdio pipes and clears _process."""
+    from rpent.code_policy.runtime import CodeSession, _State
+
+    class _DummyStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _DummyProcess:
+        def __init__(self) -> None:
+            self.stdin = _DummyStream()
+            self.stdout = _DummyStream()
+            self.killed = False
+            self.waited = False
+
+        def poll(self) -> int | None:
+            return None
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.waited = True
+            return -9
+
+    session = CodeSession(
+        tools={},
+        dispatch=lambda _n, _a: {},
+        workspace=tmp_path,
+    )
+    dummy_proc = _DummyProcess()
+    with session._condition:
+        session._state = _State.RUNNING
+        session._draining = True
+        session._process = dummy_proc  # type: ignore[assignment]
+
+    session.close(timeout_s=0.01)
+
+    assert dummy_proc.killed is True
+    assert dummy_proc.waited is True
+    assert dummy_proc.stdin.closed is True
+    assert dummy_proc.stdout.closed is True
+    assert session._process is None

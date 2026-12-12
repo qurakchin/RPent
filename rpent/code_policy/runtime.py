@@ -397,3 +397,10 @@ class CodeSession:
                         process.kill()
                     with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                         process.wait(timeout=1.0)
+                    for stream in (process.stdin, process.stdout):
+                        if stream is not None:
+                            with contextlib.suppress(OSError):
+                                stream.close()
+                    with self._condition:
+                        if self._process is process:
+                            self._process = None

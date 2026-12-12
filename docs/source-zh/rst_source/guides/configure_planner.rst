@@ -92,7 +92,7 @@ API 规划器（直接调用模型 API）
 覆盖请求参数
 ~~~~~~~~~~~~
 
-对接自定义 endpoint，或需要调整采样参数、``tool_choice`` 及厂商扩展字段时，可配合 ``--planner api`` 使用 ``--model-settings``\ 。该参数支持行内 JSON 对象或 ``@path/to/file.json`` 文件；其他规划器会拒绝此参数，未知键也会报错。
+对接需要特定采样参数、``tool_choice`` 或厂商扩展字段的自定义服务或模型时，可配合 ``--planner api`` 使用 ``--model-settings``\ 。该参数支持行内 JSON 对象或 ``@path/to/file.json`` 文件；其他规划器会拒绝此参数，未知键也会报错。
 
 行内 JSON 示例（设置采样参数、省略顶层推理强度并通过 ``extra_body`` 关闭思考模式）：
 

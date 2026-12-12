@@ -1086,7 +1086,12 @@ class _LockedMcpServer:
             if not self._started:
                 return not self._stop_failed
             self._started = False
-        result = self._inner.stop()
+        try:
+            result = self._inner.stop()
+        except BaseException:
+            with self._cond:
+                self._started = True
+            raise
         if result is False:
             with self._cond:
                 self._started = True
@@ -2439,8 +2444,8 @@ async def run_stateless_codex(
         policy_tools.set_cell_callback(history.append_cell)
         cell_callback_set = True
         with (
-            artifacts.output_path.open("w") as output_file,
-            artifacts.raw_stream_path.open("w") as raw_file,
+            artifacts.output_path.open("w", encoding="utf-8") as output_file,
+            artifacts.raw_stream_path.open("w", encoding="utf-8") as raw_file,
         ):
             setup_complete = True
             startup_wall_exhausted = False
@@ -3147,13 +3152,8 @@ async def run_stateless_codex(
                                 with contextlib.suppress(Exception):
                                     mark_unreaped()
                         if owns_policy_tools:
-                            if cell_worker_unreaped or not policy_cancel_ok:
-                                logger.warning(
-                                    "Skipping policy_tools.close() because a cell worker did not exit cleanly"
-                                )
-                            else:
-                                with contextlib.suppress(Exception):
-                                    policy_tools.close()
+                            with contextlib.suppress(Exception):
+                                policy_tools.close()
                     if temp_dir is not None:
                         with contextlib.suppress(Exception):
                             temp_dir.cleanup()
@@ -3183,7 +3183,7 @@ async def run_stateless_codex(
 
     last_message_path = artifacts.sidecar(".last")
     if recorder.final_response is not None:
-        last_message_path.write_text(recorder.final_response)
+        last_message_path.write_text(recorder.final_response, encoding="utf-8")
     transient_retries = max(
         0, retry_stats.retries_used - retry_stats.capacity_fast_retries
     )

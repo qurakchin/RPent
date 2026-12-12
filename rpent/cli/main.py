@@ -496,20 +496,47 @@ def _collect_explicit_cli_args(
     parser: argparse.ArgumentParser, argv: Sequence[str]
 ) -> frozenset[str]:
     """Return argument dest names explicitly provided on the CLI."""
-    option_to_dest: dict[str, str] = {}
+    option_to_action: dict[str, argparse.Action] = {}
     for action in parser._actions:
         for opt in action.option_strings:
-            option_to_dest[opt] = action.dest
+            option_to_action[opt] = action
     explicit: set[str] = set()
-    for token in argv:
+    index = 0
+    total = len(argv)
+    while index < total:
+        token = argv[index]
+        index += 1
         if token == "--":
             break
-        if not token.startswith("-"):
+        if not token.startswith("-") or token == "-":
             continue
+        has_inline_value = "=" in token
         opt = token.split("=", 1)[0]
-        dest = option_to_dest.get(opt)
-        if dest is not None:
-            explicit.add(dest)
+        action = option_to_action.get(opt)
+        if action is None and opt.startswith("--"):
+            matches = [
+                candidate
+                for name, candidate in option_to_action.items()
+                if name.startswith(opt)
+            ]
+            if len(matches) == 1:
+                action = matches[0]
+        if action is None:
+            continue
+        explicit.add(action.dest)
+        if has_inline_value:
+            continue
+        nargs = action.nargs
+        if nargs is None:
+            index += 1
+        elif isinstance(nargs, int) and nargs > 0:
+            index += nargs
+        elif nargs == "?":
+            if index < total and not argv[index].startswith("-"):
+                index += 1
+        elif nargs in ("*", "+"):
+            while index < total and not argv[index].startswith("-"):
+                index += 1
     return frozenset(explicit)
 
 

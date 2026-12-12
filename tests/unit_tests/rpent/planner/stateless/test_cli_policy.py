@@ -1253,3 +1253,29 @@ def test_cli_help_documents_stateless_context_window_and_planner_timeout_details
     assert "600s" in timeout_help
     assert "CODEX_TIMEOUT_S" in timeout_help
     assert "1800s" in timeout_help
+
+
+def test_collect_explicit_cli_args_skips_option_values_and_supports_abbreviations() -> (
+    None
+):
+    parser = cli_main._build_argparser()
+    parser.add_argument("--task", type=str, default=None)
+
+    explicit = cli_main._collect_explicit_cli_args(
+        parser,
+        [
+            "--task",
+            "--max-turns",
+            "--codex-sand",
+            "read-only",
+            "--code-timeout-s=42",
+            "--",
+            "--no-images",
+        ],
+    )
+
+    assert "task" in explicit
+    assert "max_turns" not in explicit
+    assert "codex_sandbox" in explicit
+    assert "code_timeout_s" in explicit
+    assert "no_images" not in explicit

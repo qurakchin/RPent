@@ -3096,10 +3096,10 @@ async def test_codex_stateless_cancel_active_and_wait_false_marks_cleanup_incomp
 
 
 @pytest.mark.asyncio
-async def test_codex_stateless_unreaped_cell_worker_marks_uncertain_and_skips_close(
+async def test_codex_stateless_unreaped_cell_worker_marks_uncertain_and_closes_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Unreaped cell worker on cancel marks execution_certain=False and skips policy_tools.close()."""
+    """Unreaped cell worker on cancel marks execution_certain=False and runs bounded close()."""
     import contextlib
     import threading
 
@@ -3111,6 +3111,7 @@ async def test_codex_stateless_unreaped_cell_worker_marks_uncertain_and_skips_cl
     started = threading.Event()
     release = threading.Event()
     close_calls: list[bool] = []
+    unreaped_at_close: list[bool] = []
     orig_cls = codex_driver.StatelessCodePolicyTools
 
     class _SlowCancelPolicyTools(orig_cls):  # type: ignore[misc,valid-type]
@@ -3125,6 +3126,7 @@ async def test_codex_stateless_unreaped_cell_worker_marks_uncertain_and_skips_cl
 
         def close(self) -> None:
             close_calls.append(True)
+            unreaped_at_close.append(bool(self._worker_unreaped))
             super().close()
 
     monkeypatch.setattr(
@@ -3132,6 +3134,15 @@ async def test_codex_stateless_unreaped_cell_worker_marks_uncertain_and_skips_cl
     )
 
     raw_toolkit = _FakeRobotToolkit(state=_FakeEnvState(include_image=False))
+    resume_calls_count = 0
+    orig_resume_calls = raw_toolkit.resume_calls
+
+    def _track_resume_calls() -> None:
+        nonlocal resume_calls_count
+        resume_calls_count += 1
+        orig_resume_calls()
+
+    monkeypatch.setattr(raw_toolkit, "resume_calls", _track_resume_calls)
 
     def handle_turn(
         turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
@@ -3179,7 +3190,9 @@ async def test_codex_stateless_unreaped_cell_worker_marks_uncertain_and_skips_cl
     assert result.stop_info is not None
     assert result.stop_info["cleanup_complete"] is False
     assert result.stop_info["execution_certain"] is False
-    assert close_calls == []
+    assert close_calls == [True]
+    assert unreaped_at_close == [True]
+    assert resume_calls_count >= 1
 
 
 @pytest.mark.asyncio
@@ -5992,3 +6005,82 @@ async def test_codex_stateless_failed_mcp_item_completed_switches_to_post_int_de
     assert result.error is not None
     assert "post-accept interrupt timed out" in result.error
     assert elapsed < 1.0
+
+
+def test_locked_mcp_server_stop_restores_started_on_exception() -> None:
+    """If inner.stop() raises, _LockedMcpServer keeps _started=True so retry stop() actually runs."""
+    stop_calls = 0
+
+    class _FlakyInnerServer:
+        def start(self) -> str:
+            return "http://127.0.0.1:0/mcp"
+
+        def stop(self) -> bool:
+            nonlocal stop_calls
+            stop_calls += 1
+            if stop_calls == 1:
+                raise RuntimeError("transient stop failure")
+            return True
+
+    locked = codex_driver._LockedMcpServer(_FlakyInnerServer())
+    assert locked.start() == "http://127.0.0.1:0/mcp"
+
+    with pytest.raises(RuntimeError, match="transient stop failure"):
+        locked.stop()
+
+    assert locked.stop() is True
+    assert stop_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_writes_utf8_artifacts_explicitly(
+    tmp_path: Path,
+) -> None:
+    """output_path, raw_stream_path, and .last must be written as UTF-8 for non-ASCII text."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    non_ascii_text = "完成抓取任务 — 机器人已就位 ✓"
+
+    def handle_utf8_text(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def _stream() -> AsyncIterator[dict[str, Any]]:
+            yield {
+                "method": "item/completed",
+                "payload": {
+                    "item": {
+                        "type": "agentMessage",
+                        "text": non_ascii_text,
+                    }
+                },
+            }
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_utf8_text)
+
+    out_path = tmp_path / "codex_output.txt"
+    await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=1,
+        output_dir=tmp_path,
+        output_path=out_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(max_retries=0),
+    )
+
+    last_candidates = list(tmp_path.glob("codex_output*.last"))
+    assert last_candidates
+    assert non_ascii_text in last_candidates[0].read_text(encoding="utf-8")
+    assert non_ascii_text in out_path.read_text(encoding="utf-8")
+    raw_candidates = list(tmp_path.glob("codex_output*.jsonl"))
+    assert raw_candidates
+    assert non_ascii_text in raw_candidates[0].read_text(encoding="utf-8")
