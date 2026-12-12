@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from argparse import Namespace
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -27,6 +27,11 @@ from typing import TYPE_CHECKING, Any
 from rpent.code_policy import POLICY_MODES as POLICY_MODES
 from rpent.code_policy import is_code_policy as is_code_policy
 from rpent.code_policy.sandbox import nono
+from rpent.planner.stateless.contracts import (
+    DEFAULT_MAX_CELLS,
+    DEFAULT_STATELESS_CODE_MAX_CALLS,
+    DEFAULT_STATELESS_CODE_TIMEOUT_S,
+)
 from rpent.prompt.code_policy import code_policy_api_reference
 from rpent.robots.robot_spec import RobotSpec, RunConfig
 from rpent.tools import Toolkit
@@ -45,9 +50,9 @@ STANDARD_MODE_DEFAULTS: dict[str, object] = {
 
 #: CLI defaults that ``--policy-mode stateless`` applies before parsing.
 STATELESS_MODE_DEFAULTS: dict[str, object] = {
-    "max_turns": 120,
-    "code_timeout_s": 600.0,
-    "code_max_calls": 32,
+    "max_turns": DEFAULT_MAX_CELLS,
+    "code_timeout_s": DEFAULT_STATELESS_CODE_TIMEOUT_S,
+    "code_max_calls": DEFAULT_STATELESS_CODE_MAX_CALLS,
     "reasoning_effort": "high",
 }
 
@@ -57,6 +62,73 @@ def resolve_codex_sandbox(explicit_value: str | None, *, policy_mode: str) -> st
     if explicit_value is not None:
         return explicit_value
     return "read-only" if policy_mode == "stateless" else "full-access"
+
+
+def apply_policy_mode_defaults(
+    task_args: Namespace,
+    base_args: Namespace,
+    *,
+    request_overrides: Mapping[str, Any],
+    explicit_cli_args: frozenset[str] | None = None,
+) -> None:
+    """Reconcile mode-specific defaults on ``task_args`` after per-task overrides."""
+    effective_explicit_cli_args = (
+        explicit_cli_args
+        if explicit_cli_args is not None
+        else getattr(base_args, "_explicit_cli_args", None)
+    )
+    if task_args.policy_mode == "stateless" and base_args.policy_mode != "stateless":
+        orig_reasoning_default = "high" if base_args.planner == "api" else "none"
+        for key, default_value in STATELESS_MODE_DEFAULTS.items():
+            if key in request_overrides:
+                continue
+            if effective_explicit_cli_args is not None:
+                should_apply = key not in effective_explicit_cli_args
+            elif key == "reasoning_effort":
+                should_apply = getattr(task_args, key, None) == orig_reasoning_default
+            else:
+                should_apply = getattr(
+                    task_args, key, None
+                ) == STANDARD_MODE_DEFAULTS.get(key)
+            if should_apply:
+                setattr(task_args, key, default_value)
+    elif task_args.policy_mode != "stateless" and base_args.policy_mode == "stateless":
+        for key, default_value in STANDARD_MODE_DEFAULTS.items():
+            if key in request_overrides:
+                continue
+            if effective_explicit_cli_args is not None:
+                should_apply = key not in effective_explicit_cli_args
+            else:
+                should_apply = getattr(
+                    task_args, key, None
+                ) == STATELESS_MODE_DEFAULTS.get(key)
+            if should_apply:
+                setattr(task_args, key, default_value)
+        if "reasoning_effort" not in request_overrides:
+            if effective_explicit_cli_args is not None:
+                should_reset_reasoning = (
+                    "reasoning_effort" not in effective_explicit_cli_args
+                )
+            else:
+                should_reset_reasoning = (
+                    getattr(task_args, "reasoning_effort", None)
+                    == STATELESS_MODE_DEFAULTS["reasoning_effort"]
+                )
+            if should_reset_reasoning:
+                task_args.reasoning_effort = (
+                    "high" if task_args.planner == "api" else "none"
+                )
+    if "codex_sandbox" not in request_overrides:
+        raw_sandbox = getattr(task_args, "codex_sandbox", None)
+        if effective_explicit_cli_args is not None:
+            explicit_sandbox = (
+                raw_sandbox if "codex_sandbox" in effective_explicit_cli_args else None
+            )
+        else:
+            explicit_sandbox = raw_sandbox
+        task_args.codex_sandbox = resolve_codex_sandbox(
+            explicit_sandbox, policy_mode=task_args.policy_mode
+        )
 
 
 def validate_model_settings(args: Namespace) -> ModelRequestOverrides | None:

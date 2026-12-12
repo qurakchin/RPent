@@ -24,9 +24,6 @@ from typing import Any
 
 import pytest
 
-from rpent.planner.stateless.compaction import (
-    _is_capacity_error as compaction_is_capacity_error,
-)
 from rpent.planner.stateless.retry import (
     DEFAULT_RETRY_BACKOFFS_S,
     RetryBudget,
@@ -38,6 +35,9 @@ from rpent.planner.stateless.retry import (
     retry_backoff_seconds,
     run_with_transient_retries,
     wait_with_stop,
+)
+from rpent.planner.stateless.retry import (
+    is_capacity_error as compaction_is_capacity_error,
 )
 
 
@@ -263,7 +263,7 @@ def test_run_with_transient_retries_succeeds_after_retries_and_tracks_stats() ->
     asyncio.run(_run())
 
 
-def test_run_with_transient_retries_non_retryable_exhaustion_and_can_retry() -> None:
+def test_run_with_transient_retries_non_retryable_and_exhaustion() -> None:
     async def _run() -> None:
         # Non-retryable error raises immediately on first attempt.
         calls_auth = 0
@@ -304,22 +304,6 @@ def test_run_with_transient_retries_non_retryable_exhaustion_and_can_retry() -> 
         assert calls_exhaust == 3
         assert stats_exhaust.retries_used == 2
         assert stats_exhaust.attempts[-1]["exhausted"] is True
-
-        # can_retry=False suppresses retry even for transient error.
-        calls_blocked = 0
-
-        async def _transient_blocked(_: float | None) -> str:
-            nonlocal calls_blocked
-            calls_blocked += 1
-            raise _StatusError("rate limit", status_code=429)
-
-        with pytest.raises(_StatusError, match="rate limit"):
-            await run_with_transient_retries(
-                _transient_blocked,
-                budget=RetryBudget(max_retries=3, backoffs_s=(0.0,), jitter=False),
-                can_retry=lambda: False,
-            )
-        assert calls_blocked == 1
 
     asyncio.run(_run())
 
@@ -547,11 +531,9 @@ def test_build_stop_info_categories_and_handoff_defaults() -> None:
         reason="cancelled",
         result_delivery_complete=True,
         process_interrupted=True,
-        error_preceded_cancel=True,
     )
     assert flagged["process_interrupted"] is True
     assert flagged["result_delivery_complete"] is False
-    assert flagged["error_preceded_cancel"] is True
 
 
 def test_run_with_transient_retries_enforce_outer_timeout_false_and_non_retryable_precedence() -> (
@@ -808,71 +790,6 @@ def test_extract_error_signals_tracks_context_suppress_and_cycles() -> None:
     assert classify_error(a) == "unknown"
 
 
-def test_run_with_transient_retries_respects_max_backoff_deadline_s() -> None:
-    async def _run() -> None:
-        # When next backoff would exceed max_backoff_deadline_s, fail fast without sleeping.
-        attempts = 0
-
-        async def _always_transient(_timeout: float | None) -> str:
-            nonlocal attempts
-            attempts += 1
-            raise ConnectionResetError("temporary drop")
-
-        budget = RetryBudget(
-            turn_timeout_s=10.0,
-            wall_timeout_s=None,
-            max_retries=3,
-            backoffs_s=(5.0,),
-            jitter=False,
-        )
-        stats = RetryStats()
-        started = time.monotonic()
-        with pytest.raises(ConnectionResetError):
-            await run_with_transient_retries(
-                _always_transient,
-                budget=budget,
-                stats=stats,
-                turn=1,
-                max_backoff_deadline_s=started + 0.2,
-            )
-        elapsed_s = time.monotonic() - started
-        assert attempts == 1
-        assert elapsed_s < 0.5
-        assert stats.retries_used == 0
-        assert stats.attempts[-1].get("exhausted") is True
-
-        # When backoff fits comfortably before max_backoff_deadline_s, retry succeeds.
-        retry_attempts = 0
-
-        async def _fail_once(_timeout: float | None) -> str:
-            nonlocal retry_attempts
-            retry_attempts += 1
-            if retry_attempts == 1:
-                raise ConnectionResetError("temporary drop")
-            return "recovered"
-
-        ok_budget = RetryBudget(
-            turn_timeout_s=10.0,
-            wall_timeout_s=None,
-            max_retries=3,
-            backoffs_s=(0.01,),
-            jitter=False,
-        )
-        ok_stats = RetryStats()
-        out = await run_with_transient_retries(
-            _fail_once,
-            budget=ok_budget,
-            stats=ok_stats,
-            turn=1,
-            max_backoff_deadline_s=time.monotonic() + 5.0,
-        )
-        assert out == "recovered"
-        assert retry_attempts == 2
-        assert ok_stats.retries_used == 1
-
-    asyncio.run(_run())
-
-
 def test_is_capacity_error_traverses_context_and_respects_non_retryable() -> None:
     """R5-04: is_capacity_error walks __context__ (unless suppressed) and respects non_retryable."""
     # Implicit __context__ (raised inside except without `from`) carries capacity message.
@@ -976,39 +893,6 @@ def test_classify_error_400_404_405_422_text_with_timeout_is_non_retryable() -> 
         assert classify_error(msg) == "non_retryable", msg
 
 
-def test_run_with_transient_retries_cancel_exceptions_records_cancelled() -> None:
-    """R13-02: cancel_exceptions (e.g. RunCancelled) are recorded as status='cancelled'."""
-    from pydantic_ai import RunCancelled
-
-    async def _run() -> None:
-        budget = RetryBudget(
-            turn_timeout_s=10.0,
-            wall_timeout_s=None,
-            max_retries=2,
-            backoffs_s=(0.0,),
-            jitter=False,
-        )
-        stats = RetryStats()
-
-        async def _cancel_op(_timeout: float | None) -> str:
-            raise RunCancelled("dashboard interrupted")
-
-        with pytest.raises(RunCancelled):
-            await run_with_transient_retries(
-                _cancel_op,
-                budget=budget,
-                stats=stats,
-                turn=1,
-                cancel_exceptions=(RunCancelled,),
-            )
-
-        assert len(stats.attempts) == 1
-        assert stats.attempts[0]["status"] == "cancelled"
-        assert stats.attempts[0]["retryable"] is False
-
-    asyncio.run(_run())
-
-
 def test_run_with_transient_retries_timeout_while_stopped_raises_cancelled() -> None:
     """R16-01: TimeoutError racing with stop_event converts to CancelledError with status='cancelled'."""
 
@@ -1052,3 +936,72 @@ def test_retry_budget_rejects_invalid_backoff_values() -> None:
             RetryBudget(capacity_backoffs_s=(bad,))  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="capacity_backoff_s"):
             RetryBudget(capacity_backoff_s=bad)  # type: ignore[arg-type]
+
+
+def test_async_timeout_preserves_external_cancellation_on_concurrent_expiry() -> None:
+    """P1 #12: External CancelledError is never converted into TimeoutError even if deadline fires concurrently."""
+    from rpent.planner.stateless.retry import AsyncTimeout
+
+    async def _run() -> None:
+        cm = AsyncTimeout(0.01)
+
+        async def _worker() -> None:
+            async with cm:
+                try:
+                    await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    # Timeout just fired; simulate a concurrent external cancel
+                    # arriving before __aexit__ executes.
+                    current = asyncio.current_task()
+                    assert current is not None
+                    current.cancel("external-cancel")
+                    raise
+
+        task = asyncio.create_task(_worker())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cm.expired() is False
+
+    asyncio.run(_run())
+
+
+def test_retry_module_has_no_openai_codex_dependency_and_classifies_capacity_generically() -> (
+    None
+):
+    """P2 #17: retry.py does not import openai_codex and is_capacity_error works generically."""
+    import ast
+    from pathlib import Path
+
+    from rpent.planner.stateless import retry as retry_mod
+
+    source_path = Path(retry_mod.__file__)
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("openai_codex"), (
+                    f"retry.py must not import {alias.name}"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            assert not module.startswith("openai_codex"), (
+                f"retry.py must not import from {module}"
+            )
+
+    # Generic capacity classification works across strings, dicts, and exceptions.
+    assert is_capacity_error("upstream server is overloaded") is True
+    assert is_capacity_error({"codex_error_info": "serverOverloaded"}) is True
+    assert (
+        is_capacity_error({"codex_error_info": {"policyCapacityUnavailable": {}}})
+        is True
+    )
+    assert is_capacity_error(RuntimeError("503 service over capacity")) is True
+
+    # Non-retryable statuses/codes still take precedence over capacity text.
+    assert (
+        is_capacity_error(
+            {"status_code": 401, "message": "server is overloaded, at capacity"}
+        )
+        is False
+    )
+    assert is_capacity_error("ValueError: invalid schema") is False

@@ -129,8 +129,9 @@ def should_omit_reasoning_effort(
 
     Omits reasoning parameters when ``reasoning_effort`` is ``None``, when
     ``omit_reasoning_effort`` is set, when
-    ``extra_body["chat_template_kwargs"]["enable_thinking"]`` is ``False``, or
-    when ``reasoning_effort == "none"`` alongside ``chat_template_kwargs``.
+    ``extra_body["chat_template_kwargs"]["enable_thinking"]`` is ``False``,
+    when ``extra_body["thinking"]["type"]`` is ``"disabled"``, or when
+    ``reasoning_effort == "none"`` alongside ``chat_template_kwargs``.
     """
     if reasoning_effort is None:
         return True
@@ -140,8 +141,16 @@ def should_omit_reasoning_effort(
         return True
     if overrides.extra_body is not None:
         ctk = overrides.extra_body.get("chat_template_kwargs")
-        if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+        if isinstance(ctk, Mapping) and ctk.get("enable_thinking") is False:
             return True
+        thinking = overrides.extra_body.get("thinking")
+        if isinstance(thinking, Mapping):
+            thinking_type = thinking.get("type")
+            if (
+                isinstance(thinking_type, str)
+                and thinking_type.strip().lower() == "disabled"
+            ):
+                return True
         if (
             reasoning_effort == "none"
             and "chat_template_kwargs" in overrides.extra_body
@@ -196,31 +205,6 @@ def _settings_kwargs(overrides: ModelRequestOverrides | None) -> dict[str, Any]:
     return kwargs
 
 
-def apply_model_request_overrides(
-    settings: Mapping[str, Any],
-    overrides: ModelRequestOverrides | None,
-) -> dict[str, Any]:
-    """Return a copy of ``settings`` with ``overrides`` applied."""
-    merged: dict[str, Any] = dict(settings)
-    if overrides is None:
-        return merged
-    if overrides.parallel_tool_calls is not None:
-        merged["parallel_tool_calls"] = overrides.parallel_tool_calls
-    extra_kwargs = _settings_kwargs(overrides)
-    override_extra_body = extra_kwargs.pop("extra_body", None)
-    merged.update(extra_kwargs)
-    if override_extra_body is not None:
-        existing_extra_body = merged.get("extra_body")
-        if isinstance(existing_extra_body, Mapping):
-            merged["extra_body"] = {
-                **deepcopy(dict(existing_extra_body)),
-                **override_extra_body,
-            }
-        else:
-            merged["extra_body"] = override_extra_body
-    return merged
-
-
 def build_model_settings(
     model: Model,
     max_tokens: int,
@@ -228,6 +212,8 @@ def build_model_settings(
     *,
     overrides: ModelRequestOverrides | None = None,
     default_parallel_tool_calls: bool = True,
+    anthropic_cache_messages: bool = True,
+    include_thinking: bool = False,
 ) -> ModelSettings:
     """Build provider-aware ``ModelSettings`` with optional request overrides."""
     from pydantic_ai import ModelSettings
@@ -242,6 +228,11 @@ def build_model_settings(
         else overrides.parallel_tool_calls
     )
     extra_kwargs = _settings_kwargs(overrides)
+    omit_reasoning = should_omit_reasoning_effort(reasoning_effort, overrides)
+    if include_thinking and not omit_reasoning and "thinking" not in extra_kwargs:
+        extra_kwargs["thinking"] = (
+            False if reasoning_effort == "none" else reasoning_effort
+        )
 
     if isinstance(model, AnthropicModel):
         return AnthropicModelSettings(
@@ -249,7 +240,7 @@ def build_model_settings(
             parallel_tool_calls=effective_parallel_tool_calls,
             anthropic_cache_instructions=True,
             anthropic_cache_tool_definitions=True,
-            anthropic_cache_messages=True,
+            anthropic_cache_messages=anthropic_cache_messages,
             **extra_kwargs,
         )
     if isinstance(model, OpenAIChatModel):
@@ -258,7 +249,7 @@ def build_model_settings(
             "parallel_tool_calls": effective_parallel_tool_calls,
             **extra_kwargs,
         }
-        if not should_omit_reasoning_effort(reasoning_effort, overrides):
+        if not omit_reasoning:
             assert reasoning_effort is not None
             openai_kwargs["openai_reasoning_effort"] = OPENAI_REASONING_EFFORT_MAP.get(
                 reasoning_effort, reasoning_effort

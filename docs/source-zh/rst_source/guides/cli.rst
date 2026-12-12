@@ -60,7 +60,7 @@
      - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖请求参数（如 ``temperature``\ 、``seed``\ 、``extra_body``\ ，以及无状态模式下的 ``tool_choice``）。未知键会被拒绝，完整字段与校验规则见 :ref:`planner-api-model-settings`\ 。
    * - ``--planner-timeout-s``
      - ``—``
-     - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。常规模式下按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ 。在 ``--policy-mode stateless`` 下，省略该参数时不设整回合上限、改用单轮超时（详见 :ref:`pyrua-stateless`\ ）。
+     - 在线规划器运行的墙钟超时（秒；有状态终端交互式 API/Claude 会话不受限）。常规模式下按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ 。在 ``--policy-mode stateless`` 下，省略该参数时不设整回合上限、改用单轮超时（详见 :ref:`pyrua-stateless`\ ）。
    * - ``--codex-sandbox``
      - ``full-access``\ （``--policy-mode stateless`` 下为 ``read-only``）
      - Codex Shell 沙箱，可选 ``read-only``、``workspace-write`` 或 ``full-access``。其他规划器会忽略此参数。

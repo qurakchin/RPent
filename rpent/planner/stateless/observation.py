@@ -22,7 +22,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from rpent.planner.stateless.history import sanitize_json_value
+from rpent.planner.stateless.contracts import (
+    TurnImage as TurnImage,
+)
+from rpent.planner.stateless.contracts import (
+    infer_image_media_type as infer_image_media_type,
+)
+from rpent.planner.stateless.contracts import sanitize_json_value
 from rpent.tools.base import ToolResult
 from rpent.tools.toolkit import Toolkit
 
@@ -33,48 +39,12 @@ _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _IMAGE_KEYS = frozenset({"image", "images"})
 
 
-def infer_image_media_type(data: bytes, *, fallback_name: str | None = None) -> str:
-    """Infer MIME media type from image header magic bytes."""
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
-        return "image/gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    if fallback_name is not None:
-        suffix = Path(fallback_name).suffix.lower()
-        if suffix in {".jpg", ".jpeg"}:
-            return "image/jpeg"
-        if suffix == ".gif":
-            return "image/gif"
-        if suffix == ".webp":
-            return "image/webp"
-    return "image/png"
-
-
-@dataclass(frozen=True)
-class TurnImage:
-    """One labeled camera image attached to a stateless planner turn."""
-
-    label: str
-    data: bytes
-    media_type: str = "image/png"
-    meta: dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def image_bytes(self) -> bytes:
-        """Backward-compatible alias for ``data``."""
-        return self.data
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class ObservationSnapshot:
-    """Full normalized state dict, serialized text, and camera images for one turn."""
+    """Full normalized state dict, lazily serialized text, and camera images for one turn."""
 
     state: dict[str, Any] | None
-    text: str
+    _text: str | None = field(default=None, repr=False, compare=False)
     images: tuple[TurnImage, ...] = ()
     step_index: int | None = None
     is_error: bool = False
@@ -84,15 +54,48 @@ class ObservationSnapshot:
     native_stop_reason: str | None = None
     cancelled: bool = False
 
-    @property
-    def summary(self) -> str:
-        """Backward-compatible alias for ``text``."""
-        return self.text
+    def __init__(
+        self,
+        state: dict[str, Any] | None,
+        text: str | None = None,
+        images: tuple[TurnImage, ...] = (),
+        step_index: int | None = None,
+        is_error: bool = False,
+        error: str | None = None,
+        native_finish: dict[str, Any] | None = None,
+        execution_uncertain: bool = False,
+        native_stop_reason: str | None = None,
+        cancelled: bool = False,
+    ) -> None:
+        object.__setattr__(self, "state", state)
+        object.__setattr__(self, "_text", text)
+        object.__setattr__(self, "images", images)
+        object.__setattr__(self, "step_index", step_index)
+        object.__setattr__(self, "is_error", is_error)
+        object.__setattr__(self, "error", error)
+        object.__setattr__(self, "native_finish", native_finish)
+        object.__setattr__(self, "execution_uncertain", execution_uncertain)
+        object.__setattr__(self, "native_stop_reason", native_stop_reason)
+        object.__setattr__(self, "cancelled", cancelled)
 
     @property
-    def step_idx(self) -> int | None:
-        """Backward-compatible alias for ``step_index``."""
-        return self.step_index
+    def text(self) -> str:
+        """Return explicit text or lazily serialize ``state`` once as canonical JSON."""
+        if self._text is None:
+            rendered = (
+                json.dumps(
+                    self.state,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    allow_nan=False,
+                    default=str,
+                )
+                if self.state is not None
+                else ""
+            )
+            object.__setattr__(self, "_text", rendered)
+            return rendered
+        return self._text
 
 
 def _strip_image_fields(value: Any) -> Any:
@@ -389,16 +392,8 @@ class ObservationCollector:
                     max_total_image_bytes=self._max_total_image_bytes,
                     include_pixel_source=self._include_pixel_source,
                 )
-                text = json.dumps(
-                    obs_state,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    allow_nan=False,
-                    default=str,
-                )
                 return ObservationSnapshot(
                     state=obs_state,
-                    text=text,
                     images=tuple(turn_images),
                     step_index=step_idx,
                     native_finish=native_finish,
@@ -426,13 +421,6 @@ class ObservationCollector:
             )
 
         obs_state = _strip_image_fields(record.to_blob())
-        text = json.dumps(
-            obs_state,
-            ensure_ascii=False,
-            sort_keys=True,
-            allow_nan=False,
-            default=str,
-        )
 
         images: list[TurnImage] = []
         if not self._no_images and self._max_images > 0:
@@ -467,7 +455,6 @@ class ObservationCollector:
 
         return ObservationSnapshot(
             state=obs_state,
-            text=text,
             images=tuple(images),
             step_index=record.step_idx,
             execution_uncertain=fallback_uncertain,

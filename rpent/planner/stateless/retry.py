@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import math
 import random
 import re
@@ -25,8 +24,10 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Literal, TypeVar
 
+from rpent.planner.utils.sdk import get_field, unwrap
 from rpent.utils.logging import get_logger
 
 logger = get_logger("stateless")
@@ -40,6 +41,7 @@ DEFAULT_TURN_RETRY_MAX_BACKOFF_S = 240.0
 DEFAULT_MIN_ATTEMPT_BUDGET_S = 30.0
 
 _STATUS_FIELD_KEYS = ("http_status_code", "httpStatusCode", "status_code", "statusCode")
+_STATUS_KEYS_LOWER: frozenset[str] = frozenset(k.lower() for k in _STATUS_FIELD_KEYS)
 _TEXT_FIELD_KEYS = (
     "additional_details",
     "additionalDetails",
@@ -54,6 +56,60 @@ _CAPACITY_ERROR_TOKENS: tuple[str, ...] = (
     "capacity exceeded",
     "over capacity",
     "server is overloaded",
+)
+_CAPACITY_CODEX_CODES: frozenset[str] = frozenset(
+    {"policycapacityunavailable", "serveroverloaded"}
+)
+_NON_RETRYABLE_CODEX_CODES: frozenset[str] = frozenset(
+    {
+        "contextwindowexceeded",
+        "sessionbudgetexceeded",
+        "usagelimitexceeded",
+        "apikeyspendlimitexceeded",
+        "projectspendlimitexceeded",
+        "organizationspendlimitexceeded",
+        "modelnotfound",
+        "cyberpolicy",
+        "biopolicy",
+        "misalignmentpolicyviolation",
+        "toomanydenials",
+        "unauthorized",
+        "badrequest",
+        "sandboxerror",
+        "inferencehookdenied",
+    }
+)
+_TRANSIENT_CODEX_CODES: frozenset[str] = frozenset(
+    {
+        "ratelimitexceeded",
+        "flexunavailable",
+        "serveroverloaded",
+        "policycapacityunavailable",
+        "internalservererror",
+        "responsestreamdisconnected",
+        "responsetoomanyfailedattempts",
+        "httpconnectionfailed",
+        "responsestreamconnectionfailed",
+    }
+)
+_CODEX_NON_RETRYABLE_TOKENS: tuple[str, ...] = (
+    "lacked confirmed terminal state",
+    "post-accept interrupt timed out",
+    "ended with unexpected status",
+    "incorrect api key",
+    "context_length_exceeded",
+    "context length exceeded",
+    "context window exceeded",
+    "model not found",
+    "permission denied",
+    "access denied",
+    "invalid_request_error",
+    "billing hard limit",
+)
+_CODEX_EXTRA_TRANSIENT_PATTERNS: tuple[str, ...] = (
+    "connection refused",
+    "eof occurred",
+    "try again",
 )
 _TRANSIENT_ERROR_TOKENS = (
     "at capacity",
@@ -130,105 +186,132 @@ ErrorKind = Literal["non_retryable", "transient", "unknown"]
 T = TypeVar("T")
 
 
+@dataclass
+class _ErrorSignals:
+    codes: set[str] = field(default_factory=set)
+    statuses: set[int] = field(default_factory=set)
+    texts: list[str] = field(default_factory=list)
+    fallbacks: list[str] = field(default_factory=list)
+
+
+def _norm_codex_code(value: str) -> str:
+    return value.strip().lower().replace("_", "")
+
+
+def _collect_codex_info(
+    info: Any, codes: set[str], statuses: set[int], depth: int = 0
+) -> None:
+    if info is None or depth > 6:
+        return
+    if isinstance(info, Enum):
+        info = info.value
+    if isinstance(info, str):
+        codes.add(_norm_codex_code(info))
+        return
+    if not isinstance(info, Mapping):
+        if (unwrapped := unwrap(info)) is not info:
+            _collect_codex_info(unwrapped, codes, statuses, depth + 1)
+            return
+        fields = getattr(type(info), "model_fields", None)
+        if not isinstance(fields, Mapping):
+            for key in _STATUS_FIELD_KEYS:
+                if type(raw := get_field(info, key)) is int:
+                    statuses.add(raw)
+            return
+        items = [(n, v) for n in fields if (v := get_field(info, n)) is not None]
+    else:
+        items = list(info.items())
+    for key, val in items:
+        low = str(key).strip().lower()
+        if low in _STATUS_KEYS_LOWER:
+            if type(val) is int:
+                statuses.add(val)
+        else:
+            codes.add(_norm_codex_code(low))
+            _collect_codex_info(val, codes, statuses, depth + 1)
+
+
 def _extract_error_signals(
     value: Any,
+    signals: _ErrorSignals,
     *,
-    http_statuses: set[int],
-    texts: list[str],
     depth: int = 0,
     seen: set[int] | None = None,
 ) -> None:
     if value is None or depth > 6:
         return
+    if isinstance(value, Enum):
+        value = value.value
     if isinstance(value, str):
-        texts.append(value)
+        signals.texts.append(value)
         return
     if seen is None:
         seen = set()
-    if isinstance(value, BaseException):
-        obj_id = id(value)
-        if obj_id in seen:
-            return
-        seen.add(obj_id)
-        texts.append(str(value))
-        for key in ("status_code", "http_status_code", "httpStatusCode"):
-            if type(raw := getattr(value, key, None)) is int:
-                http_statuses.add(raw)
-        resp = getattr(value, "response", None)
-        if resp is not None and type(raw := getattr(resp, "status_code", None)) is int:
-            http_statuses.add(raw)
-        body = getattr(value, "body", None)
-        if body is not None:
-            _extract_error_signals(
-                body,
-                http_statuses=http_statuses,
-                texts=texts,
-                depth=depth + 1,
-                seen=seen,
-            )
-        cause = getattr(value, "__cause__", None)
-        if cause is not None and cause is not value:
-            _extract_error_signals(
-                cause,
-                http_statuses=http_statuses,
-                texts=texts,
-                depth=depth + 1,
-                seen=seen,
-            )
-        if not getattr(value, "__suppress_context__", False):
-            context = getattr(value, "__context__", None)
-            if context is not None and context is not value and context is not cause:
-                _extract_error_signals(
-                    context,
-                    http_statuses=http_statuses,
-                    texts=texts,
-                    depth=depth + 1,
-                    seen=seen,
-                )
-        return
-    if not isinstance(value, Mapping):
-        return
     obj_id = id(value)
     if obj_id in seen:
         return
     seen.add(obj_id)
+    if isinstance(value, BaseException):
+        signals.texts.append(str(value))
+        for key in ("codex_error_info", "codexErrorInfo"):
+            if (info := get_field(value, key)) is not None:
+                _collect_codex_info(info, signals.codes, signals.statuses, depth + 1)
+        for key in _STATUS_FIELD_KEYS:
+            if type(raw := get_field(value, key)) is int:
+                signals.statuses.add(raw)
+        resp = getattr(value, "response", None)
+        if resp is not None:
+            for key in _STATUS_FIELD_KEYS:
+                if type(raw := get_field(resp, key)) is int:
+                    signals.statuses.add(raw)
+        body = getattr(value, "body", None)
+        if body is not None:
+            _extract_error_signals(body, signals, depth=depth + 1, seen=seen)
+        cause = getattr(value, "__cause__", None)
+        if cause is not None and cause is not value:
+            _extract_error_signals(cause, signals, depth=depth + 1, seen=seen)
+        if not getattr(value, "__suppress_context__", False):
+            context = getattr(value, "__context__", None)
+            if context is not None and context is not value and context is not cause:
+                _extract_error_signals(context, signals, depth=depth + 1, seen=seen)
+        return
+    if not isinstance(value, Mapping) and (unwrapped := unwrap(value)) is not value:
+        _extract_error_signals(unwrapped, signals, depth=depth + 1, seen=seen)
+        return
+    read = value.get if isinstance(value, Mapping) else lambda k: get_field(value, k)
+    for key in ("codex_error_info", "codexErrorInfo"):
+        if (info := read(key)) is not None:
+            _collect_codex_info(info, signals.codes, signals.statuses, depth + 1)
     for key in _STATUS_FIELD_KEYS:
-        if type(raw := value.get(key)) is int:
-            http_statuses.add(raw)
+        if type(raw := read(key)) is int:
+            signals.statuses.add(raw)
     for key in _TEXT_FIELD_KEYS:
-        if (nested := value.get(key)) is not None:
-            _extract_error_signals(
-                nested,
-                http_statuses=http_statuses,
-                texts=texts,
-                depth=depth + 1,
-                seen=seen,
-            )
+        if (nested := read(key)) is not None:
+            _extract_error_signals(nested, signals, depth=depth + 1, seen=seen)
 
 
-def classify_error(*payloads_or_texts: Any) -> ErrorKind:
-    """Classify an API error as ``non_retryable``, ``transient``, or ``unknown``.
+def _collect_signals(*items: Any) -> _ErrorSignals:
+    signals = _ErrorSignals()
+    for item in items:
+        before = len(signals.texts)
+        _extract_error_signals(item, signals)
+        if len(signals.texts) == before and item is not None:
+            signals.fallbacks.append(str(item))
+    return signals
 
-    Non-retryable 4xx HTTP statuses and permanent error tokens always take
-    precedence over transient hints.
-    """
-    http_statuses: set[int] = set()
-    texts: list[str] = []
-    for item in payloads_or_texts:
-        _extract_error_signals(item, http_statuses=http_statuses, texts=texts)
 
-    if any(400 <= s < 500 and s not in {408, 429} for s in http_statuses):
+def _classify_base_signals(signals: _ErrorSignals) -> ErrorKind:
+    if any(400 <= s < 500 and s not in {408, 429} for s in signals.statuses):
         return "non_retryable"
-    for text in texts:
+    for text in signals.texts:
         lower = text.lower()
         if any(
             t in lower for t in _NON_RETRYABLE_ERROR_TOKENS
         ) or _NON_RETRYABLE_HTTP_RE.search(text):
             return "non_retryable"
-
-    if any(s in {408, 429} or 500 <= s < 600 for s in http_statuses):
+    if any(s in {408, 429} or 500 <= s < 600 for s in signals.statuses):
         return "transient"
-    for text in texts:
+    for text in signals.texts:
         lower = text.lower()
         if any(
             t in lower for t in _TRANSIENT_ERROR_TOKENS
@@ -237,16 +320,81 @@ def classify_error(*payloads_or_texts: Any) -> ErrorKind:
     return "unknown"
 
 
+def classify_error(*payloads_or_texts: Any) -> ErrorKind:
+    """Classify an API error as ``non_retryable``, ``transient``, or ``unknown``.
+
+    Non-retryable 4xx HTTP statuses and permanent error tokens always take
+    precedence over transient hints.
+    """
+    return _classify_base_signals(_collect_signals(*payloads_or_texts))
+
+
+def classify_codex_error(*items: Any) -> tuple[ErrorKind, bool]:
+    """Classify Codex error payloads, exceptions, or texts into ``(kind, is_capacity)``."""
+    signals = _collect_signals(*items)
+    base_kind = _classify_base_signals(signals)
+    if (
+        base_kind == "non_retryable"
+        or (signals.codes & _NON_RETRYABLE_CODEX_CODES)
+        or any(
+            t in txt.lower()
+            for txt in (*signals.texts, *signals.fallbacks)
+            for t in _CODEX_NON_RETRYABLE_TOKENS
+        )
+    ):
+        return "non_retryable", False
+
+    haystack = " ".join((*signals.texts, *signals.fallbacks)).lower()
+    capacity = bool(signals.codes & _CAPACITY_CODEX_CODES) or any(
+        p in haystack for p in _CAPACITY_ERROR_TOKENS
+    )
+
+    if base_kind != "transient":
+        for item in items:
+            if isinstance(
+                item,
+                (
+                    ConnectionError,
+                    asyncio.TimeoutError,
+                    TimeoutError,
+                    BrokenPipeError,
+                    EOFError,
+                ),
+            ) or (
+                isinstance(item, BaseException)
+                and any(
+                    cls.__name__ == "TransportClosedError"
+                    for cls in type(item).__mro__
+                )
+            ):
+                base_kind = "transient"
+                break
+            if isinstance(item, BaseException) and (
+                getattr(item, "retryable", None) is True
+                or getattr(item, "will_retry", None) is True
+            ):
+                base_kind = "transient"
+                break
+        if base_kind == "unknown" and any(
+            p in txt.lower()
+            for txt in signals.texts
+            if txt
+            for p in _CODEX_EXTRA_TRANSIENT_PATTERNS
+        ):
+            base_kind = "transient"
+
+    if (
+        base_kind == "transient"
+        or capacity
+        or (signals.codes & _TRANSIENT_CODEX_CODES)
+    ):
+        return "transient", capacity
+    return "unknown", capacity
+
+
 def is_capacity_error(*payloads_or_texts: Any) -> bool:
     """Return True when a retryable error payload indicates upstream capacity exhaustion."""
-    if classify_error(*payloads_or_texts) == "non_retryable":
-        return False
-    http_statuses: set[int] = set()
-    texts: list[str] = []
-    for item in payloads_or_texts:
-        _extract_error_signals(item, http_statuses=http_statuses, texts=texts)
-    haystack = " ".join(texts).lower()
-    return any(token in haystack for token in _CAPACITY_ERROR_TOKENS)
+    return classify_codex_error(*payloads_or_texts)[1]
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -491,14 +639,10 @@ async def run_with_transient_retries(
     budget: RetryBudget,
     stats: RetryStats | None = None,
     turn: int | None = None,
-    can_retry: Callable[[], bool] | None = None,
     is_retryable: Callable[[Exception], bool] | None = None,
     is_capacity_error: Callable[[Exception], bool] | None = None,
-    on_retry: Callable[[Exception, int, float], Awaitable[None] | None] | None = None,
     enforce_outer_timeout: bool = True,
     has_executed_cells: Callable[[], bool] | None = None,
-    max_backoff_deadline_s: float | None = None,
-    cancel_exceptions: tuple[type[BaseException], ...] = (),
 ) -> T:
     """Run ``operation(attempt_timeout_s)`` with bounded transient-error retries."""
     turn_retries = 0
@@ -533,7 +677,7 @@ async def run_with_transient_retries(
                 )
             else:
                 result = await operation(attempt_timeout_s)
-        except (asyncio.CancelledError, *cancel_exceptions):
+        except asyncio.CancelledError:
             if stats is not None:
                 stats.attempts.append(
                     {
@@ -548,10 +692,8 @@ async def run_with_transient_retries(
             raise
         except Exception as exc:
             elapsed_s = round(time.monotonic() - started, 4)
-            if (
-                isinstance(exc, (asyncio.TimeoutError, TimeoutError))
-                and budget.is_stopped()
-            ):
+            stopped = budget.is_stopped()
+            if stopped and isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
                 if stats is not None:
                     stats.attempts.append(
                         {
@@ -570,11 +712,20 @@ async def run_with_transient_retries(
             classifier = (
                 is_retryable if is_retryable is not None else is_transient_exception
             )
-            retryable = (
-                not budget.is_stopped()
-                and (can_retry() if can_retry is not None else True)
-                and (capacity_err or classifier(exc))
-            )
+            retryable = capacity_err or classifier(exc)
+            if stopped and (retryable or _is_timeout_error(exc)):
+                if stats is not None:
+                    stats.attempts.append(
+                        {
+                            "turn": turn,
+                            "attempt": attempt,
+                            "status": "cancelled",
+                            "retryable": False,
+                            "error": "cancelled",
+                            "elapsed_s": elapsed_s,
+                        }
+                    )
+                raise asyncio.CancelledError from None
             record: dict[str, Any] = {
                 "turn": turn,
                 "attempt": attempt,
@@ -630,13 +781,6 @@ async def run_with_transient_retries(
                     wall_retry_detail, retry_blocked=True
                 ) from exc
 
-            if (
-                max_backoff_deadline_s is not None
-                and time.monotonic() + backoff_s >= max_backoff_deadline_s
-            ):
-                record["exhausted"] = True
-                raise
-
             if capacity_err:
                 capacity_retries += 1
                 if stats is not None:
@@ -654,10 +798,6 @@ async def run_with_transient_retries(
                 record["error"],
                 backoff_s,
             )
-            if on_retry is not None:
-                maybe_coro = on_retry(exc, attempt, backoff_s)
-                if inspect.isawaitable(maybe_coro):
-                    await maybe_coro
             if await wait_with_stop(backoff_s, budget.stop_event):
                 raise asyncio.CancelledError from exc
             continue
@@ -683,6 +823,8 @@ class AsyncTimeout:
         self._delay = delay
         self._expired = False
         self._timed_out = False
+        self._cancelling_before = 0
+        self._cancel_msg = f"AsyncTimeout:{id(self)}"
         self._task: asyncio.Task[Any] | None = None
         self._handle: asyncio.TimerHandle | None = None
 
@@ -696,11 +838,22 @@ class AsyncTimeout:
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
         self._task = task
+        self._cancelling_before = (
+            task.cancelling() if task is not None and hasattr(task, "cancelling") else 0
+        )
 
         def _on_timeout() -> None:
-            if task is not None and not task.done():
-                self._timed_out = True
-                task.cancel()
+            if task is None or task.done():
+                return
+            if (
+                hasattr(task, "cancelling")
+                and task.cancelling() > self._cancelling_before
+            ):
+                return
+            if getattr(task, "_must_cancel", False):
+                return
+            self._timed_out = True
+            task.cancel(self._cancel_msg)
 
         self._handle = loop.call_later(max(0.0, self._delay), _on_timeout)
         return self
@@ -715,12 +868,19 @@ class AsyncTimeout:
             self._handle.cancel()
             self._handle = None
         if self._timed_out:
-            uncancel_remaining = (
-                self._task.uncancel()
-                if self._task is not None and hasattr(self._task, "uncancel")
-                else 0
-            )
-            if exc_type is asyncio.CancelledError and uncancel_remaining == 0:
+            if self._task is not None and hasattr(self._task, "uncancel"):
+                uncancel_remaining = self._task.uncancel()
+                if (
+                    exc_type is asyncio.CancelledError
+                    and uncancel_remaining <= self._cancelling_before
+                ):
+                    self._expired = True
+                    raise asyncio.TimeoutError from exc_val
+            elif (
+                exc_type is asyncio.CancelledError
+                and exc_val is not None
+                and exc_val.args == (self._cancel_msg,)
+            ):
                 self._expired = True
                 raise asyncio.TimeoutError from exc_val
         return False

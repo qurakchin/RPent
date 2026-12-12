@@ -437,34 +437,62 @@ def build_planner(
     # codex / gemini_cli / opencode all import from this module (PlannerResult).
     from rpent.planner.check import ACP_PLANNERS
 
+    if stateless:
+        from rpent.planner.stateless.contracts import DEFAULT_CODEX_TURN_TIMEOUT_S
+        from rpent.planner.stateless.loop import build_stateless_planner
+        from rpent.planner.stateless.retry import DEFAULT_TURN_TIMEOUT_S
+
+        if planner_type == "codex":
+            timeout_env = "CODEX_TIMEOUT_S"
+            turn_timeout_s = DEFAULT_CODEX_TURN_TIMEOUT_S
+        else:
+            timeout_env = "CELL_TIMEOUT_S"
+            turn_timeout_s = DEFAULT_TURN_TIMEOUT_S
+
+        if raw_turn_timeout := os.environ.get(timeout_env):
+            try:
+                parsed_timeout = float(raw_turn_timeout)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{timeout_env} must be a finite positive number, got {raw_turn_timeout!r}"
+                ) from exc
+            if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+                raise ValueError(
+                    f"{timeout_env} must be a finite positive number, got {raw_turn_timeout!r}"
+                )
+            turn_timeout_s = parsed_timeout
+
+        api_model = (
+            build_api_model(model, base_url) if planner_type == "api" else None
+        )
+        return build_stateless_planner(
+            planner_type,
+            output_dir=output_dir,
+            base_url=base_url,
+            model=model,
+            api_model=api_model,
+            max_tokens=max_tokens,
+            context_window=context_window,
+            planner_timeout_s=planner_timeout_s,
+            turn_timeout_s=turn_timeout_s,
+            reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
+            codex_sandbox="read-only" if codex_sandbox is None else codex_sandbox,
+            dashboard_events=dashboard_events,
+            no_images=no_images,
+            model_overrides=model_overrides,
+            cwd=cwd,
+        )
+
     # CLI planners reach the memory corpus only through these extra directories.
     memory_dirs = [str(memory_dir or get_memory_dir(robot_name))] if use_memory else []
     if planner_type == "api":
         from rpent.planner.api_loop import ApiAgentLoop
-        from rpent.planner.stateless.retry import DEFAULT_TURN_TIMEOUT_S
 
         api_model = build_api_model(model, base_url)
         api_timeout_s = planner_timeout_s
-        if api_timeout_s is None and not stateless:
+        if api_timeout_s is None:
             api_timeout_s = int(os.environ.get("CELL_TIMEOUT_S", "1200"))
-        api_turn_timeout_s = DEFAULT_TURN_TIMEOUT_S
-        if stateless and (raw_cell_timeout := os.environ.get("CELL_TIMEOUT_S")):
-            try:
-                parsed_timeout = float(raw_cell_timeout)
-            except ValueError as exc:
-                raise ValueError(
-                    f"CELL_TIMEOUT_S must be a finite positive number, got {raw_cell_timeout!r}"
-                ) from exc
-            if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
-                raise ValueError(
-                    f"CELL_TIMEOUT_S must be a finite positive number, got {raw_cell_timeout!r}"
-                )
-            api_turn_timeout_s = parsed_timeout
-        api_reasoning_effort = (
-            ("high" if stateless else "none")
-            if reasoning_effort is None
-            else reasoning_effort
-        )
+        api_reasoning_effort = "none" if reasoning_effort is None else reasoning_effort
         return ApiAgentLoop(
             model=api_model,
             max_tokens=max_tokens,
@@ -474,9 +502,7 @@ def build_planner(
             no_images=no_images,
             timeout_s=api_timeout_s,
             interactive=interactive,
-            stateless=stateless,
             model_overrides=model_overrides,
-            turn_timeout_s=api_turn_timeout_s,
         )
     if planner_type == "claude_code":
         from rpent.planner.claude_code import ClaudeCodePlanner
@@ -503,26 +529,16 @@ def build_planner(
         from rpent.planner.codex import CodexPlanner
 
         cx_timeout_s = planner_timeout_s
-        if cx_timeout_s is None and not stateless:
+        if cx_timeout_s is None:
             cx_timeout_s = int(
                 os.environ.get(
                     "CODEX_TIMEOUT_S",
                     os.environ.get("CELL_TIMEOUT_S", "1200"),
                 )
             )
-        effective_sandbox = (
-            codex_sandbox
-            if codex_sandbox is not None
-            else ("read-only" if stateless else "full-access")
-        )
-        effective_repo_root = (
-            cwd if cwd is not None else (None if stateless else get_repo_root())
-        )
-        cx_reasoning_effort = (
-            ("high" if stateless else "none")
-            if reasoning_effort is None
-            else reasoning_effort
-        )
+        effective_sandbox = "full-access" if codex_sandbox is None else codex_sandbox
+        effective_repo_root = cwd if cwd is not None else get_repo_root()
+        cx_reasoning_effort = "none" if reasoning_effort is None else reasoning_effort
         return CodexPlanner(
             output_dir=output_dir,
             repo_root=effective_repo_root,
@@ -533,9 +549,6 @@ def build_planner(
             dashboard_events=dashboard_events,
             reasoning_effort=cx_reasoning_effort,
             sandbox=effective_sandbox,
-            stateless=stateless,
-            context_window=context_window,
-            no_images=no_images,
         )
     if planner_type in ACP_PLANNERS:
         from rpent.planner.gemini_cli import GeminiCliPlanner

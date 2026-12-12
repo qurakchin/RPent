@@ -66,7 +66,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``api`` only: override request parameters via a JSON object or ``@path/to/file.json`` (e.g., ``temperature``, ``seed``, ``extra_body``, or ``tool_choice`` in stateless mode). Unknown keys are rejected; see :ref:`planner-api-model-settings` for supported fields and validation rules.
    * - ``--planner-timeout-s``
      - ``—``
-     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. Under ``--policy-mode stateless``, omitting this flag disables the episode limit and uses per-turn timeouts instead (see :ref:`pyrua-stateless`).
+     - Wall-clock timeout in seconds for online planner runs (stateful terminal interactive API/Claude sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. Under ``--policy-mode stateless``, omitting this flag disables the episode limit and uses per-turn timeouts instead (see :ref:`pyrua-stateless`).
    * - ``--codex-sandbox``
      - ``full-access`` (``read-only`` with ``--policy-mode stateless``)
      - Codex shell sandbox: ``read-only``, ``workspace-write``, or ``full-access``. Other planners ignore this flag.

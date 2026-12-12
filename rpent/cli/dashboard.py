@@ -34,12 +34,10 @@ from rpent.cli.main import (
     _with_shared_mcp_servers,
 )
 from rpent.cli.policy import (
-    STANDARD_MODE_DEFAULTS,
-    STATELESS_MODE_DEFAULTS,
+    apply_policy_mode_defaults,
     configure_policy,
     is_code_policy,
     planner_policy,
-    resolve_codex_sandbox,
     validate_policy_options,
 )
 from rpent.dashboard.events import RunStartedEvent
@@ -75,7 +73,6 @@ def run_dashboard_session(
     robot_spec: RobotSpec,
     *,
     parser: argparse.ArgumentParser,
-    codex_sandbox_explicit: bool | None = None,
     explicit_cli_args: frozenset[str] | None = None,
 ) -> int:
     """Run one long-lived Dashboard Session with sequential fresh TaskRuns."""
@@ -192,7 +189,6 @@ def run_dashboard_session(
             shared_runtime_kwargs=shared,
             unique_components=unique_components,
             session_root=session_root,
-            codex_sandbox_explicit=codex_sandbox_explicit,
             explicit_cli_args=explicit_cli_args,
         ),
     )
@@ -219,7 +215,6 @@ def _run_dashboard_task(
     shared_runtime_kwargs: dict[str, Any],
     unique_components: set[str],
     session_root: Path,
-    codex_sandbox_explicit: bool | None = None,
     explicit_cli_args: frozenset[str] | None = None,
 ) -> str | None:
     """Execute one fresh Dashboard TaskRun against Session-owned services."""
@@ -229,67 +224,12 @@ def _run_dashboard_task(
     task_args = copy.copy(args)
     for name, value in claimed.request.items():
         setattr(task_args, name, value)
-    effective_explicit_cli_args = (
-        explicit_cli_args
-        if explicit_cli_args is not None
-        else getattr(args, "_explicit_cli_args", None)
+    apply_policy_mode_defaults(
+        task_args,
+        args,
+        request_overrides=claimed.request,
+        explicit_cli_args=explicit_cli_args,
     )
-    if task_args.policy_mode == "stateless" and args.policy_mode != "stateless":
-        orig_reasoning_default = "high" if args.planner == "api" else "none"
-        for key, default_value in STATELESS_MODE_DEFAULTS.items():
-            if key in claimed.request:
-                continue
-            if effective_explicit_cli_args is not None:
-                should_apply = key not in effective_explicit_cli_args
-            elif key == "reasoning_effort":
-                should_apply = getattr(task_args, key, None) == orig_reasoning_default
-            else:
-                should_apply = getattr(
-                    task_args, key, None
-                ) == STANDARD_MODE_DEFAULTS.get(key)
-            if should_apply:
-                setattr(task_args, key, default_value)
-    elif task_args.policy_mode != "stateless" and args.policy_mode == "stateless":
-        for key, default_value in STANDARD_MODE_DEFAULTS.items():
-            if key in claimed.request:
-                continue
-            if effective_explicit_cli_args is not None:
-                should_apply = key not in effective_explicit_cli_args
-            else:
-                should_apply = getattr(
-                    task_args, key, None
-                ) == STATELESS_MODE_DEFAULTS.get(key)
-            if should_apply:
-                setattr(task_args, key, default_value)
-        if "reasoning_effort" not in claimed.request:
-            if effective_explicit_cli_args is not None:
-                should_reset_reasoning = (
-                    "reasoning_effort" not in effective_explicit_cli_args
-                )
-            else:
-                should_reset_reasoning = (
-                    getattr(task_args, "reasoning_effort", None)
-                    == STATELESS_MODE_DEFAULTS["reasoning_effort"]
-                )
-            if should_reset_reasoning:
-                task_args.reasoning_effort = (
-                    "high" if task_args.planner == "api" else "none"
-                )
-    if "codex_sandbox" not in claimed.request:
-        explicit = (
-            codex_sandbox_explicit
-            if codex_sandbox_explicit is not None
-            else (
-                "codex_sandbox" in effective_explicit_cli_args
-                if effective_explicit_cli_args is not None
-                else getattr(args, "codex_sandbox_explicit", None)
-            )
-        )
-        raw_sandbox = getattr(task_args, "codex_sandbox", None)
-        explicit_sandbox = None if explicit is False else raw_sandbox
-        task_args.codex_sandbox = resolve_codex_sandbox(
-            explicit_sandbox, policy_mode=task_args.policy_mode
-        )
     if task_args.explore and not robot_spec.supports_exploration:
         raise ValueError(f"--explore is not supported for robot {robot_spec.name!r}")
     if task_args.explore and is_code_policy(task_args.policy_mode):

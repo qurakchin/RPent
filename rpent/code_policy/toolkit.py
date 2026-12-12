@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import time
@@ -38,6 +39,17 @@ MEMORY_TOOLS = frozenset({"read_text_file", "write_text_file", "list_dir"})
 OPERATOR_TOOLS = frozenset({"request_scene_reset", "request_operator_verdict"})
 MAX_IMAGES = 8
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
+
+
+def _accepts_timeout_s(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "timeout_s" in sig.parameters or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
 
 
 class CodePolicyCallLimitError(RuntimeError):
@@ -349,9 +361,9 @@ class CodePolicyTools(Toolkit):
         except Exception as exc:
             self._cancel_error = exc
 
-    def cancel_active_and_wait(self, timeout_s: float = 5.0) -> bool:
+    def cancel_active_and_wait(self, timeout_s: float | None = 5.0) -> bool:
         """Stop Python and drain its callbacks and underlying physical operations."""
-        deadline = time.monotonic() + timeout_s
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
         with self._scheduler.condition:
             self._stop = "external"
         if isinstance(self._session, CodeSession):
@@ -360,39 +372,51 @@ class CodePolicyTools(Toolkit):
             raw_drained = self._session.cancel()
             session_drained = True if raw_drained is None else bool(raw_drained)
         calls = self._scheduler.cancel()
-        remaining = max(0.0, deadline - time.monotonic())
-        with self._scheduler.condition:
-            drained = self._scheduler.condition.wait_for(
-                lambda: all(call.done for call in calls),
-                timeout=remaining,
-            )
+        remaining = (
+            None if deadline is None else max(0.0, deadline - time.monotonic())
+        )
+        drained = self._scheduler.wait(calls, timeout_s=remaining)
         if self._cancel_error is not None:
             raise RuntimeError("Code-policy robot cancellation failed") from (
                 self._cancel_error
             )
         return session_drained and drained
 
-    def resume_calls(self) -> None:
+    def resume_calls(self, timeout_s: float | None = None) -> bool:
         """Resume a drained session; an interrupted worker gets a fresh namespace."""
-        self._resume(external=True)
+        return self._resume(external=True, timeout_s=timeout_s)
 
-    def _resume(self, *, external: bool) -> None:
-        self.wait_for_calls()
+    def _resume(self, *, external: bool, timeout_s: float | None = None) -> bool:
+        if timeout_s is not None:
+            deadline: float | None = time.monotonic() + timeout_s
+            if not self._scheduler.wait(timeout_s=timeout_s):
+                return False
+        else:
+            deadline = None
+            self.wait_for_calls()
         with self._scheduler.condition:
-            if (
-                self._stop is None
-                or self._scheduler.closed
-                or (self._stop == "external" and not external)
-            ):
-                return
+            if self._scheduler.closed:
+                return False
+            if self._stop is None or (self._stop == "external" and not external):
+                return self._stop is None
             if self._cancel_error is not None:
                 raise RuntimeError("Robot cancellation failed") from self._cancel_error
             self._session.resume()
             if self._cancel_error is not None:
                 raise RuntimeError("Robot cancellation failed") from self._cancel_error
-            self._toolkit.resume_calls()
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                if _accepts_timeout_s(self._toolkit.resume_calls):
+                    resumed = self._toolkit.resume_calls(timeout_s=remaining)
+                    if resumed is False:
+                        return False
+                else:
+                    self._toolkit.resume_calls()
+            else:
+                self._toolkit.resume_calls()
             super().resume_calls()
             self._stop = None
+            return True
 
     def close(self) -> None:
         """Release code resources, leaving robot finalization to the run owner."""

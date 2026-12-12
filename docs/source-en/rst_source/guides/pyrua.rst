@@ -132,18 +132,24 @@ Key differences from ``--policy-mode code``:
   ``opencode``, or ``flash`` raises an error). Works with ``--tui`` and
   ``--dashboard`` for running and interrupting the initial task; in-run and
   post-run follow-up messages are disabled.
-- **One cell per turn:** Only the ``python`` tool is exposed, and at most one
-  ``python(code=...)`` call is accepted per turn; extra calls in the same turn
-  are rejected. For ``codex``, each turn runs on an ephemeral Codex thread with
-  client-side Codex tools and host skills disabled (see
+- **One cell per turn (and operator tools):** At most one ``python(code=...)``
+  call is accepted per turn; extra calls in the same turn are rejected. When a
+  robot registers operator tools (``OPERATOR_TOOLS``, such as
+  ``request_scene_reset`` and ``request_operator_verdict``),
+  ``--planner api --policy-mode stateless`` exposes them as top-level tools
+  alongside ``python`` (and sets ``tool_choice`` to ``"required"`` instead of
+  forcing ``python``), whereas ``--planner codex --policy-mode stateless`` does
+  not support operator tools and raises an error at startup (use
+  ``--planner api`` instead). For ``codex``, each turn runs on an ephemeral
+  Codex thread with client-side Codex tools and host skills disabled (see
   :ref:`planner-codex-isolation`).
 - **Structured history rebuild and token budget:** Each turn rebuilds a fresh
   prompt from the task instructions, prior Python cells with structured
   tool-call summaries, and the latest observation—without raw
   ``stdout``/``stderr`` logs or historical images. If the prompt
   exceeds ``--context-window``, older entries are compacted and dropped; if it
-  still exceeds the budget, the run stops with a ``token_window_exceeded``
-  error (see *Prompt Structure and Token Budget* below).
+  still exceeds the budget, the run ends with a ``token_window_exceeded``
+  budget stop (see *Prompt Structure and Token Budget* below).
 - **Namespace persistence and resets:** Normal Python exceptions leave the
   Python namespace intact for the next turn. However, if a cell times out,
   crashes, or is cancelled, the worker restarts with a fresh Python namespace
@@ -214,7 +220,7 @@ see :ref:`planner-api-model-settings`.
    attached image. When the rendered prompt exceeds ``--context-window`` (see
    *Stateless Mode Default Overrides* above for defaults), older history entries
    are compacted and dropped before stopping with a ``token_window_exceeded``
-   error.
+   budget stop.
 
 .. dropdown:: Stateless Mode Artifacts (``stateless/``)
 
@@ -224,10 +230,8 @@ see :ref:`planner-api-model-settings`.
    - ``stateless/system_prompt.txt``: adapted stateless system prompt.
    - ``stateless/input-images/``: per-turn observation images
      (``turn_NNNN_II_<label>.<ext>``).
-   - ``stateless/submissions/turn_NNNN.{py,json}``: submitted Python source,
-     arguments, and acceptance receipt for each turn.
-   - ``stateless/turn_NNNN.json``: per-turn rendered prompt, submission
-     attempts, execution summary, and per-turn token usage.
+   - ``stateless/turn_NNNN.json``: per-turn rendered prompt, submitted code,
+     submission attempts, and execution timing.
    - ``stateless/report.json``: final run report including the stop reason and
      cumulative token usage.
 
@@ -297,20 +301,24 @@ Troubleshoot a Run
   disable conflicting entries, or isolate user-level config with a separate
   ``CODEX_HOME`` (note that project ``.codex/config.toml`` and
   ``/etc/codex/*.toml`` are still checked; see :ref:`planner-codex-isolation`).
-- **Stateless run stops with a token-window error** (``token_window_exceeded``).
+- **Stateless run hits the token-window budget** (``token_window_exceeded``).
   Even after compacting and dropping older history entries, the rendered prompt
   exceeded the token budget (see *Prompt Structure and Token Budget* under
   :ref:`pyrua-stateless`). Increase ``--context-window`` if your model supports
   a larger window, or pass ``--no-images`` to reduce per-turn image tokens.
 - **Stateless run ends without code or rejects extra tool calls**
-  (``model_output`` / ``model_returned_without_code``). Stateless mode accepts
+  (``no_code_budget`` / ``model_returned_without_code``). Stateless mode accepts
   at most one ``python(code=...)`` call per turn and rejects extra calls in the
-  same turn. Repeated invalid tool calls terminate the run with
-  ``model_returned_without_code``, while consecutive plain-text replies without
-  code terminate with ``model_output``.
+  same turn. Exhausting retries on invalid tool submissions terminates the run
+  with ``model_returned_without_code`` (error), while exhausting no-code retries
+  on consecutive plain-text replies without code terminates with
+  ``no_code_budget`` (budget).
 - **API endpoint rejects forced tool choice in stateless mode.** Stateless
-  ``api`` mode forces selection of the ``python`` tool by default. If your
-  endpoint does not support forced tool choice and rejects the request, pass
+  ``api`` mode forces tool selection by default (forcing ``python``, or
+  ``"required"`` when operator tools are registered). RPent automatically falls
+  back to ``"auto"`` when Anthropic thinking is enabled or when the model
+  profile declares that forced tool choice is unsupported. For custom endpoints
+  that are not automatically recognized and reject forced tool choice, pass
   ``--model-settings '{"tool_choice": "auto"}'`` (see
   :ref:`planner-api-model-settings`).
 

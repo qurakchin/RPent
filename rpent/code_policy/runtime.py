@@ -145,11 +145,48 @@ class CodeSession:
             if self._on_interrupt is None:
                 return True
             self._draining = True
-            self._drain_thread = threading.get_ident()
+            self._drain_thread = (
+                None if drain_timeout_s is not None else threading.get_ident()
+            )
             self._drain_error = None
+        on_interrupt = self._on_interrupt
+        if drain_timeout_s is not None:
+
+            def _run_drain() -> None:
+                with self._condition:
+                    self._drain_thread = threading.get_ident()
+                drain_err: BaseException | None = None
+                try:
+                    on_interrupt()
+                except BaseException as exc:
+                    drain_err = exc
+                finally:
+                    with self._condition:
+                        self._drain_error = drain_err
+                        self._draining = False
+                        self._drain_thread = None
+                        self._condition.notify_all()
+
+            thread = threading.Thread(
+                target=_run_drain,
+                name="code-session-interrupt-drain",
+                daemon=True,
+            )
+            thread.start()
+            with self._condition:
+                drained = self._condition.wait_for(
+                    lambda: not self._draining,
+                    timeout=drain_timeout_s,
+                )
+                if not drained:
+                    return False
+                if raise_error and self._drain_error is not None:
+                    raise self._drain_error
+            return True
+
         error: BaseException | None = None
         try:
-            self._on_interrupt()
+            on_interrupt()
         except BaseException as exc:
             error = exc
             if raise_error:

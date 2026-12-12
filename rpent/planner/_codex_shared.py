@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from dataclasses import dataclass, field
@@ -31,11 +32,26 @@ from rpent.dashboard.events import (
 )
 from rpent.planner.base import strip_mcp_prefix
 from rpent.planner.utils.agent_runtime import agent_environment, short_json
-from rpent.planner.utils.sdk import get_field, int_field, json_object, jsonable, unwrap
+from rpent.planner.utils.sdk import (
+    get_field,
+    json_object,
+    jsonable,
+    status_field,
+    unwrap,
+)
 from rpent.tools.base import FINISH_TOOLS, finish_payload
 
 PROVIDER_ID = "rpent_proxy"
 PROVIDER_ENV_KEY = "RPENT_CODEX_PROVIDER_KEY"
+
+# Sandbox applied to model-generated shell commands. ``full-access`` lets the
+# planner reach the same services as its tools; ``read-only`` blocks shell
+# network access, so an evaluation observes only tool-driven robot actions.
+_SANDBOX_MODES = {
+    "read-only": openai_codex.Sandbox.read_only,
+    "workspace-write": openai_codex.Sandbox.workspace_write,
+    "full-access": openai_codex.Sandbox.full_access,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -197,22 +213,17 @@ class _Recorder:
         Repeated notifications (including context-window-only updates) do not
         count again or overwrite newer usage totals.
         """
-        if usage is None:
-            return False
-        total = get_field(usage, "total", usage)
-        updated = {
-            "total_input_tokens": int_field(total, "input_tokens"),
-            "total_cached_input_tokens": int_field(total, "cached_input_tokens"),
-            "total_output_tokens": int_field(total, "output_tokens"),
-            "total_reasoning_output_tokens": int_field(
-                total, "reasoning_output_tokens"
-            ),
-        }
-        key = tuple(updated.values())
+        key = _extract_usage_tuple(usage)
         if not any(key) or key in self._seen_usage:
             return False
         self._seen_usage.add(key)
-        self.usage = updated
+        inp, cached, out, reasoning = key
+        self.usage = {
+            "total_input_tokens": inp,
+            "total_cached_input_tokens": cached,
+            "total_output_tokens": out,
+            "total_reasoning_output_tokens": reasoning,
+        }
         self.usage_observed = True
         self.turns += 1
         self.dashboard_events.emit(
@@ -230,7 +241,7 @@ class _Recorder:
         name = name.lower()
         if name not in FINISH_TOOLS:
             return
-        status = _status(item)
+        status = status_field(item)
         if status and status != "completed":
             return
         if get_field(item, "error") not in (None, ""):
@@ -277,6 +288,7 @@ def build_codex_config(
     cwd: str,
     sandbox: str = "full-access",
     trace_root: Path | None = None,
+    include_disabled_skills: bool = True,
 ) -> Any:
     """Build the Codex child config with optional native rollout tracing.
 
@@ -290,6 +302,9 @@ def build_codex_config(
             override to reach RPent tools under ``deny_all``.
         trace_root: Directory where Codex writes native rollout traces. If ``None``,
             the child inherits the parent's ``CODEX_ROLLOUT_TRACE_ROOT`` setting.
+        include_disabled_skills: Whether to disable project-local ``.agents/skills``
+            via ``skills.config``. Callers that build their own broader
+            ``skills.config`` override may pass ``False`` to avoid redundant scans.
 
     Returns:
         The ``openai_codex.CodexConfig`` to open a session with.
@@ -304,13 +319,14 @@ def build_codex_config(
     )
     # Project development instructions and skills are excluded from planner context.
     config_overrides.append("project_doc_max_bytes=0")
-    disabled_skills = [
-        f"{{ path = {json.dumps(str(path.resolve()), ensure_ascii=False)}, enabled = false }}"
-        for path in sorted((Path(cwd) / ".agents" / "skills").glob("*/SKILL.md"))
-        if path.is_file()
-    ]
-    if disabled_skills:
-        config_overrides.append(f"skills.config=[{', '.join(disabled_skills)}]")
+    if include_disabled_skills:
+        disabled_skills = [
+            f"{{ path = {json.dumps(str(path.resolve()), ensure_ascii=False)}, enabled = false }}"
+            for path in sorted((Path(cwd) / ".agents" / "skills").glob("*/SKILL.md"))
+            if path.is_file()
+        ]
+        if disabled_skills:
+            config_overrides.append(f"skills.config=[{', '.join(disabled_skills)}]")
     kwargs: dict[str, Any] = {
         "config_overrides": tuple(config_overrides),
         "cwd": cwd,
@@ -375,11 +391,6 @@ def _is_tool_item(item: Any) -> bool:
     }
 
 
-def _status(item: Any) -> str:
-    value = get_field(item, "status", "")
-    return str(getattr(value, "value", value))
-
-
 def _summarise_item(item: Any) -> dict[str, Any]:
     data = jsonable(item)
     if not isinstance(data, dict):
@@ -430,6 +441,42 @@ def _extract_text(value: Any) -> str:
             if nested:
                 return nested
     return ""
+
+
+_USAGE_KEYS = (
+    ("input_tokens", "inputTokens"),
+    ("cached_input_tokens", "cachedInputTokens"),
+    ("output_tokens", "outputTokens"),
+    ("reasoning_output_tokens", "reasoningOutputTokens"),
+)
+
+
+def _int_any(mapping: Any, *keys: str) -> int:
+    for key in keys:
+        if (raw := get_field(mapping, key)) is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                return int(raw)
+    return 0
+
+
+def _extract_usage_tuple(usage: Any) -> tuple[int, int, int, int]:
+    """Extract ``(input, cached_input, output, reasoning_output)`` from token usage."""
+    if usage is None:
+        return (0, 0, 0, 0)
+    buckets = [
+        b
+        for keys in (
+            ("total", "total_token_usage", "totalTokenUsage"),
+            ("last", "last_token_usage", "lastTokenUsage"),
+        )
+        if (b := next((v for k in keys if (v := get_field(usage, k))), None))
+        is not None
+    ] or [usage]
+    for bucket in buckets:
+        vals = tuple(_int_any(bucket, *pair) for pair in _USAGE_KEYS)
+        if any(vals):
+            return vals  # type: ignore[return-value]
+    return (0, 0, 0, 0)
 
 
 def _payload_size(value: Any) -> int:

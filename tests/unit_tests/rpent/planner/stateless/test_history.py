@@ -21,16 +21,14 @@ from typing import Any
 
 import pytest
 
+from rpent.planner.stateless.contracts import InputTokenBudgetExceeded
 from rpent.planner.stateless.history import (
     BUDGET_SCOPE_NOTE,
-    FEEDBACK_POLICY,
-    FULL_FEEDBACK_LAYOUT,
-    HISTORY_INPUT_POLICY,
     CellRecord,
-    ContextBudgetExceededError,
     HistoryStore,
     estimate_tokens,
     render_history_first_prompt,
+    render_history_first_prompt_parts,
 )
 from rpent.planner.stateless.observation import ObservationSnapshot, TurnImage
 
@@ -38,8 +36,8 @@ from rpent.planner.stateless.observation import ObservationSnapshot, TurnImage
 def _parse_rendered_prompt(
     rendered: str,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any], str | None]:
-    """Split a rendered ``full_feedback.history_first.v1`` prompt into sections."""
-    header = f"FULL_FEEDBACK {FULL_FEEDBACK_LAYOUT}\n"
+    """Split a rendered history-first prompt into sections."""
+    header = "FULL_FEEDBACK\n"
     assert rendered.startswith(header)
     rest = rendered[len(header) :]
 
@@ -93,8 +91,6 @@ def test_render_empty_history_and_current_context_fields() -> None:
     assert task_text == "Pick up the red cube."
     assert entries == []
     assert extra is None
-    assert ctx["history_policy"] == HISTORY_INPUT_POLICY
-    assert ctx["feedback_policy"] == FEEDBACK_POLICY == "structured_no_process_logs.v1"
     assert ctx["turn"] == 0
     assert ctx["namespace_epoch"] == 2
     assert ctx["limits"] == {
@@ -348,8 +344,8 @@ def test_budget_compaction_system_prompt_accounting_and_fail_closed() -> None:
     )
     full_tokens = estimate_tokens(full_rendered)
 
-    # fail_closed=True raises ContextBudgetExceededError immediately without compacting.
-    with pytest.raises(ContextBudgetExceededError) as exc_info:
+    # fail_closed=True raises InputTokenBudgetExceeded immediately without compacting.
+    with pytest.raises(InputTokenBudgetExceeded) as exc_info:
         render_history_first_prompt(
             task_prompt="Keep moving carefully.",
             history=store,
@@ -364,7 +360,7 @@ def test_budget_compaction_system_prompt_accounting_and_fail_closed() -> None:
 
     # Including a large system_prompt pushes an otherwise-fitting prompt over budget.
     big_system = "S" * 3000  # ~1000 tokens
-    with pytest.raises(ContextBudgetExceededError) as sys_exc:
+    with pytest.raises(InputTokenBudgetExceeded) as sys_exc:
         render_history_first_prompt(
             task_prompt="Keep moving carefully.",
             history=store,
@@ -422,8 +418,8 @@ def test_budget_compaction_system_prompt_accounting_and_fail_closed() -> None:
     assert dropped_entries[0]["omitted_earlier_entries"] >= 1
     assert dropped_entries[-1]["cell"]["cell_id"] == "cell_000006"
 
-    # Impossibly tight budget still raises ContextBudgetExceededError even with fail_closed=False.
-    with pytest.raises(ContextBudgetExceededError):
+    # Impossibly tight budget still raises InputTokenBudgetExceeded even with fail_closed=False.
+    with pytest.raises(InputTokenBudgetExceeded):
         render_history_first_prompt(
             task_prompt="Keep moving carefully.",
             history=store,
@@ -477,14 +473,8 @@ def test_oversized_last_record_code_is_bounded_truncated_when_fail_closed_false(
     _, entries, _, _ = _parse_rendered_prompt(rendered)
     last_entry = entries[-1]
     assert last_entry["cell"]["cell_id"] == "cell_000002"
-    truncated_code = last_entry["cell"]["code"]
-    assert "\n... [truncated for context budget] ...\n" in truncated_code
-    assert truncated_code.startswith(head_marker)
-    assert truncated_code.endswith(tail_marker)
-    assert len(truncated_code) < len(huge_code)
-    assert last_entry["act_feedback"] == [
-        {"act": {"primitive": "move", "dx": 0.1}, "result": {"ok": True}}
-    ]
+    assert last_entry["cell"]["code"] == "[omitted for context budget]"
+    assert last_entry["act_feedback"] == [{"omitted_act_calls": 1}]
 
 
 def test_history_sanitizes_non_finite_floats_with_strict_json() -> None:
@@ -682,3 +672,122 @@ def test_history_sanitizes_non_string_mapping_keys_and_non_deepcopyable_values()
     assert "image" not in res
     assert res["nested"] == {"1": "one", "two": "<opaque-handle>"}
     assert current_ctx["observation"]["(3, 4)"] == "<opaque-handle>"
+
+
+def test_history_store_caching_matches_uncached_across_appends_compactions_and_invalidation() -> (
+    None
+):
+    """HistoryStore line cache produces identical prompts across appends, compactions, and invalidation."""
+    cached_store = HistoryStore()
+    obs = ObservationSnapshot(state={"step": 0}, text='{"step": 0}')
+
+    records_spec = [
+        CellRecord(
+            cell_id=idx + 1,
+            turn=idx,
+            code=f"val_{idx} = '{'a' * 250}'",
+            calls=(
+                {
+                    "tool": "sense",
+                    "arguments": {"idx": idx},
+                    "result": {"payload": "b" * 200},
+                },
+            ),
+            assistant_note=f"note-{idx}" if idx % 2 == 0 else None,
+        )
+        for idx in range(5)
+    ]
+
+    # Incrementally append cells and notes, rendering each time to populate caches.
+    for idx, rec in enumerate(records_spec):
+        cached_store.append_cell(rec)
+        if idx == 1:
+            cached_store.append_note(idx, "Interim planning note.")
+        obs_step = ObservationSnapshot(state={"step": idx + 1}, text=f'{{"step": {idx + 1}}}')
+
+        # Build a brand-new uncached store with the exact same history so far.
+        fresh_store = HistoryStore()
+        for prev_idx in range(idx + 1):
+            src = records_spec[prev_idx]
+            fresh_store.append_cell(
+                CellRecord(
+                    cell_id=src.cell_id,
+                    turn=src.turn,
+                    code=src.code,
+                    calls=src.calls,
+                    assistant_note=src.assistant_note,
+                )
+            )
+            if prev_idx == 1:
+                fresh_store.append_note(prev_idx, "Interim planning note.")
+
+        # Full (uncompacted) render must match byte-for-byte.
+        cached_full = render_history_first_prompt_parts(
+            task_prompt="Incremental cache test.",
+            history=cached_store,
+            observation=obs_step,
+            turn=idx + 1,
+            max_turns=20,
+            context_window=100_000,
+        )
+        fresh_full = render_history_first_prompt_parts(
+            task_prompt="Incremental cache test.",
+            history=fresh_store,
+            observation=obs_step,
+            turn=idx + 1,
+            max_turns=20,
+            context_window=100_000,
+        )
+        assert cached_full == fresh_full
+
+        # Compacted render (when history is large enough to compact) must also match
+        # and must not corrupt cached full lines for subsequent renders.
+        full_tokens = estimate_tokens(cached_full[0] + cached_full[1])
+        if idx >= 2:
+            compact_budget = max(400, full_tokens - 300)
+            cached_compact = render_history_first_prompt(
+                task_prompt="Incremental cache test.",
+                history=cached_store,
+                observation=obs_step,
+                turn=idx + 1,
+                max_turns=20,
+                context_window=compact_budget,
+                fail_closed=False,
+            )
+            fresh_compact = render_history_first_prompt(
+                task_prompt="Incremental cache test.",
+                history=fresh_store,
+                observation=obs_step,
+                turn=idx + 1,
+                max_turns=20,
+                context_window=compact_budget,
+                fail_closed=False,
+            )
+            assert cached_compact == fresh_compact
+            # Subsequent uncompacted render still returns the full prompt unchanged.
+            assert (
+                render_history_first_prompt_parts(
+                    task_prompt="Incremental cache test.",
+                    history=cached_store,
+                    observation=obs_step,
+                    turn=idx + 1,
+                    max_turns=20,
+                    context_window=100_000,
+                )
+                == fresh_full
+            )
+
+    # Mutating assistant_note on a cached record invalidates its cache entry.
+    records_spec[1].assistant_note = "Updated assistant note after execution."
+    after_mutation = render_history_first_prompt(
+        task_prompt="Incremental cache test.",
+        history=cached_store,
+        observation=obs,
+        turn=6,
+        max_turns=20,
+        context_window=100_000,
+    )
+    _, entries, _, _ = _parse_rendered_prompt(after_mutation)
+    cell_2 = next(e for e in entries if e.get("cell", {}).get("cell") == 2)
+    assert cell_2["cell"]["assistant_note"] == "Updated assistant note after execution."
+

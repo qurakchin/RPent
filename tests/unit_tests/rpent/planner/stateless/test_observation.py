@@ -166,10 +166,8 @@ def test_collect_when_toolkit_state_raises_or_is_missing() -> None:
     ).collect()
     assert snap_err.state is None
     assert snap_err.text == "No environment state available."
-    assert snap_err.summary == "No environment state available."
     assert snap_err.images == ()
     assert snap_err.step_index is None
-    assert snap_err.step_idx is None
 
     snap_none = ObservationCollector(
         _StubToolkit(None)  # type: ignore[arg-type]
@@ -256,7 +254,6 @@ def test_collect_prefers_view_env_state_and_matches_camera_names_by_bytes() -> N
     # Byte-matched to front_rgb.png; robot metadata camera differed -> annotated.
     assert snapshot.images[0].label == "Current camera: front_rgb (agentview)"
     assert snapshot.images[0].data == front_bytes
-    assert snapshot.images[0].image_bytes == front_bytes
     assert snapshot.images[0].media_type == "image/png"
 
     # Byte-matched to wrist_cam.jpg; robot metadata camera matched -> no duplicate suffix.
@@ -318,9 +315,9 @@ def test_collect_falls_back_on_view_env_state_failure_and_errors_when_no_record(
     assert snap_err.is_error is True
     assert snap_err.error == "sensor busy"
     assert snap_err.state == {}
-    assert snap_err.summary == "sensor busy"
+    assert snap_err.text == "sensor busy"
     assert snap_err.images == ()
-    assert snap_err.step_idx is None
+    assert snap_err.step_index is None
     assert snap_err.execution_uncertain is True
 
     missing_view_policy = _HostPolicyStub(state=env_state, has_view=False)
@@ -665,7 +662,7 @@ def test_collect_prefers_observe_handles_native_finish_and_errors() -> None:
     assert err_snap.error == "camera timeout"
     assert err_snap.state == {}
     assert err_snap.images == ()
-    assert err_snap.step_idx is None
+    assert err_snap.step_index is None
     assert err_snap.execution_uncertain is True
 
 

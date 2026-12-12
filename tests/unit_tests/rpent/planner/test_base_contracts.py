@@ -212,18 +212,10 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
     )
     assert api_env.turn_timeout_s == 420.0
 
-    # CodexPlanner defaults reasoning_effort to 'high' in stateless mode and 'none' otherwise.
-    codex_stateless = CodexPlanner(
-        output_dir=str(tmp_path),
-        dashboard_events=NullDashboardEventSink(),
-        stateless=True,
-    )
-    assert codex_stateless._turn_options["effort"].name == "high"
-
+    # CodexPlanner defaults reasoning_effort to 'none'; stateless codex defaults to 'high'.
     codex_stateful = CodexPlanner(
         output_dir=str(tmp_path),
         dashboard_events=NullDashboardEventSink(),
-        stateless=False,
     )
     assert codex_stateful._turn_options["effort"].name == "none"
 
@@ -236,7 +228,7 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
         stateless=True,
         reasoning_effort=None,
     )
-    assert built_codex._turn_options["effort"].name == "high"
+    assert built_codex.backend.reasoning_effort == "high"
 
 
 def test_build_planner_stateless_api_reasoning_effort_and_invalid_cell_timeout(
@@ -260,7 +252,7 @@ def test_build_planner_stateless_api_reasoning_effort_and_invalid_cell_timeout(
         stateless=True,
         reasoning_effort=None,
     )
-    assert api_stateless.reasoning_effort == "high"
+    assert api_stateless.backend.reasoning_effort == "high"
 
     api_stateful = build_planner(
         "api",

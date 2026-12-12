@@ -17,44 +17,37 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Mapping
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from rpent.prompt.stateless_code import FEEDBACK_POLICY as FEEDBACK_POLICY
-from rpent.prompt.stateless_code import FULL_FEEDBACK_LAYOUT as FULL_FEEDBACK_LAYOUT
+from rpent.planner.stateless.contracts import (
+    DEFAULT_MAX_INPUT_TOKENS as DEFAULT_MAX_INPUT_TOKENS,
+)
+from rpent.planner.stateless.contracts import (
+    IMAGE_TOKEN_ESTIMATE,
+    InputTokenBudgetExceeded,
+    ToolCallRecord,
+)
+from rpent.planner.stateless.contracts import (
+    estimate_tokens as estimate_tokens,
+)
+from rpent.planner.stateless.contracts import (
+    sanitize_json_value as sanitize_json_value,
+)
 
 if TYPE_CHECKING:
     from rpent.planner.stateless.observation import ObservationSnapshot
-
-DEFAULT_MAX_INPUT_TOKENS = 300_000
-HISTORY_INPUT_POLICY = "single_copy_cells_and_acts.v1"
 
 BUDGET_SCOPE_NOTE = (
     "ACT-call and execution-time limits reset for every cell; task cells do not "
     "reset. Continue while task budget remains and native success is false."
 )
 
-_TOKENS_PER_IMAGE = 1200
 _BULKY_RESULT_KEYS = frozenset({"images", "image"})
-_HEADER_PREFIX = f"FULL_FEEDBACK {FULL_FEEDBACK_LAYOUT}\n"
+_HEADER_PREFIX = "FULL_FEEDBACK\n"
 _HISTORY_SECTION = "Prior cells and their complete ACT receipts, in execution order:\n"
 _CURRENT_SECTION = "CURRENT_CONTEXT (latest state, limits and budget):\n"
-_CODE_TRUNCATION_MARKER = "\n... [truncated for context budget] ...\n"
-
-
-class ContextBudgetExceededError(Exception):
-    """Raised when the rendered stateless prompt exceeds the input token budget."""
-
-    def __init__(self, *, estimated_tokens: int, limit: int) -> None:
-        self.estimated_tokens = estimated_tokens
-        self.limit = limit
-        super().__init__(
-            f"token_window_exceeded: estimated_input_tokens={estimated_tokens} "
-            f"limit={limit}"
-        )
 
 
 @dataclass
@@ -76,86 +69,12 @@ class CellRecord:
     assistant_note: str | None = None
 
 
-def estimate_tokens(text: str, *, image_count: int = 0) -> int:
-    """Conservatively estimate input tokens from UTF-8 bytes and attached images."""
-    return len(text.encode("utf-8")) // 3 + max(0, image_count) * _TOKENS_PER_IMAGE
-
-
-_MAX_INLINE_ARRAY_SIZE = 64
-
-
-def _array_size(value: Any) -> int | None:
-    size = getattr(value, "size", None)
-    if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
-        return size
-    try:
-        shape = tuple(value.shape)
-    except TypeError:
-        return None
-    total = 1
-    for dim in shape:
-        if not isinstance(dim, int) or isinstance(dim, bool) or dim < 0:
-            return None
-        total *= dim
-    return total
-
-
-def _format_array_placeholder(value: Any) -> str:
-    try:
-        shape: Any = tuple(value.shape)
-    except TypeError:
-        shape = getattr(value, "shape", "?")
-    dtype = getattr(value, "dtype", "?")
-    return f"<ndarray shape={shape} dtype={dtype}>"
-
-
-def sanitize_json_value(value: Any, *, strip_keys: frozenset[str] = frozenset()) -> Any:
-    """Recursively sanitize a value for strict JSON serialization."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {
-            str(key): sanitize_json_value(item, strip_keys=strip_keys)
-            for key, item in value.items()
-            if str(key) not in strip_keys
-        }
-    if isinstance(value, (list, tuple)):
-        return [sanitize_json_value(item, strip_keys=strip_keys) for item in value]
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return f"<bytes len={len(value)}>"
-    if hasattr(value, "shape") and hasattr(value, "dtype"):
-        size = _array_size(value)
-        if size is None or size > _MAX_INLINE_ARRAY_SIZE:
-            return _format_array_placeholder(value)
-        tolist = getattr(value, "tolist", None)
-        if callable(tolist):
-            try:
-                return sanitize_json_value(tolist(), strip_keys=strip_keys)
-            except Exception:
-                return _format_array_placeholder(value)
-        return _format_array_placeholder(value)
-    try:
-        return deepcopy(value)
-    except Exception:
-        return str(value)
-
-
-def _sanitize_json_value(value: Any) -> Any:
-    return sanitize_json_value(value)
-
-
 def _strip_bulky_fields(value: Any) -> Any:
     return sanitize_json_value(value, strip_keys=_BULKY_RESULT_KEYS)
 
 
 def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
-    """Project one raw ``robo.*`` call record into a structured ACT receipt.
-
-    If the tool returned a mapping containing both ``"result"`` and ``"state"``,
-    keep only ``"result"`` (dropping the repeated environment snapshot) and
-    recursively strip bulky image fields. Otherwise keep top-level ``"state"``
-    and recursively strip ``image``/``images`` fields.
-    """
+    """Project one raw ``robo.*`` call record into a structured ACT receipt."""
     tool_name = call.get("tool")
     arguments = call.get("arguments")
     act: dict[str, Any] = {"primitive": tool_name}
@@ -163,14 +82,12 @@ def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
         for key, value in arguments.items():
             key_str = str(key)
             if key_str != "primitive":
-                act[key_str] = _sanitize_json_value(value)
+                act[key_str] = sanitize_json_value(value)
 
     if "result" in call:
         raw = call["result"]
         if isinstance(raw, Mapping) and "result" in raw and "state" in raw:
             projected_result = _strip_bulky_fields(raw["result"])
-        elif isinstance(raw, Mapping):
-            projected_result = _strip_bulky_fields(raw)
         else:
             projected_result = _strip_bulky_fields(raw)
         if (
@@ -189,7 +106,7 @@ def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
 
 def _dump(value: Any) -> str:
     return json.dumps(
-        _sanitize_json_value(value),
+        sanitize_json_value(value),
         ensure_ascii=False,
         sort_keys=True,
         allow_nan=False,
@@ -197,31 +114,14 @@ def _dump(value: Any) -> str:
     )
 
 
-def _truncate_code_head_tail(code: str, keep_chars: int) -> str:
-    if keep_chars <= 0:
-        return _CODE_TRUNCATION_MARKER
-    if keep_chars >= len(code):
-        return code
-    head = keep_chars // 2
-    tail = keep_chars - head
-    if tail > 0:
-        return f"{code[:head]}{_CODE_TRUNCATION_MARKER}{code[-tail:]}"
-    return f"{code[:head]}{_CODE_TRUNCATION_MARKER}"
-
-
 def _format_cell_event(
     record: CellRecord,
     *,
     act_range: tuple[int, int],
     compact: bool = False,
-    code_override: str | None = None,
 ) -> dict[str, Any]:
     start, end = act_range
-    code_text = (
-        "[omitted for context budget]"
-        if compact
-        else (record.code if code_override is None else code_override)
-    )
+    code_text = "[omitted for context budget]" if compact else record.code
     cell_payload: dict[str, Any] = {
         "cell_id": f"cell_{record.cell_id:06d}",
         "cell": record.cell_id,
@@ -249,33 +149,62 @@ def _format_cell_event(
     return {"cell": cell_payload, "act_feedback": act_feedback}
 
 
+def _format_operator_tool_call_event(
+    record: ToolCallRecord, *, compact: bool = False
+) -> dict[str, Any]:
+    return {
+        "kind": "operator_tool_call",
+        "turn": record.turn,
+        "tool": record.tool_name,
+        "arguments": (
+            "[omitted for context budget]"
+            if compact
+            else sanitize_json_value(record.arguments)
+        ),
+        "result": (
+            "[omitted for context budget]"
+            if compact
+            else _strip_bulky_fields(record.result)
+        ),
+        "is_error": record.is_error,
+    }
+
+
 class HistoryStore:
     """In-memory store of executed cells with continuous ``act_range`` tracking."""
 
     def __init__(self) -> None:
         self._records: list[CellRecord] = []
         self._notes: list[tuple[int, str]] = []
-        self._timeline: list[tuple[int, int, CellRecord | tuple[int, str]]] = []
+        self._operator_tool_calls: list[ToolCallRecord] = []
+        self._timeline: list[
+            tuple[int, int, CellRecord | tuple[int, str] | ToolCallRecord]
+        ] = []
         self._next_act_index: int = 0
+        self._cell_line_cache: dict[
+            int, tuple[tuple[int, int], str | None, str, int]
+        ] = {}
+        self._note_line_cache: dict[tuple[int, str], tuple[str, int]] = {}
+        self._tool_call_line_cache: dict[int, tuple[str, int]] = {}
 
     @property
     def records(self) -> list[CellRecord]:
-        """Return executed cell records in execution order."""
         return list(self._records)
 
     @property
     def notes(self) -> list[tuple[int, str]]:
-        """Return recorded no-code assistant notes."""
         return list(self._notes)
 
     @property
+    def operator_tool_calls(self) -> list[ToolCallRecord]:
+        return list(self._operator_tool_calls)
+
+    @property
     def cell_count(self) -> int:
-        """Return the total number of executed cells."""
         return len(self._records)
 
     @property
     def total_act_calls(self) -> int:
-        """Return the cumulative count of ``robo.*`` calls across all recorded cells."""
         return self._next_act_index
 
     def append_cell(self, record: CellRecord) -> None:
@@ -305,14 +234,56 @@ class HistoryStore:
         self._notes.append(entry)
         self._timeline.append((turn, len(self._timeline), entry))
 
-    def iter_timeline(self) -> list[CellRecord | tuple[int, str]]:
-        """Return cells and assistant notes ordered by turn and insertion order."""
+    def append_operator_tool_call(self, record: ToolCallRecord) -> None:
+        """Record an operator tool call so its outcome persists across turns."""
+        self._operator_tool_calls.append(record)
+        self._timeline.append((record.turn, len(self._timeline), record))
+
+    def iter_timeline(self) -> list[CellRecord | tuple[int, str] | ToolCallRecord]:
+        """Return cells, operator tool calls, and assistant notes ordered by turn and insertion order."""
         return [
             item for _, _, item in sorted(self._timeline, key=lambda x: (x[0], x[1]))
         ]
 
+    def render_cell_line(
+        self, record: CellRecord, act_range: tuple[int, int]
+    ) -> tuple[str, int]:
+        """Return cached ``(jsonl_line, utf8_bytes_with_newline)`` for one full cell."""
+        key = id(record)
+        cached = self._cell_line_cache.get(key)
+        if cached is not None:
+            cached_range, cached_note, line, line_bytes = cached
+            if cached_range == act_range and cached_note == record.assistant_note:
+                return line, line_bytes
+        line = _dump(_format_cell_event(record, act_range=act_range, compact=False))
+        line_bytes = len(line.encode("utf-8")) + 1
+        self._cell_line_cache[key] = (act_range, record.assistant_note, line, line_bytes)
+        return line, line_bytes
 
-def render_history_first_prompt(
+    def render_note_line(self, turn: int, text: str) -> tuple[str, int]:
+        """Return cached ``(jsonl_line, utf8_bytes_with_newline)`` for one assistant note."""
+        key = (turn, text)
+        cached = self._note_line_cache.get(key)
+        if cached is not None:
+            return cached
+        line = _dump({"assistant_note": {"turn": turn, "text": text}})
+        line_bytes = len(line.encode("utf-8")) + 1
+        self._note_line_cache[key] = (line, line_bytes)
+        return line, line_bytes
+
+    def render_operator_tool_call_line(self, record: ToolCallRecord) -> tuple[str, int]:
+        """Return cached ``(jsonl_line, utf8_bytes_with_newline)`` for one operator tool call."""
+        key = id(record)
+        cached = self._tool_call_line_cache.get(key)
+        if cached is not None:
+            return cached
+        line = _dump(_format_operator_tool_call_event(record, compact=False))
+        line_bytes = len(line.encode("utf-8")) + 1
+        self._tool_call_line_cache[key] = (line, line_bytes)
+        return line, line_bytes
+
+
+def render_history_first_prompt_parts(
     *,
     task_prompt: str,
     history: HistoryStore,
@@ -325,14 +296,19 @@ def render_history_first_prompt(
     system_prompt: str = "",
     extra_instruction: str | None = None,
     fail_closed: bool = False,
-) -> str:
-    """Render a deterministic ``full_feedback.history_first.v1`` JSONL prompt."""
+) -> tuple[str, str]:
+    """Render deterministic JSONL prompt split into ``(static_prefix, dynamic_suffix)``.
+
+    ``static_prefix`` contains the task and monotonic cell history so prompt
+    caches (e.g. Anthropic ``CachePoint``) can reuse prior turns across steps.
+    ``dynamic_suffix`` contains the per-turn observation, limits, and budget.
+    """
     timeline = history.iter_timeline()
 
     offset = 0
+    resolved_ranges: list[tuple[int, int] | None] = []
     full_lines: list[str] = []
-    compact_lines: list[str] = []
-    last_cell_act_range: tuple[int, int] | None = None
+    full_line_bytes: list[int] = []
     for item in timeline:
         if isinstance(item, CellRecord):
             if item.act_range is not None:
@@ -341,28 +317,21 @@ def render_history_first_prompt(
             else:
                 act_range = (offset, offset + len(item.calls))
                 offset = act_range[1]
-            last_cell_act_range = act_range
-            full_lines.append(
-                _dump(_format_cell_event(item, act_range=act_range, compact=False))
-            )
-            compact_lines.append(
-                _dump(_format_cell_event(item, act_range=act_range, compact=True))
-            )
+            resolved_ranges.append(act_range)
+            line, nbytes = history.render_cell_line(item, act_range)
+            full_lines.append(line)
+            full_line_bytes.append(nbytes)
+        elif isinstance(item, ToolCallRecord):
+            resolved_ranges.append(None)
+            line, nbytes = history.render_operator_tool_call_line(item)
+            full_lines.append(line)
+            full_line_bytes.append(nbytes)
         else:
             note_turn, note_text = item
-            full_lines.append(
-                _dump({"assistant_note": {"turn": note_turn, "text": note_text}})
-            )
-            compact_lines.append(
-                _dump(
-                    {
-                        "assistant_note": {
-                            "turn": note_turn,
-                            "text": "[omitted for context budget]",
-                        }
-                    }
-                )
-            )
+            resolved_ranges.append(None)
+            line, nbytes = history.render_note_line(note_turn, note_text)
+            full_lines.append(line)
+            full_line_bytes.append(nbytes)
 
     limits_dict: dict[str, Any] = {
         "max_cells": max_turns,
@@ -371,14 +340,12 @@ def render_history_first_prompt(
     max_cells = int(limits_dict.get("max_cells", max_turns))
     cells_executed = history.cell_count
     obs_payload: Any = (
-        _sanitize_json_value(observation.state)
+        sanitize_json_value(observation.state)
         if observation.state is not None
         else observation.text
     )
 
     current_context: dict[str, Any] = {
-        "history_policy": HISTORY_INPUT_POLICY,
-        "feedback_policy": FEEDBACK_POLICY,
         "turn": turn,
         "namespace_epoch": namespace_epoch,
         "limits": limits_dict,
@@ -404,96 +371,119 @@ def render_history_first_prompt(
         if extra_instruction and extra_instruction.strip()
         else ""
     )
+    dynamic_suffix = current_blob + instruction_suffix
 
-    def _assemble(lines: list[str]) -> str:
+    static_header = _HEADER_PREFIX + task_section + _HISTORY_SECTION
+    header_bytes = len(static_header.encode("utf-8"))
+
+    def _assemble_static(lines: list[str]) -> str:
         body = "".join(f"{line}\n" for line in lines)
-        return (
-            _HEADER_PREFIX
-            + task_section
-            + _HISTORY_SECTION
-            + body
-            + current_blob
-            + instruction_suffix
-        )
+        return static_header + body
 
     limit = DEFAULT_MAX_INPUT_TOKENS if context_window is None else context_window
     image_count = len(observation.images)
     system_bytes = len(system_prompt.encode("utf-8"))
+    dynamic_bytes = len(dynamic_suffix.encode("utf-8"))
+    fixed_bytes = system_bytes + header_bytes + dynamic_bytes
+    image_tokens = image_count * IMAGE_TOKEN_ESTIMATE
 
-    def _total_estimated_tokens(rendered_text: str) -> int:
-        return (
-            system_bytes + len(rendered_text.encode("utf-8"))
-        ) // 3 + image_count * _TOKENS_PER_IMAGE
+    def _estimated_tokens(cur_body_bytes: int) -> int:
+        return (fixed_bytes + cur_body_bytes) // 3 + image_tokens
 
-    rendered = _assemble(full_lines)
-    estimated = _total_estimated_tokens(rendered)
+    body_bytes = sum(full_line_bytes)
+    estimated = _estimated_tokens(body_bytes)
     if estimated <= limit:
-        return rendered
+        return _assemble_static(full_lines), dynamic_suffix
 
     if fail_closed:
-        raise ContextBudgetExceededError(estimated_tokens=estimated, limit=limit)
+        raise InputTokenBudgetExceeded(estimated_tokens=estimated, limit=limit)
+
+    # Lazily compute compact lines only when the prompt actually exceeds budget.
+    def _compact_line(idx: int) -> tuple[str, int]:
+        item = timeline[idx]
+        if isinstance(item, CellRecord):
+            act_range = resolved_ranges[idx]
+            assert act_range is not None
+            text = _dump(_format_cell_event(item, act_range=act_range, compact=True))
+        elif isinstance(item, ToolCallRecord):
+            text = _dump(_format_operator_tool_call_event(item, compact=True))
+        else:
+            note_turn, _ = item
+            text = _dump(
+                {
+                    "assistant_note": {
+                        "turn": note_turn,
+                        "text": "[omitted for context budget]",
+                    }
+                }
+            )
+        return text, len(text.encode("utf-8")) + 1
 
     # Compact oldest entries first while keeping the newest entry intact.
     lines = list(full_lines)
+    line_bytes = list(full_line_bytes)
     for idx in range(len(lines) - 1):
-        lines[idx] = compact_lines[idx]
-        rendered = _assemble(lines)
-        estimated = _total_estimated_tokens(rendered)
+        compact_str, compact_b = _compact_line(idx)
+        body_bytes += compact_b - line_bytes[idx]
+        lines[idx] = compact_str
+        line_bytes[idx] = compact_b
+        estimated = _estimated_tokens(body_bytes)
         if estimated <= limit:
-            return rendered
+            return _assemble_static(lines), dynamic_suffix
 
     # Drop oldest compacted entries while preserving a marker and the latest entry.
+    start_idx = 0
     dropped = 0
-    while len(lines) > 1 and estimated > limit:
-        lines.pop(0)
+    while len(lines) - start_idx > 1 and estimated > limit:
+        body_bytes -= line_bytes[start_idx]
+        start_idx += 1
         dropped += 1
         marker = _dump({"omitted_earlier_entries": dropped})
-        rendered = _assemble([marker, *lines])
-        estimated = _total_estimated_tokens(rendered)
+        marker_b = len(marker.encode("utf-8")) + 1
+        estimated = _estimated_tokens(marker_b + body_bytes)
         if estimated <= limit:
-            return rendered
-
-    # If only the newest entry remains and it is a CellRecord with large code,
-    # apply bounded head+tail code truncation before falling back to full compaction.
-    prefix_lines = [_dump({"omitted_earlier_entries": dropped})] if dropped > 0 else []
-    if timeline and isinstance(timeline[-1], CellRecord) and timeline[-1].code:
-        last_record = timeline[-1]
-        assert last_cell_act_range is not None
-
-        def _render_with_code_chars(keep_chars: int) -> tuple[str, int]:
-            truncated = _truncate_code_head_tail(last_record.code, keep_chars)
-            event_line = _dump(
-                _format_cell_event(
-                    last_record,
-                    act_range=last_cell_act_range,
-                    compact=False,
-                    code_override=truncated,
-                )
-            )
-            candidate = _assemble([*prefix_lines, event_line])
-            return candidate, _total_estimated_tokens(candidate)
-
-        min_rendered, min_estimated = _render_with_code_chars(0)
-        if min_estimated <= limit:
-            best_rendered = min_rendered
-            lo = 0
-            hi = len(last_record.code) - 1
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                cand_rendered, cand_estimated = _render_with_code_chars(mid)
-                if cand_estimated <= limit:
-                    best_rendered = cand_rendered
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            return best_rendered
+            return _assemble_static([marker, *lines[start_idx:]]), dynamic_suffix
 
     # Compact the newest entry as a final fallback before failing closed.
-    if compact_lines:
-        final_lines = [*prefix_lines, compact_lines[-1]]
-        rendered = _assemble(final_lines)
-        estimated = _total_estimated_tokens(rendered)
+    if timeline:
+        prefix_lines = (
+            [_dump({"omitted_earlier_entries": dropped})] if dropped > 0 else []
+        )
+        prefix_b = (len(prefix_lines[0].encode("utf-8")) + 1) if prefix_lines else 0
+        last_str, last_b = _compact_line(len(timeline) - 1)
+        estimated = _estimated_tokens(prefix_b + last_b)
         if estimated <= limit:
-            return rendered
+            return _assemble_static([*prefix_lines, last_str]), dynamic_suffix
 
-    raise ContextBudgetExceededError(estimated_tokens=estimated, limit=limit)
+    raise InputTokenBudgetExceeded(estimated_tokens=estimated, limit=limit)
+
+
+def render_history_first_prompt(
+    *,
+    task_prompt: str,
+    history: HistoryStore,
+    observation: ObservationSnapshot,
+    turn: int,
+    max_turns: int,
+    namespace_epoch: int = 0,
+    execution_limits: dict[str, Any] | None = None,
+    context_window: int | None = None,
+    system_prompt: str = "",
+    extra_instruction: str | None = None,
+    fail_closed: bool = False,
+) -> str:
+    """Render a single deterministic history-first JSONL prompt string."""
+    static_prefix, dynamic_suffix = render_history_first_prompt_parts(
+        task_prompt=task_prompt,
+        history=history,
+        observation=observation,
+        turn=turn,
+        max_turns=max_turns,
+        namespace_epoch=namespace_epoch,
+        execution_limits=execution_limits,
+        context_window=context_window,
+        system_prompt=system_prompt,
+        extra_instruction=extra_instruction,
+        fail_closed=fail_closed,
+    )
+    return static_prefix + dynamic_suffix

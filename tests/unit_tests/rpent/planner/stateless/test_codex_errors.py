@@ -23,7 +23,7 @@ from typing import Any
 import openai_codex
 import pytest
 
-from rpent.planner.stateless.codex_errors import (
+from rpent.planner.stateless.retry import (
     _NON_RETRYABLE_CODEX_CODES,
     _TRANSIENT_CODEX_CODES,
     classify_codex_error,

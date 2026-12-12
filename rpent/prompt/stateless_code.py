@@ -52,10 +52,12 @@ across turns. Persist intermediate Python state in variables inside the
 persistent Python namespace (while `namespace_epoch` is unchanged), and rely on
 structured `robo.*` calls and their returned receipts for execution feedback.
 
-Submit at most one `python(code)` tool call per turn. Only the `python` tool is
-available in stateless mode; any extra `python` tool call in the same turn is
-rejected. After your single cell finishes, the host captures fresh observations
-and starts the next turn with updated structured history.
+Submit at most one `python(code)` tool call per turn; any extra `python` tool
+call in the same turn is rejected. When registered for the current robot, call
+operator tools (such as `request_scene_reset` and `request_operator_verdict`)
+as separate top-level tools rather than methods on `robo`. After your single
+cell finishes, the host captures fresh observations and starts the next turn
+with updated structured history.
 """
 
 NAMESPACE_AND_ROBOT_API = """
@@ -114,10 +116,11 @@ rediscover tools or use shell, network, or hidden simulator services.
 Each cell is bounded by both a wall-clock timeout and a per-cell primitive call
 budget (`timeout_s` and `max_act_calls`), which reset for every cell. The
 task-level cell budget (`max_cells`) does not reset across turns. Cumulative
-`actions_executed` across prior turns exceeding per-cell `max_act_calls` does
-NOT mean the task budget is exhausted—`max_act_calls` resets at the start of
-every new cell, whereas `task_cells_remaining` tracks the remaining task-level
-cell budget. Keep loops bounded and avoid busy-waiting or unbounded retries.
+`robo.*` calls (tracked by `act_range`) across prior turns exceeding per-cell
+`max_act_calls` does NOT mean the task budget is exhausted—`max_act_calls`
+resets at the start of every new cell, whereas `task_cells_remaining` tracks
+the remaining task-level cell budget. Keep loops bounded and avoid busy-waiting
+or unbounded retries.
 """
 
 CODEX_ASYNC_TOOL_PROTOCOL = (

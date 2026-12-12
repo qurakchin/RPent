@@ -31,7 +31,6 @@ from rpent.cli import main as cli_main
 from rpent.cli import policy as cli_policy
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.planner import base as planner_base
-from rpent.planner.api_loop import ApiAgentLoop
 from rpent.planner.codex import CodexPlanner
 from rpent.planner.model_settings import ModelRequestOverrides
 from rpent.prompt import code_policy as code_policy_prompt
@@ -444,8 +443,14 @@ def test_prompt_bundle_render_selects_stateless_prompt_and_renders_execution_lim
 def test_build_planner_stateless_defaults_codex_sandbox_and_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from rpent.planner.stateless.backends.api import ApiStatelessBackend
+    from rpent.planner.stateless.backends.codex import CodexStatelessBackend
+    from rpent.planner.stateless.loop import StatelessCodeLoop
+
     monkeypatch.setattr(
-        planner_base, "build_api_model", lambda model, base_url: object()
+        planner_base,
+        "build_api_model",
+        lambda model, base_url: SimpleNamespace(model_name="demo-model"),
     )
 
     api_planner = planner_base.build_planner(
@@ -456,9 +461,10 @@ def test_build_planner_stateless_defaults_codex_sandbox_and_cwd(
         dashboard_events=NullDashboardEventSink(),
         stateless=True,
     )
-    assert isinstance(api_planner, ApiAgentLoop)
+    assert isinstance(api_planner, StatelessCodeLoop)
+    assert isinstance(api_planner.backend, ApiStatelessBackend)
 
-    # Codex stateless defaults: sandbox="read-only" and cwd=None (_explicit_repo_root=None).
+    # Codex stateless defaults: sandbox="read-only" and cwd=None (_explicit_cwd=None).
     codex_stateless = planner_base.build_planner(
         "codex",
         output_dir=tmp_path,
@@ -467,9 +473,10 @@ def test_build_planner_stateless_defaults_codex_sandbox_and_cwd(
         dashboard_events=NullDashboardEventSink(),
         stateless=True,
     )
-    assert isinstance(codex_stateless, CodexPlanner)
-    assert codex_stateless._sandbox == "read-only"
-    assert codex_stateless._explicit_repo_root is None
+    assert isinstance(codex_stateless, StatelessCodeLoop)
+    assert isinstance(codex_stateless.backend, CodexStatelessBackend)
+    assert codex_stateless.backend.sandbox == "read-only"
+    assert codex_stateless.backend._explicit_cwd is None
 
     # Explicit overrides for Codex stateless still work.
     codex_override = planner_base.build_planner(
@@ -482,9 +489,10 @@ def test_build_planner_stateless_defaults_codex_sandbox_and_cwd(
         codex_sandbox="workspace-write",
         cwd=tmp_path,
     )
-    assert isinstance(codex_override, CodexPlanner)
-    assert codex_override._sandbox == "workspace-write"
-    assert codex_override._explicit_repo_root == str(tmp_path)
+    assert isinstance(codex_override, StatelessCodeLoop)
+    assert isinstance(codex_override.backend, CodexStatelessBackend)
+    assert codex_override.backend.sandbox == "workspace-write"
+    assert codex_override.backend._explicit_cwd == str(tmp_path.resolve())
 
     # Non-stateless Codex still defaults to full-access and repo_root.
     codex_stateful = planner_base.build_planner(
@@ -497,7 +505,7 @@ def test_build_planner_stateless_defaults_codex_sandbox_and_cwd(
     )
     assert isinstance(codex_stateful, CodexPlanner)
     assert codex_stateful._sandbox == "full-access"
-    assert codex_stateful._explicit_repo_root is not None
+    assert codex_stateful._repo_root is not None
 
     for unsupported in ("claude_code", "gemini_cli", "opencode", "flash"):
         with pytest.raises(ValueError, match="only supported for api and codex"):
@@ -655,7 +663,7 @@ def test_cli_main_uses_native_cli_for_api_stateless_tui(
         lambda q: (lambda: "run demo task"),
     )
 
-    # API + stateless + --tui uses native_cli (no background interactive reader).
+    # API + stateless + --tui uses StatelessCodeLoop (no native_cli; starts interactive reader).
     monkeypatch.setattr(
         sys,
         "argv",
@@ -675,9 +683,10 @@ def test_cli_main_uses_native_cli_for_api_stateless_tui(
     assert planner_calls[-1][0] == "api"
     assert planner_calls[-1][1]["interactive"] is True
     assert planner_calls[-1][1]["stateless"] is True
-    assert reader_calls == []
+    assert len(reader_calls) == 1
 
-    # Codex + stateless + --tui does not use native_cli (starts interactive reader).
+    # Codex + stateless + --tui also starts interactive reader.
+    reader_calls.clear()
     monkeypatch.setattr(
         sys,
         "argv",
@@ -748,8 +757,18 @@ def test_build_planner_stateless_timeout_defaults_and_validation(
 
     monkeypatch.setattr(api_loop_mod, "ApiAgentLoop", _StubApiLoop)
 
-    # Stateless api/codex default timeout_s to None (no forced 1200s wall cap).
-    planner_base.build_planner(
+    from rpent.planner.stateless.loop import StatelessCodeLoop
+
+    monkeypatch.setattr(
+        planner_base,
+        "build_api_model",
+        lambda model, base_url: SimpleNamespace(model_name="demo-model"),
+    )
+
+    # Stateless api/codex default planner_timeout_s to None (no forced 1200s wall cap),
+    # while per-turn timeouts default to 600s (CELL_TIMEOUT_S) for api and 1800s
+    # (CODEX_TIMEOUT_S) for codex.
+    api_stateless = planner_base.build_planner(
         "api",
         output_dir=tmp_path,
         recipe_tag="demo",
@@ -757,7 +776,10 @@ def test_build_planner_stateless_timeout_defaults_and_validation(
         dashboard_events=NullDashboardEventSink(),
         stateless=True,
     )
-    assert captured_api_kwargs[-1]["timeout_s"] is None
+    assert isinstance(api_stateless, StatelessCodeLoop)
+    assert api_stateless.planner_timeout_s is None
+    assert api_stateless.turn_timeout_s == 600.0
+    assert api_stateless.backend.timeout_s == 600.0
 
     codex_stateless = planner_base.build_planner(
         "codex",
@@ -767,11 +789,55 @@ def test_build_planner_stateless_timeout_defaults_and_validation(
         dashboard_events=NullDashboardEventSink(),
         stateless=True,
     )
-    assert isinstance(codex_stateless, CodexPlanner)
-    assert codex_stateless._timeout_s is None
+    assert isinstance(codex_stateless, StatelessCodeLoop)
+    assert codex_stateless.planner_timeout_s is None
+    assert codex_stateless.turn_timeout_s == 1800.0
+    assert codex_stateless.backend.timeout_s == 1800.0
+
+    # API reads CELL_TIMEOUT_S; Codex reads CODEX_TIMEOUT_S and ignores CELL_TIMEOUT_S.
+    monkeypatch.setenv("CELL_TIMEOUT_S", "240")
+    api_env_timed = planner_base.build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert isinstance(api_env_timed, StatelessCodeLoop)
+    assert api_env_timed.turn_timeout_s == 240.0
+    assert api_env_timed.backend.timeout_s == 240.0
+
+    codex_ignores_cell = planner_base.build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert isinstance(codex_ignores_cell, StatelessCodeLoop)
+    assert codex_ignores_cell.turn_timeout_s == 1800.0
+    assert codex_ignores_cell.backend.timeout_s == 1800.0
+
+    monkeypatch.setenv("CODEX_TIMEOUT_S", "900.5")
+    codex_env_timed = planner_base.build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert isinstance(codex_env_timed, StatelessCodeLoop)
+    assert codex_env_timed.turn_timeout_s == 900.5
+    assert codex_env_timed.backend.timeout_s == 900.5
+
+    monkeypatch.delenv("CELL_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("CODEX_TIMEOUT_S", raising=False)
 
     # Explicit planner_timeout_s is forwarded in stateless mode.
-    planner_base.build_planner(
+    api_stateless_timed = planner_base.build_planner(
         "api",
         output_dir=tmp_path,
         recipe_tag="demo",
@@ -780,7 +846,8 @@ def test_build_planner_stateless_timeout_defaults_and_validation(
         stateless=True,
         planner_timeout_s=300,
     )
-    assert captured_api_kwargs[-1]["timeout_s"] == 300
+    assert isinstance(api_stateless_timed, StatelessCodeLoop)
+    assert api_stateless_timed.planner_timeout_s == 300
 
     # Non-stateless preserves 1200 default for both api and codex.
     planner_base.build_planner(
@@ -965,8 +1032,10 @@ def test_dashboard_task_switch_to_stateless_defaults_codex_sandbox_read_only(
             "record_trajectory": False,
             "shared_mcp_servers": (),
         }
-        if codex_sandbox_explicit is not None:
-            base_kwargs["codex_sandbox_explicit"] = codex_sandbox_explicit
+        if codex_sandbox_explicit:
+            base_kwargs["_explicit_cli_args"] = frozenset({"codex_sandbox"})
+        else:
+            base_kwargs["_explicit_cli_args"] = frozenset()
         claimed = SimpleNamespace(
             number=1,
             request=request,
@@ -1160,7 +1229,7 @@ def test_dashboard_stateless_switch_propagates_task_args_and_defaults(
         shared_runtime_kwargs={},
         unique_components=set(),
         session_root=tmp_path,
-        codex_sandbox_explicit=False,
+        explicit_cli_args=frozenset(),
     )
 
     assert len(captured_build) == 1
@@ -1320,3 +1389,265 @@ def test_scoped_output_dir_isolates_threads_without_mutating_global(
     assert observed_in_scoped == [scoped_dir]
     assert observed_in_other == [base_dir]
     assert rpent_logging.get_output_dir() == base_dir
+
+
+def test_build_planner_stateless_codex_timeout_env_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 #4: CODEX_TIMEOUT_S validates finite positive floats, defaults to 1800s, and ignores CELL_TIMEOUT_S."""
+    from rpent.planner.stateless.loop import StatelessCodeLoop
+
+    monkeypatch.delenv("CODEX_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("CELL_TIMEOUT_S", "111")
+
+    default_codex = planner_base.build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert isinstance(default_codex, StatelessCodeLoop)
+    assert default_codex.turn_timeout_s == 1800.0
+    assert default_codex.backend.timeout_s == 1800.0
+
+    monkeypatch.setenv("CODEX_TIMEOUT_S", "450.25")
+    custom_codex = planner_base.build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="demo",
+        robot_name="demo_robot",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert isinstance(custom_codex, StatelessCodeLoop)
+    assert custom_codex.turn_timeout_s == 450.25
+    assert custom_codex.backend.timeout_s == 450.25
+
+    for bad in ("not-a-number", "0", "-5", "nan", "inf", "-inf"):
+        monkeypatch.setenv("CODEX_TIMEOUT_S", bad)
+        with pytest.raises(ValueError, match="CODEX_TIMEOUT_S"):
+            planner_base.build_planner(
+                "codex",
+                output_dir=tmp_path,
+                recipe_tag="demo",
+                robot_name="demo_robot",
+                dashboard_events=NullDashboardEventSink(),
+                stateless=True,
+            )
+
+
+def test_build_stateless_planner_api_resolves_context_window_with_300k_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #11: build_stateless_planner('api', context_window=None) uses resolve_context_window or falls back to 300_000."""
+    from pydantic_ai_harness import compaction
+
+    from rpent.planner.stateless.loop import build_stateless_planner
+
+    fake_model = SimpleNamespace(model_name="demo-known-model")
+    monkeypatch.setattr(
+        planner_base, "build_api_model", lambda model, base_url: fake_model
+    )
+
+    # Known model context window is used directly.
+    monkeypatch.setattr(
+        compaction,
+        "resolve_context_window",
+        lambda m: 128_000 if m is fake_model else None,
+    )
+    known = build_stateless_planner(
+        "api",
+        output_dir=tmp_path,
+        context_window=None,
+        dashboard_events=NullDashboardEventSink(),
+    )
+    assert known.context_window == 128_000
+    assert known.backend.max_input_tokens == 128_000
+
+    # Unknown model (resolve_context_window returns None) falls back to 300_000.
+    monkeypatch.setattr(compaction, "resolve_context_window", lambda m: None)
+    unknown = build_stateless_planner(
+        "api",
+        output_dir=tmp_path,
+        context_window=None,
+        dashboard_events=NullDashboardEventSink(),
+    )
+    assert unknown.context_window == 300_000
+    assert unknown.backend.max_input_tokens == 300_000
+
+    # Explicit context_window overrides auto-resolution.
+    explicit = build_stateless_planner(
+        "api",
+        output_dir=tmp_path,
+        context_window=64_000,
+        dashboard_events=NullDashboardEventSink(),
+    )
+    assert explicit.context_window == 64_000
+    assert explicit.backend.max_input_tokens == 64_000
+
+
+def test_apply_policy_mode_defaults_swaps_between_stateless_and_standard_modes() -> None:
+    """P2 #17: apply_policy_mode_defaults swaps defaults cleanly in both directions while respecting overrides."""
+    # 1. Switching tools -> stateless applies STATELESS_MODE_DEFAULTS and read-only sandbox.
+    base_tools = Namespace(
+        planner="codex",
+        policy_mode="tools",
+        max_turns=100,
+        code_timeout_s=120.0,
+        code_max_calls=100,
+        reasoning_effort="none",
+        codex_sandbox="full-access",
+    )
+    task_to_stateless = Namespace(**vars(base_tools))
+    task_to_stateless.policy_mode = "stateless"
+    cli_policy.apply_policy_mode_defaults(
+        task_to_stateless,
+        base_tools,
+        request_overrides={"policy_mode": "stateless"},
+        explicit_cli_args=frozenset(),
+    )
+    assert task_to_stateless.max_turns == 120
+    assert task_to_stateless.code_timeout_s == 600.0
+    assert task_to_stateless.code_max_calls == 32
+    assert task_to_stateless.reasoning_effort == "high"
+    assert task_to_stateless.codex_sandbox == "read-only"
+
+    # 2. Switching stateless -> code restores STANDARD_MODE_DEFAULTS and full-access sandbox.
+    base_stateless = Namespace(
+        planner="codex",
+        policy_mode="stateless",
+        max_turns=120,
+        code_timeout_s=600.0,
+        code_max_calls=32,
+        reasoning_effort="high",
+        codex_sandbox="read-only",
+    )
+    task_to_code = Namespace(**vars(base_stateless))
+    task_to_code.policy_mode = "code"
+    cli_policy.apply_policy_mode_defaults(
+        task_to_code,
+        base_stateless,
+        request_overrides={"policy_mode": "code"},
+        explicit_cli_args=frozenset(),
+    )
+    assert task_to_code.max_turns == 100
+    assert task_to_code.code_timeout_s == 120.0
+    assert task_to_code.code_max_calls == 100
+    assert task_to_code.reasoning_effort == "none"
+    assert task_to_code.codex_sandbox == "full-access"
+
+    # 3. Switching stateless -> tools for api planner keeps reasoning_effort="high".
+    base_stateless_api = Namespace(**vars(base_stateless))
+    base_stateless_api.planner = "api"
+    task_api_tools = Namespace(**vars(base_stateless_api))
+    task_api_tools.policy_mode = "tools"
+    cli_policy.apply_policy_mode_defaults(
+        task_api_tools,
+        base_stateless_api,
+        request_overrides={"policy_mode": "tools"},
+        explicit_cli_args=frozenset(),
+    )
+    assert task_api_tools.reasoning_effort == "high"
+    assert task_api_tools.max_turns == 100
+
+    # 4. Explicit CLI args and per-task request_overrides are preserved.
+    task_preserved = Namespace(**vars(base_tools))
+    task_preserved.policy_mode = "stateless"
+    task_preserved.max_turns = 50
+    task_preserved.code_timeout_s = 75.0
+    cli_policy.apply_policy_mode_defaults(
+        task_preserved,
+        base_tools,
+        request_overrides={"policy_mode": "stateless", "code_timeout_s": 75.0},
+        explicit_cli_args=frozenset({"max_turns", "codex_sandbox"}),
+    )
+    assert task_preserved.max_turns == 50
+    assert task_preserved.code_timeout_s == 75.0
+    assert task_preserved.code_max_calls == 32
+    assert task_preserved.codex_sandbox == "full-access"
+
+
+@pytest.mark.parametrize("planner_name", ["api", "codex"])
+def test_cli_main_tui_stateless_banner_and_help_warn_followups_disabled(
+    planner_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P1 #15: --tui startup banner and help text warn that follow-up messages are disabled in both stateless api and codex."""
+    import logging
+    import sys
+
+    from rpent.cli import tui as cli_tui
+
+    class _StopAfterTuiWire(RuntimeError):
+        pass
+
+    robot_spec = SimpleNamespace(
+        name="demo_robot",
+        supports_no_am=True,
+        is_real_robot=False,
+        supports_human_interactive_exploration=False,
+        supports_exploration=False,
+        resolve_dashboard=None,
+        validate_args=None,
+        run_flash=None,
+        add_cli_args=lambda parser, use_dashboard=False: None,
+        parse_config=lambda args: RunConfig(
+            recipe_tag="demo",
+            output_dir=tmp_path,
+            prompt_vars={},
+            task_desc="demo task",
+            use_memory=False,
+        ),
+        prompts=SimpleNamespace(render=lambda name, variables=None: "run demo task"),
+        init_runtime=lambda *a, **kw: (_ for _ in ()).throw(_StopAfterTuiWire()),
+    )
+
+    monkeypatch.setattr(cli_policy, "nono", lambda: "/usr/bin/nono")
+    monkeypatch.setattr(cli_main, "enumerate_robots", lambda: ["demo_robot"])
+    monkeypatch.setattr(cli_main, "get_robot_spec", lambda name: robot_spec)
+    monkeypatch.setattr(cli_main, "init_output_dir", lambda path, verbose=False: path)
+    monkeypatch.setattr(cli_main, "build_planner", lambda *a, **kw: object())
+
+    reader_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        cli_tui,
+        "start_interactive_reader",
+        lambda *args, **kwargs: reader_calls.append(kwargs),
+    )
+    monkeypatch.setattr(
+        cli_tui,
+        "start_first_prompt_resolver",
+        lambda q: (lambda: "run demo task"),
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rpent",
+            "--robot",
+            "demo_robot",
+            "--planner",
+            planner_name,
+            "--policy-mode",
+            "stateless",
+            "--tui",
+        ],
+    )
+    with caplog.at_level(logging.INFO, logger="rpent"):
+        with pytest.raises(_StopAfterTuiWire):
+            cli_main.main()
+
+    assert len(reader_calls) == 1
+    extra_help = reader_calls[0]["extra_help"]
+    assert "follow-up" in extra_help.lower()
+    assert "not supported" in extra_help.lower()
+    assert any(
+        f"stateless {planner_name}" in rec.getMessage()
+        and "Follow-up messages are not supported" in rec.getMessage()
+        for rec in caplog.records
+    )

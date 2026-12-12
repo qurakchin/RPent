@@ -36,6 +36,7 @@ from rpent.dashboard.events import DashboardEventSink
 from rpent.dashboard.interaction import DashboardInteractionPort, DashboardMessage
 from rpent.dashboard.planner_control import PlannerInteractionControl
 from rpent.planner._codex_shared import (
+    _SANDBOX_MODES,
     PROVIDER_ENV_KEY,
     PROVIDER_ID,
     _codex_mcp_config_overrides,
@@ -43,7 +44,6 @@ from rpent.planner._codex_shared import (
     _is_tool_item,
     _payload_size,
     _Recorder,
-    _status,
     _summarise_item,
     build_codex_config,
 )
@@ -56,7 +56,7 @@ from rpent.planner.base import (
 )
 from rpent.planner.utils.agent_runtime import AgentArtifacts
 from rpent.planner.utils.agent_session import run_agent
-from rpent.planner.utils.sdk import get_field, jsonable
+from rpent.planner.utils.sdk import get_field, jsonable, status_field
 from rpent.session.codex_capture import finalize_codex_capture
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.config import get_repo_root
@@ -66,11 +66,11 @@ __all__ = [
     "PROVIDER_ID",
     "CodexPlanner",
     "_Recorder",
+    "_SANDBOX_MODES",
     "_codex_mcp_config_overrides",
     "_extract_text",
     "_is_tool_item",
     "_payload_size",
-    "_status",
     "_summarise_item",
     "build_codex_config",
     "build_probe_config",
@@ -78,15 +78,6 @@ __all__ = [
 ]
 
 _INTERRUPT_TIMEOUT_S = 15
-
-# Sandbox applied to model-generated shell commands. ``full-access`` lets the
-# planner reach the same services as its tools; ``read-only`` blocks shell
-# network access, so an evaluation observes only tool-driven robot actions.
-_SANDBOX_MODES = {
-    "read-only": openai_codex.Sandbox.read_only,
-    "workspace-write": openai_codex.Sandbox.workspace_write,
-    "full-access": openai_codex.Sandbox.full_access,
-}
 
 
 # ---------------------------------------------------------------------------
@@ -111,17 +102,11 @@ class CodexPlanner(Planner):
         api_key: str | None = None,
         reasoning_effort: str | None = None,
         sandbox: str | None = None,
-        stateless: bool = False,
-        context_window: int | None = None,
-        no_images: bool = False,
     ):
         """Initialize the Codex SDK backend."""
         self._output_dir = str(output_dir)
-        self._explicit_repo_root = str(repo_root) if repo_root is not None else None
-        self._repo_root = self._explicit_repo_root or str(get_repo_root())
-        self._timeout_s = (
-            timeout_s if stateless else (600 if timeout_s is None else timeout_s)
-        )
+        self._repo_root = str(repo_root) if repo_root is not None else str(get_repo_root())
+        self._timeout_s = 600 if timeout_s is None else timeout_s
         self._extra_dirs = extra_dirs or []
         self._output_path = Path(output_path) if output_path else None
         self._model = model or os.environ.get("CODEX_MODEL", None)
@@ -129,26 +114,9 @@ class CodexPlanner(Planner):
         self._api_key = api_key or os.environ.get("CODEX_API_KEY", None)
         self._service_tier = os.environ.get("CODEX_SERVICE_TIER", None)
         self._dashboard_events = dashboard_events
-        self._stateless = stateless
-        if context_window is not None and (
-            isinstance(context_window, bool)
-            or not isinstance(context_window, int)
-            or context_window < 1
-        ):
-            raise ValueError(
-                f"context_window must be a positive integer, got {context_window!r}"
-            )
-        self._context_window = context_window
-        self._no_images = no_images
-        effective_sandbox = (
-            ("read-only" if stateless else "full-access")
-            if sandbox is None
-            else sandbox
-        )
+        effective_sandbox = "full-access" if sandbox is None else sandbox
         effective_reasoning_effort = (
-            ("high" if stateless else "none")
-            if reasoning_effort is None
-            else reasoning_effort
+            "none" if reasoning_effort is None else reasoning_effort
         )
         if effective_reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(
@@ -195,90 +163,33 @@ class CodexPlanner(Planner):
             if capture_state is not None and capture_state.get_task() is not None
             else None
         )
-        coro = (
-            self._solve_stateless(
-                system_prompt=system_prompt,
-                user_message=user_message,
-                toolkit=toolkit,
-                max_turns=max_turns,
-                dashboard_interaction=dashboard_interaction,
-                input_queue=input_queue,
-                trace_root=trace_root,
-                cancellation=cancellation,
-            )
-            if self._stateless
-            else self._solve(
-                prompt=(
-                    f"{system_prompt}\n\n{user_message}"
-                    if system_prompt
-                    else user_message
-                ),
-                toolkit=toolkit,
-                max_turns=max_turns,
-                interaction=dashboard_interaction,
-                input_queue=input_queue,
-                trace_root=trace_root,
-            )
-        )
+        prompt = f"{system_prompt}\n\n{user_message}" if system_prompt else user_message
         result = None
         try:
-            result = run_planner_loop(coro, None if self._stateless else cancellation)
+            result = run_planner_loop(
+                self._solve(
+                    prompt=prompt,
+                    toolkit=toolkit,
+                    max_turns=max_turns,
+                    interaction=dashboard_interaction,
+                    input_queue=input_queue,
+                    trace_root=trace_root,
+                ),
+                cancellation,
+            )
             return result
         finally:
             try:
                 toolkit.set_tool_budget(None)
             except RuntimeError:
                 pass
-            if trace_root is not None and (
-                not self._stateless
-                or result is None
-                or "codex_trace" not in result.stats
-            ):
+            if trace_root is not None:
                 capture_stats = finalize_codex_capture(capture_state, trace_root)
                 if result is not None:
                     result.stats["codex_trace"] = {
                         "sdk_version": openai_codex.__version__,
                         **capture_stats,
                     }
-
-    async def _solve_stateless(
-        self,
-        *,
-        system_prompt: str,
-        user_message: str,
-        toolkit: Toolkit,
-        max_turns: int,
-        dashboard_interaction: DashboardInteractionPort | None = None,
-        input_queue: queue.Queue[str | None] | None = None,
-        trace_root: Path | None = None,
-        cancellation: PlannerCancellation | None = None,
-    ) -> PlannerResult:
-        """Run one stateless Codex session with ephemeral threads per turn."""
-        from rpent.planner.stateless.codex_driver import run_stateless_codex
-
-        return await run_stateless_codex(
-            system_prompt=system_prompt,
-            user_message=user_message,
-            toolkit=toolkit,
-            max_turns=max_turns,
-            output_dir=self._output_dir,
-            dashboard_events=self._dashboard_events,
-            thread_options=self._thread_options,
-            turn_options=self._turn_options,
-            base_url=self._base_url,
-            api_key=self._api_key,
-            cwd=self._explicit_repo_root,
-            sandbox=self._sandbox,
-            timeout_s=self._timeout_s,
-            context_window=self._context_window,
-            no_images=self._no_images,
-            output_path=self._output_path,
-            trace_root=trace_root,
-            finalize_trace=True,
-            dashboard_interaction=dashboard_interaction,
-            input_queue=input_queue,
-            cancellation=cancellation,
-        )
 
     async def _solve(
         self,
@@ -491,7 +402,7 @@ class _CodexSession:
                 if method != "turn/completed":
                     continue
                 terminal = get_field(payload, "turn")
-                status = _status(terminal)
+                status = status_field(terminal)
                 detail = get_field(terminal, "error")
                 expected_interrupt = False
                 response = self._interrupt_response

@@ -17,55 +17,34 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Collection, Mapping
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from rpent.code_policy.runtime import MAX_SOURCE_BYTES, CodeSession
+from rpent.code_policy.runtime import CodeSession
 from rpent.code_policy.toolkit import (
     OPERATOR_TOOLS,
     CodePolicyCallLimitError,
     CodePolicyTools,
 )
+from rpent.planner.stateless.contracts import (
+    DEFAULT_STATELESS_CODE_MAX_CALLS,
+    DEFAULT_STATELESS_CODE_TIMEOUT_S,
+)
+from rpent.planner.stateless.contracts import validate_program as validate_program
 from rpent.planner.stateless.history import CellRecord
-from rpent.tools.base import ToolResult, tool
-from rpent.tools.toolkit import Toolkit
+from rpent.tools.base import ToolResult, finish_payload, tool
+from rpent.tools.toolkit import ToolCancelled, Toolkit, ToolLimitExceeded
 from rpent.utils.logging import get_logger
 
 logger = get_logger("stateless.policy_tools")
 
 _ONE_CELL_ERROR = "Only one python cell is allowed per turn in stateless mode"
 _FINISHED_ERROR = "Task already finished; no further python cells allowed"
-
-
-def validate_program(value: Any) -> str:
-    """Validate one ``python(code=...)`` submission payload without executing it.
-
-    Checks:
-    1. ``value`` is a dict with strictly one key ``"code"`` (no extra fields).
-    2. ``code`` is a non-empty ``str`` whose UTF-8 encoding is at most 64 KiB.
-    3. ``compile(code, "<python_cell>", "exec")`` succeeds cleanly.
-    """
-    if not isinstance(value, dict):
-        raise ValueError("python tool arguments must be a JSON object")
-    keys = set(value.keys())
-    if "code" not in keys:
-        raise ValueError("missing required field: code")
-    extra = sorted(keys - {"code"})
-    if extra:
-        raise ValueError(f"unexpected argument(s): {', '.join(extra)}")
-    code = value["code"]
-    if not isinstance(code, str):
-        raise TypeError("code must be a string")
-    if len(code) < 1:
-        raise ValueError("code must be a non-empty string")
-    if len(code.encode("utf-8")) > MAX_SOURCE_BYTES:
-        raise ValueError("Python source must be no larger than 64 KiB")
-    compile(code, "<python_cell>", "exec")
-    return code
 
 
 def _format_exception(exc: Any) -> str | None:
@@ -126,11 +105,10 @@ class StatelessCodePolicyTools(CodePolicyTools):
         toolkit: Toolkit,
         *,
         output_dir: Path,
-        timeout_s: float = 120.0,
-        max_calls: int = 100,
+        timeout_s: float = DEFAULT_STATELESS_CODE_TIMEOUT_S,
+        max_calls: int = DEFAULT_STATELESS_CODE_MAX_CALLS,
         include_images: bool = True,
         exclude_tools: Collection[str] = ("observe",),
-        on_cell_record: Callable[[CellRecord], None] | None = None,
     ) -> None:
         excluded = set(exclude_tools) | set(OPERATOR_TOOLS)
         super().__init__(
@@ -151,7 +129,66 @@ class StatelessCodePolicyTools(CodePolicyTools):
         self._execution_uncertain: bool = False
         self._worker_unreaped: bool = False
         self._act_call_limit_reached: bool = False
-        self._on_cell_record = on_cell_record
+
+    @property
+    def worker_unreaped(self) -> bool:
+        """Return whether a cancelled cell worker failed to exit cleanly."""
+        with self._turn_lock:
+            return self._worker_unreaped
+
+    def operator_tool_names(self) -> tuple[str, ...]:
+        """Return sorted names of operator tools registered on the wrapped toolkit."""
+        return tuple(
+            sorted(
+                item.name
+                for item in self._toolkit.list_tools()
+                if item.name in OPERATOR_TOOLS
+            )
+        )
+
+    def operator_tools(self) -> list[Any]:
+        """Return Tool declarations from the wrapped toolkit for available operator tools."""
+        by_name = {
+            item.name: item
+            for item in self._toolkit.list_tools()
+            if item.name in OPERATOR_TOOLS
+        }
+        return [by_name[name] for name in sorted(by_name)]
+
+    def execute_operator_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        """Validate and execute one operator tool directly on the wrapped toolkit."""
+        if name not in OPERATOR_TOOLS:
+            raise ValueError(f"{name!r} is not an operator tool")
+        declaration = self._underlying_tool(name)
+        if declaration is None:
+            raise ValueError(
+                f"Operator tool {name!r} is not registered on the wrapped toolkit"
+            )
+        input_dict = dict(arguments)
+        try:
+            declaration.args_schema.model_validate(input_dict, strict=True)
+        except ValidationError:
+            return self._toolkit.execute_tool(name, input_dict)
+        try:
+            with self.tool_operation(readonly=False, count_tool_call=False):
+                self.raise_if_cancelled()
+                result = self._toolkit.execute_tool(name, input_dict)
+        except ToolLimitExceeded as exc:
+            return ToolResult(data={"error": str(exc), "code": "tool_limit"})
+        except ToolCancelled as exc:
+            return ToolResult(
+                data={
+                    "error": str(exc),
+                    "code": "tool_cancelled",
+                    "interrupted": True,
+                }
+            )
+        verdict = finish_payload(name, result.data)
+        if verdict is not None:
+            with self._turn_lock:
+                if self._terminal_finish_result is None:
+                    self._terminal_finish_result = verdict
+        return result if self._include_images else replace(result, images=[])
 
     def mark_worker_unreaped(self) -> None:
         """Record that an active cell worker did not exit cleanly so close() skips blocking."""
@@ -228,11 +265,6 @@ class StatelessCodePolicyTools(CodePolicyTools):
                 getattr(self, "_cancel_error", None) is not None
             )
 
-    def set_cell_callback(self, callback: Callable[[CellRecord], None] | None) -> None:
-        """Attach or replace the callback invoked after each Python cell."""
-        with self._turn_lock:
-            self._on_cell_record = callback
-
     def begin_turn(self, turn: int | None = None) -> None:
         """Reset per-turn cell tracking for a new stateless planner turn."""
         with self._turn_lock:
@@ -272,7 +304,6 @@ class StatelessCodePolicyTools(CodePolicyTools):
         calls = tuple(deepcopy(call) for call in raw_calls)
         with self._turn_lock:
             turn = self._turn
-            callback = self._on_cell_record
             act_call_limit_reached = self._act_call_limit_reached
             if getattr(self, "_cancel_error", None) is not None:
                 self._execution_uncertain = True
@@ -296,8 +327,6 @@ class StatelessCodePolicyTools(CodePolicyTools):
             self._cell_recorded = True
             if verdict is not None:
                 self._terminal_finish_result = verdict
-        if callback is not None:
-            callback(record)
 
     @tool
     def python(self, code: str) -> ToolResult:
@@ -317,19 +346,16 @@ class StatelessCodePolicyTools(CodePolicyTools):
             current_cell = self._session.cell
             epoch = self._session.namespace_epoch
             calls = tuple(deepcopy(call) for call in self._snapshot_cell_calls())
-            record: CellRecord | None = None
-            callback: Callable[[CellRecord], None] | None = None
             with self._turn_lock:
                 self._cell_reserved = False
                 if current_cell > cell_before or calls:
                     self._execution_uncertain = True
                 if not self._cell_recorded:
                     turn = self._turn
-                    callback = self._on_cell_record
                     cell_id = (
                         current_cell if current_cell > cell_before else cell_before + 1
                     )
-                    record = CellRecord(
+                    self._last_cell_record = CellRecord(
                         cell_id=cell_id,
                         turn=turn,
                         code=code,
@@ -341,10 +367,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
                         error=f"{type(exc).__name__}: {exc}",
                         finished=False,
                     )
-                    self._last_cell_record = record
                     self._cell_recorded = True
-            if record is not None and callback is not None:
-                callback(record)
             raise
 
     def _terminal_episode_status(self) -> str | None:
@@ -443,3 +466,16 @@ class StatelessCodePolicyTools(CodePolicyTools):
         finally:
             with self._turn_lock:
                 self._cell_reserved = False
+
+
+def reject_stateless_codex_operator_tools(
+    policy_tools: StatelessCodePolicyTools,
+) -> None:
+    """Fail fast when stateless Codex is paired with interactive operator tools."""
+    names = policy_tools.operator_tool_names()
+    if names:
+        joined = ", ".join(names)
+        raise ValueError(
+            f"Stateless Codex planner does not support operator tools ({joined}); "
+            "use --planner api instead."
+        )

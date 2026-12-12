@@ -244,8 +244,8 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Context window override in tokens (api or stateless codex planner). "
         "Use when the model registry is missing or inaccurate for your endpoint. "
         "With --policy-mode stateless, history budget is estimated via "
-        "UTF-8 bytes // 3; api uses the model's context length when known "
-        "(falling back to 300000) and codex defaults to 300000.",
+        "UTF-8 bytes // 3 + 1200 tokens/image; api uses the model's context "
+        "length when known (falling back to 300000) and codex defaults to 300000.",
     )
     ap.add_argument(
         "--reasoning-effort",
@@ -280,7 +280,7 @@ def _build_argparser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Wall-clock cap for online planner runs. "
-        "Terminal interactive API/Claude sessions are exempt. "
+        "Stateful terminal interactive API/Claude sessions are exempt. "
         "Defaults to CODEX_TIMEOUT_S (codex only), GEMINI_CLI_TIMEOUT_S "
         "(gemini_cli only), CELL_TIMEOUT_S, or 1200. "
         "With --policy-mode stateless, there is no episode-level wall-clock cap "
@@ -648,7 +648,9 @@ def main() -> int:
             )
         if sys.stdin is None or not sys.stdin.isatty():
             parser.error("This robot requires a TTY for operator confirmation.")
-    native_cli = args.tui and args.planner == "api"
+    native_cli = (
+        args.tui and args.planner == "api" and args.policy_mode != "stateless"
+    )
     if args.base_url and args.planner in EXTERNALLY_CONFIGURED_PLANNERS:
         parser.error(
             "--base-url applies to the 'api' planner only; "
@@ -807,12 +809,12 @@ def main() -> int:
         )
 
         input_queue = queue.Queue()
-        is_stateless_codex = args.planner == "codex" and args.policy_mode == "stateless"
+        is_stateless = args.policy_mode == "stateless"
         queued_help = (
-            "Stateless Codex mode accepts only the opening prompt (follow-up "
+            "Stateless mode accepts only the opening prompt (follow-up "
             "messages are not supported).\n"
             "/interrupt or /quit cancels the current run.\n"
-            if is_stateless_codex
+            if is_stateless
             else (
                 "Messages queue until the current turn completes.\n"
                 "/interrupt [message] stops the current turn, then sends queued input "
@@ -837,12 +839,13 @@ def main() -> int:
                 else {}
             ),
         )
-        if is_stateless_codex:
+        if is_stateless:
             logger.info(
-                "interactive mode on (stateless codex): the built-in task is "
+                "interactive mode on (stateless %s): the built-in task is "
                 "pre-filled — edit it and press Enter, submit it as-is, or clear "
                 "it to type your own. Follow-up messages are not supported; use "
-                "/interrupt or /quit to cancel. /help for commands."
+                "/interrupt or /quit to cancel. /help for commands.",
+                args.planner,
             )
         else:
             logger.info(

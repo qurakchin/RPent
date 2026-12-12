@@ -32,6 +32,7 @@ from rpent.planner.stateless.history import CellRecord
 from rpent.planner.stateless.policy_tools import (
     StatelessCodePolicyTools,
     _derive_stop_reason,
+    reject_stateless_codex_operator_tools,
 )
 from rpent.planner.utils.http_mcp_server import HttpMcpServer
 from rpent.prompt.stateless_code import (
@@ -311,19 +312,38 @@ def test_one_cell_per_turn_gate_and_thread_safe_concurrent_rejection(
         policy.close()
 
 
+def _collect_cells(policy: Any, sink: list) -> None:
+    """Append each new last_cell_record to sink after python/execute_tool."""
+
+    def _wrap(name: str) -> None:
+        inner = getattr(policy, name)
+
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return inner(*args, **kwargs)
+            finally:
+                rec = policy.last_cell_record
+                if rec is not None and not any(rec is r for r in sink):
+                    sink.append(rec)
+
+        setattr(policy, name, _wrapped)
+
+    _wrap("execute_tool")
+    _wrap("python")
+
+
 def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot = _DemoToolkit(tmp_path / "robot")
     received_init: list[CellRecord] = []
-    received_replaced: list[CellRecord] = []
 
     policy = StatelessCodePolicyTools(
         robot,
         output_dir=tmp_path,
-        on_cell_record=received_init.append,
     )
+    _collect_cells(policy, received_init)
     try:
         responses = [
             {
@@ -395,12 +415,10 @@ def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
         assert rec.calls[1]["tool"] == "move"
         assert policy.last_cell_record == rec
 
-        policy.set_cell_callback(received_replaced.append)
         policy.begin_turn(5)
         policy.execute_tool("python", {"code": "while True: pass"})
-        assert len(received_init) == 1
-        assert len(received_replaced) == 1
-        rec2 = received_replaced[0]
+        assert len(received_init) == 2
+        rec2 = received_init[1]
         assert rec2.cell_id == 8
         assert rec2.turn == 5
         assert rec2.stop_reason == "timed_out"
@@ -418,8 +436,8 @@ def test_terminal_finish_result_latches_across_turns(
     policy = StatelessCodePolicyTools(
         robot,
         output_dir=tmp_path,
-        on_cell_record=records.append,
     )
+    _collect_cells(policy, records)
     try:
         seen = _make_fake_session_execute(
             policy,
@@ -469,8 +487,8 @@ def test_cancel_active_and_wait_and_namespace_epoch_increments(
         robot,
         output_dir=tmp_path,
         timeout_s=5.0,
-        on_cell_record=records.append,
     )
+    _collect_cells(policy, records)
     try:
         assert policy.namespace_epoch == 0
 
@@ -577,8 +595,8 @@ def test_prestart_execute_exception_records_error_and_does_not_lock_state(
     policy = StatelessCodePolicyTools(
         robot,
         output_dir=tmp_path,
-        on_cell_record=records.append,
     )
+    _collect_cells(policy, records)
     try:
         oversized_code = "x = '" + ("a" * (65 * 1024)) + "'"
 
@@ -635,7 +653,7 @@ def test_default_excludes_observe_and_keeps_host_access(
         assert "observe" not in robot_tool_names
         assert policy.has_underlying_tool("observe") is True
         assert not hasattr(policy, "set_on_cell_record")
-        assert callable(policy.set_cell_callback)
+        assert not hasattr(policy, "set_cell_callback")
     finally:
         policy.close()
 
@@ -846,8 +864,8 @@ def test_python_tool_result_omits_calls_while_cell_record_keeps_them(
     policy = StatelessCodePolicyTools(
         robot,
         output_dir=tmp_path,
-        on_cell_record=records.append,
     )
+    _collect_cells(policy, records)
     try:
 
         def _fake_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
@@ -990,7 +1008,7 @@ def test_stateless_prompt_adaptation() -> None:
     sections = stateless_system_prompt({"timeout_s": 60, "max_act_calls": 10})
     combined = "\n".join(str(v) for v in sections.values())
     assert 'robo.finish(status="stuck")' in combined
-    assert "actions_executed" in combined
+    assert "act_range" in combined
     assert "max_act_calls" in combined
 
     codex_adapted = adapt_stateless_system_prompt(
@@ -1018,12 +1036,10 @@ def test_terminal_episode_blocked_calls_count_budget_and_log_calls_jsonl(
 
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot = _DemoToolkit(tmp_path / "robot")
-    records: list[CellRecord] = []
     policy = StatelessCodePolicyTools(
         robot,
         output_dir=tmp_path,
         max_calls=2,
-        on_cell_record=records.append,
     )
     try:
         with robot.state.record_step(
@@ -1073,9 +1089,10 @@ def test_terminal_episode_blocked_calls_count_budget_and_log_calls_jsonl(
             },
             None,
         )
-        assert len(records) == 1
-        assert len(records[0].calls) == 2
-        assert records[0].calls[0]["result"]["terminated"] is True
+        rec = policy.last_cell_record
+        assert rec is not None
+        assert len(rec.calls) == 2
+        assert rec.calls[0]["result"]["terminated"] is True
         assert robot.tool_calls_used == 0
     finally:
         policy.close()
@@ -1433,3 +1450,85 @@ def test_stateless_policy_tools_snapshot_cell_calls_under_scheduler_lock(
         assert len(policy._snapshot_cell_calls()) == 50
     finally:
         policy.close()
+
+
+def test_default_execution_limits_timeout_and_max_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        assert policy.execution_limits == {
+            "timeout_s": 600.0,
+            "max_act_calls": 32,
+        }
+    finally:
+        policy.close()
+
+
+def test_operator_tools_helpers_and_codex_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+
+    class _NoOperatorToolkit(Toolkit):
+        _capture_observations = False
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(
+                dashboard_events=NullDashboardEventSink(),
+                state=EnvState(root),
+                memory=None,
+            )
+            self.add_tool(self.sense)
+
+        def _register_common_tools(self) -> None:
+            return None
+
+        @tool(readonly=True)
+        def sense(self) -> ToolResult:
+            return ToolResult(data={"ok": True})
+
+    # 1) Toolkit with operator tools: exposed via operator_tool_names/operator_tools,
+    # executable via execute_operator_tool, and rejected by Codex guard.
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        assert policy.operator_tool_names() == (
+            "request_operator_verdict",
+            "request_scene_reset",
+        )
+        op_decls = policy.operator_tools()
+        assert [decl.name for decl in op_decls] == [
+            "request_operator_verdict",
+            "request_scene_reset",
+        ]
+
+        res = policy.execute_operator_tool(
+            "request_operator_verdict", {"summary": "looks good"}
+        )
+        assert not res.is_error
+        assert res.data == {"verdict": "approved", "summary": "looks good"}
+
+        with pytest.raises(ValueError, match="not an operator tool"):
+            policy.execute_operator_tool("sense", {})
+
+        with pytest.raises(ValueError, match="Stateless Codex planner does not support operator tools"):
+            reject_stateless_codex_operator_tools(policy)
+    finally:
+        policy.close()
+
+    # 2) Toolkit without operator tools: empty lists, ValueError on unregistered op tool,
+    # and Codex guard passes cleanly.
+    plain_robot = _NoOperatorToolkit(tmp_path / "plain_robot")
+    plain_policy = StatelessCodePolicyTools(plain_robot, output_dir=tmp_path / "plain")
+    try:
+        assert plain_policy.operator_tool_names() == ()
+        assert plain_policy.operator_tools() == []
+        with pytest.raises(ValueError, match="not registered"):
+            plain_policy.execute_operator_tool("request_scene_reset", {})
+        reject_stateless_codex_operator_tools(plain_policy)
+    finally:
+        plain_policy.close()
+

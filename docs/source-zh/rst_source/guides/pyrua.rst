@@ -88,8 +88,8 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 与 ``--policy-mode code`` 的主要差异：
 
 - **适用规划器与交互模式：** 仅限 ``api`` 和 ``codex`` 规划器（传给 ``claude_code``\ 、``gemini_cli``\ 、``opencode`` 或 ``flash`` 会报错）。可搭配 ``--tui`` 和 ``--dashboard`` 启动并中断初始任务，但不接受运行中追加消息或任务结束后的多轮追问。
-- **每轮单个 Python 代码单元：** 仅暴露 ``python`` 工具，每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。使用 ``codex`` 时，每轮在临时线程中运行，并禁用客户端内置工具与宿主机 skills（详见 :ref:`planner-codex-isolation`\ ）。
-- **按结构化历史重建提示词与上下文预算：** 每轮按任务说明、历史 Python 代码单元与结构化工具调用结果、最新观测从零拼装提示词，不携带原始 ``stdout``/``stderr`` 日志和历史图像。若重建后的提示词超出 ``--context-window``\ ，系统会先压缩再丢弃较早条目，仍超限时以 ``token_window_exceeded`` 报错终止（详见下方《提示词结构与上下文预算》）。
+- **每轮单个 Python 代码单元（与操作员工具）：** 每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。若当前机器人注册了操作员工具（``OPERATOR_TOOLS``\ ，如 ``request_scene_reset`` 和 ``request_operator_verdict``），``--planner api --policy-mode stateless`` 会将其作为顶层工具与 ``python`` 一并暴露（并将 ``tool_choice`` 设为 ``"required"`` 而非强制选择 ``python``），而 ``--planner codex --policy-mode stateless`` 不支持操作员工具并会在启动时报错（需改用 ``--planner api``）。使用 ``codex`` 时，每轮在临时线程中运行，并禁用客户端内置工具与宿主机 skills（详见 :ref:`planner-codex-isolation`\ ）。
+- **按结构化历史重建提示词与上下文预算：** 每轮按任务说明、历史 Python 代码单元与结构化工具调用结果、最新观测从零拼装提示词，不携带原始 ``stdout``/``stderr`` 日志和历史图像。若重建后的提示词超出 ``--context-window``\ ，系统会先压缩再丢弃较早条目，仍超限时以 ``token_window_exceeded``\ （预算耗尽）终止（详见下方《提示词结构与上下文预算》）。
 - **命名空间保留与重置：** 普通 Python 异常不会清空命名空间，变量会在下一轮继续保留。但若 Python 代码单元超时、进程崩溃或被取消，worker 会重启并重建 Python 命名空间（清空已有变量），已执行的机器人物理动作则不会回滚。
 
 在 LIBERO-PRO 上使用 Codex 的示例命令：
@@ -144,7 +144,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
    - 历史代码单元与结果摘要：按执行顺序保留所有历史 Python 代码单元，以及每次 ``robo.*`` 工具调用的结构化返回结果（不含图像）。历史记录不重复写入环境状态，也不附带原始 ``stdout``/``stderr`` 日志。
    - ``CURRENT_CONTEXT``\ ：最新环境观测、当前 Python 命名空间版本号（``namespace_epoch``）、执行限制、剩余代码单元额度，以及未指定 ``--no-images`` 时的当前观测图像。
 
-   提示词大小按 ``UTF-8 字节数 // 3`` 加每张附带图像 ``1200`` token 估算。当重建后的提示词超出 ``--context-window``\ （默认值见上方《无状态模式默认参数覆盖》）时，系统会先压缩再丢弃较早条目；若仍超限，则以 ``token_window_exceeded`` 报错终止。
+   提示词大小按 ``UTF-8 字节数 // 3`` 加每张附带图像 ``1200`` token 估算。当重建后的提示词超出 ``--context-window``\ （默认值见上方《无状态模式默认参数覆盖》）时，系统会先压缩再丢弃较早条目；若仍超限，则以 ``token_window_exceeded``\ （预算耗尽）终止。
 
 .. dropdown:: 无状态模式产物（\ ``stateless/``\ ）
 
@@ -152,8 +152,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 
    - ``stateless/system_prompt.txt``\ ：适配后的无状态系统提示词。
    - ``stateless/input-images/``\ ：每轮输入观测图像（``turn_NNNN_II_<label>.<ext>``）。
-   - ``stateless/submissions/turn_NNNN.{py,json}``\ ：每轮提交的 Python 源码、参数与受理记录。
-   - ``stateless/turn_NNNN.json``\ ：每轮渲染提示词、提交尝试、执行摘要，以及单轮 token 消耗。
+   - ``stateless/turn_NNNN.json``\ ：每轮渲染提示词、提交的代码、提交尝试与执行耗时。
    - ``stateless/report.json``\ ：最终运行报告，包含终止原因与累计用量统计。
 
 .. _pyrua-no-am:
@@ -193,9 +192,9 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 - **Python 沙箱启动失败。** 查看 ``code_policy/worker.stderr.log`` 中的报错，并在 RPent 主机上执行 ``nono --version``\ ，确认 ``nono`` 已正确安装且在 ``PATH`` 中。
 - **代码执行超时或调用次数超限。** 查看对应的 ``code_policy/cell_*.json``\ （无状态模式还可查看 ``stateless/turn_*.json``）。``code`` 模式下每个 Python 代码单元默认限时 120 秒、最多调用 100 次机器人工具，``stateless`` 模式下默认限时 600 秒、最多调用 32 次机器人工具（均包含工具调用耗时），可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
 - **Codex 无状态模式因宿主机 MCP 配置拒绝启动。** 无状态 Codex 会拦截宿主机或项目 ``config.toml`` 中声明的 ``[mcp_servers.rpent]`` 以及任何未关闭的额外 ``mcp_servers``\ 。请删除或禁用冲突项，或使用独立 ``CODEX_HOME`` 隔离用户级配置（注意项目 ``.codex/config.toml`` 与 ``/etc/codex/*.toml`` 仍会被检查，见 :ref:`planner-codex-isolation`\ ）。
-- **无状态运行因超出上下文窗口终止**\ （``token_window_exceeded``）。即使压缩并丢弃较早历史条目，重建后的提示词仍超出 token 预算（估算与默认窗口规则见 :ref:`pyrua-stateless` 中的《提示词结构与上下文预算》）。若模型支持更大上下文，可调高 ``--context-window``\ ，或传入 ``--no-images`` 减少每轮图像 token 占用。
-- **无状态运行未返回代码或多余工具调用被拒**\ （``model_output`` / ``model_returned_without_code``）。无状态模式每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。多次发出非法工具调用会以 ``model_returned_without_code`` 终止，连续纯文本无代码回复则会以 ``model_output`` 终止。
-- **API endpoint 在无状态模式下拒绝强制工具选择。** 无状态 ``api`` 模式默认强制选择 ``python`` 工具。如果所使用的 endpoint 不支持强制工具选择并导致请求报错，请传入 ``--model-settings '{"tool_choice": "auto"}'``\ （见 :ref:`planner-api-model-settings`\ ）。
+- **无状态运行触及上下文窗口预算**\ （``token_window_exceeded``）。即使压缩并丢弃较早历史条目，重建后的提示词仍超出 token 预算（估算与默认窗口规则见 :ref:`pyrua-stateless` 中的《提示词结构与上下文预算》）。若模型支持更大上下文，可调高 ``--context-window``\ ，或传入 ``--no-images`` 减少每轮图像 token 占用。
+- **无状态运行未返回代码或多余工具调用被拒**\ （``no_code_budget`` / ``model_returned_without_code``）。无状态模式每轮最多接受一次 ``python(code=...)`` 调用，同轮多余调用会被拒绝。非法工具提交重试耗尽会以 ``model_returned_without_code``\ （错误）终止，连续纯文本无代码回复重试耗尽则会以 ``no_code_budget``\ （预算耗尽）终止。
+- **API endpoint 在无状态模式下拒绝强制工具选择。** 无状态 ``api`` 模式默认启用强制工具选择（强制选择 ``python``\ ，或注册了操作员工具时设为 ``"required"``）。当 Anthropic 开启思考模式，或模型配置已标明不支持强制工具选择时，RPent 会自动回退到 ``"auto"``\ ；仅对未自动识别且拒绝强制工具选择的自定义 endpoint，需手动传入 ``--model-settings '{"tool_choice": "auto"}'``\ （见 :ref:`planner-api-model-settings`\ ）。
 
 代码执行超时、进程崩溃或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。
 

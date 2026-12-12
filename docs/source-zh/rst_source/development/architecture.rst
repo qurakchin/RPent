@@ -36,9 +36,9 @@ RPent 将任务规划、工具执行和环境运行分开：规划器选择工�
    * - 组件
      - 职责
    * - Planner
-     - 选择工具、维护模型交互并返回 ``PlannerResult``。``api`` 使用 Pydantic AI 原生循环，默认通过 Harness 分级上下文压缩管理历史；在 ``--policy-mode stateless`` 下，通过 ``StatelessCompaction``\ （Pydantic AI capability）按轮重建历史提示词。``claude_code`` 和 ``codex`` 使用各自的 SDK，其中 ``codex`` 在 ``--policy-mode stateless`` 下通过 Submit-then-Execute（临时线程提交、宿主机执行）模式的 ``codex_driver.py`` 运行。``gemini_cli`` 和 ``opencode`` 复用 ``rpent/planner/utils/acp.py`` 中的 ACP 驱动；LIBERO Flash 执行保存的计划。
+     - 选择工具、维护模型交互并返回 ``PlannerResult``。``api`` 使用 Pydantic AI 原生循环，默认通过 Harness 分级上下文压缩管理历史；``claude_code`` 和 ``codex`` 使用各自的 SDK；``gemini_cli`` 和 ``opencode`` 复用 ``rpent/planner/utils/acp.py`` 中的 ACP 驱动；LIBERO Flash 执行保存的计划。在 ``--policy-mode stateless`` 下，``api`` 与 ``codex`` 统一运行在 ``rpent/planner/stateless/loop.py`` 的 ``StatelessCodeLoop`` 上，通过轻量异步后端（``backends/api.py`` 与 ``backends/codex.py``）提交单单元代码并由宿主机统一执行。
    * - Code policy
-     - 位于 ``rpent/code_policy/``，提供策略模式判定（``POLICY_MODES``、``is_code_policy()``）与沙箱 Python 代码单元运行时（``CodeSession``、``CodePolicyTools``）。无状态规划器共享组件（``history``、``observation``、``policy_tools``、``retry``、``artifacts``）位于 ``rpent/planner/stateless/``。
+     - 位于 ``rpent/code_policy/``，提供策略模式判定（``POLICY_MODES``、``is_code_policy()``）与沙箱 Python 代码单元运行时（``CodeSession``、``CodePolicyTools``）。无状态规划器共享组件（``contracts``、``history``、``observation``、``policy_tools``、``retry``、``artifacts``）位于 ``rpent/planner/stateless/``。
    * - Toolkit
      - 定义工具参数、分发调用、保存状态，并将工具返回值转换为供规划器读取的 ``ToolResult``。
    * - Environment service
@@ -72,8 +72,8 @@ RPent 将任务规划、工具执行和环境运行分开：规划器选择工�
        models/       # 模型契约、client、facade、后端注册、平台助手
      cli/            # CLI、Dashboard 启动器、记忆与安装命令
      planner/        # 模型后端、请求参数覆盖与 Planner 基类
-       stateless/    # 无状态 PyRUA：StatelessCompaction（按轮重建提示词）、codex_driver.py（Submit-then-Execute：临时线程提交、宿主机执行），
-                     # 以及共享的 history、observation、policy_tools、retry 与 artifacts 模块
+       stateless/    # 无状态 PyRUA：统一 StatelessCodeLoop 与异步后端（api/codex），
+                     # 以及共享的 contracts、history、observation、policy_tools、retry 与 artifacts 模块
      prompt/         # 共享提示词拼装
      session/        # Session 与任务生命周期
      dashboard/      # Web UI 与事件投递

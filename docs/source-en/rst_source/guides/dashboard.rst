@@ -60,7 +60,11 @@ conversation history. Use ``/exit`` to close it. For example:
 
 With ``--policy-mode stateless``, ``--tui`` only supports running the initial
 task and interrupting it; in-run follow-up messages and post-run multi-turn
-follow-ups are not supported (see :ref:`pyrua-stateless`).
+follow-ups are not supported (see :ref:`pyrua-stateless`). Unlike stateful
+``api`` runs, stateless ``api`` under ``--tui`` uses the interactive prompt
+reader prefilled with the initial task instruction—press Enter to submit, and
+use ``/interrupt`` or ``/quit`` to cancel—without accepting follow-up
+instructions.
 
 Configure credentials as described in :doc:`configure_planner`.
 ``--tui`` and ``--dashboard`` cannot be used together.

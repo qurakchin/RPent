@@ -29,7 +29,6 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 from rpent.planner.model_settings import (
     ModelRequestOverrides,
-    apply_model_request_overrides,
     build_model_settings,
     parse_model_settings,
     should_omit_reasoning_effort,
@@ -254,40 +253,6 @@ def test_should_omit_reasoning_effort_and_validate_reasoning_overrides() -> None
             "high",
             ModelRequestOverrides(extra_body={"reasoning_effort": "low"}),
         )
-
-
-def test_apply_model_request_overrides_merges_without_mutation() -> None:
-    base = {
-        "max_tokens": 4096,
-        "parallel_tool_calls": True,
-        "extra_body": {"existing": 1, "shared": "old"},
-    }
-
-    unchanged = apply_model_request_overrides(base, None)
-    assert unchanged == base
-    assert unchanged is not base
-
-    overrides = ModelRequestOverrides(
-        parallel_tool_calls=False,
-        temperature=0.4,
-        top_p=0.9,
-        presence_penalty=0.2,
-        seed=99,
-        extra_body={"shared": "new", "added": True},
-    )
-    merged = apply_model_request_overrides(base, overrides)
-    assert merged == {
-        "max_tokens": 4096,
-        "parallel_tool_calls": False,
-        "temperature": 0.4,
-        "top_p": 0.9,
-        "presence_penalty": 0.2,
-        "seed": 99,
-        "extra_body": {"existing": 1, "shared": "new", "added": True},
-    }
-    # Original base dict was not mutated.
-    assert base["extra_body"] == {"existing": 1, "shared": "old"}
-    assert base["parallel_tool_calls"] is True
 
 
 def test_build_model_settings_for_generic_anthropic_and_openai_models() -> None:
