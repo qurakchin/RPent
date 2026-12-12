@@ -81,68 +81,46 @@ def estimate_tokens(text: str, *, image_count: int = 0) -> int:
     return len(text.encode("utf-8")) // 3 + max(0, image_count) * _TOKENS_PER_IMAGE
 
 
-def _sanitize_json_value(value: Any) -> Any:
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(key): _sanitize_json_value(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_sanitize_json_value(item) for item in value]
-    if isinstance(value, tuple):
-        return [_sanitize_json_value(item) for item in value]
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return f"<bytes len={len(value)}>"
-    if hasattr(value, "shape") and hasattr(value, "dtype"):
-        size = _array_size(value)
-        if size is None or size > _MAX_INLINE_ARRAY_SIZE:
-            return _format_array_placeholder(value)
-        tolist = getattr(value, "tolist", None)
-        if callable(tolist):
-            try:
-                return _sanitize_json_value(tolist())
-            except Exception:
-                return _format_array_placeholder(value)
-        return _format_array_placeholder(value)
-    try:
-        return deepcopy(value)
-    except Exception:
-        return str(value)
-
-
 _MAX_INLINE_ARRAY_SIZE = 64
 
 
 def _array_size(value: Any) -> int | None:
-    shape = getattr(value, "shape", None)
-    if not isinstance(shape, tuple):
+    size = getattr(value, "size", None)
+    if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+        return size
+    try:
+        shape = tuple(value.shape)
+    except TypeError:
         return None
     total = 1
     for dim in shape:
-        if not isinstance(dim, int) or dim < 0:
+        if not isinstance(dim, int) or isinstance(dim, bool) or dim < 0:
             return None
         total *= dim
     return total
 
 
 def _format_array_placeholder(value: Any) -> str:
-    shape = getattr(value, "shape", "?")
+    try:
+        shape: Any = tuple(value.shape)
+    except TypeError:
+        shape = getattr(value, "shape", "?")
     dtype = getattr(value, "dtype", "?")
     return f"<ndarray shape={shape} dtype={dtype}>"
 
 
-def _strip_bulky_fields(value: Any) -> Any:
+def sanitize_json_value(value: Any, *, strip_keys: frozenset[str] = frozenset()) -> Any:
+    """Recursively sanitize a value for strict JSON serialization."""
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, Mapping):
         return {
-            str(key): _strip_bulky_fields(item)
+            str(key): sanitize_json_value(item, strip_keys=strip_keys)
             for key, item in value.items()
-            if str(key) not in _BULKY_RESULT_KEYS
+            if str(key) not in strip_keys
         }
-    if isinstance(value, list):
-        return [_strip_bulky_fields(item) for item in value]
-    if isinstance(value, tuple):
-        return [_strip_bulky_fields(item) for item in value]
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json_value(item, strip_keys=strip_keys) for item in value]
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<bytes len={len(value)}>"
     if hasattr(value, "shape") and hasattr(value, "dtype"):
@@ -152,7 +130,7 @@ def _strip_bulky_fields(value: Any) -> Any:
         tolist = getattr(value, "tolist", None)
         if callable(tolist):
             try:
-                return _strip_bulky_fields(tolist())
+                return sanitize_json_value(tolist(), strip_keys=strip_keys)
             except Exception:
                 return _format_array_placeholder(value)
         return _format_array_placeholder(value)
@@ -160,6 +138,14 @@ def _strip_bulky_fields(value: Any) -> Any:
         return deepcopy(value)
     except Exception:
         return str(value)
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    return sanitize_json_value(value)
+
+
+def _strip_bulky_fields(value: Any) -> Any:
+    return sanitize_json_value(value, strip_keys=_BULKY_RESULT_KEYS)
 
 
 def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:

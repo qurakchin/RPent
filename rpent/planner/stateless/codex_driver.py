@@ -1324,8 +1324,23 @@ def _attach_interaction_stop_event(
     async def _watch_event(ev: asyncio.Event | threading.Event) -> None:
         try:
             if isinstance(ev, asyncio.Event):
-                await ev.wait()
-                _fire_cancel()
+                ev_task = asyncio.create_task(ev.wait())
+                merged_task = asyncio.create_task(merged.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        (ev_task, merged_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if ev_task in done and ev.is_set():
+                        _fire_cancel()
+                finally:
+                    for task in (ev_task, merged_task):
+                        if not task.done():
+                            task.cancel()
             else:
                 while not merged.is_set():
                     if ev.is_set():
@@ -3129,75 +3144,77 @@ async def run_stateless_codex(
         if merged_stop_event is not None:
             merged_stop_event.set()
         try:
-            watcher_grace_s = max(_STREAM_CLEANUP_GRACE_S, 0.35)
-            for watcher in watcher_tasks:
-                with contextlib.suppress(Exception):
-                    if not watcher.done():
-                        try:
-                            await _shielded_cleanup(
-                                asyncio.wait_for(
-                                    asyncio.shield(watcher),
-                                    timeout=watcher_grace_s,
-                                )
-                            )
-                        except (asyncio.TimeoutError, TimeoutError):
-                            await _shielded_cleanup(
-                                _cancel_and_reap(watcher, _STREAM_CLEANUP_GRACE_S)
-                            )
+            if policy_tools is not None:
+                policy_cancel_ok = bool(
+                    await _shielded_cleanup(_cancel_policy_tools(policy_tools))
+                )
+                if not policy_cancel_ok:
+                    cleanup_incomplete = True
+                    execution_uncertain = True
+        except Exception as exc:
+            logger.warning("Cleanup _cancel_policy_tools failed: %s", exc)
+            policy_cancel_ok = False
+            cleanup_incomplete = True
+            execution_uncertain = True
         finally:
             try:
-                if policy_tools is not None:
-                    policy_cancel_ok = bool(
-                        await _shielded_cleanup(_cancel_policy_tools(policy_tools))
-                    )
-                    if not policy_cancel_ok:
-                        cleanup_incomplete = True
-                        execution_uncertain = True
+                await _shielded_cleanup(_reset_runtime(fail_closed_reset=False))
             except Exception as exc:
-                logger.warning("Cleanup _cancel_policy_tools failed: %s", exc)
-                policy_cancel_ok = False
+                logger.warning("Cleanup _reset_runtime failed: %s", exc)
                 cleanup_incomplete = True
-                execution_uncertain = True
             finally:
-                try:
-                    await _shielded_cleanup(_reset_runtime(fail_closed_reset=False))
-                except Exception as exc:
-                    logger.warning("Cleanup _reset_runtime failed: %s", exc)
-                    cleanup_incomplete = True
-                finally:
-                    if policy_tools is not None:
-                        if getattr(policy_tools, "execution_uncertain", False) is True:
-                            execution_uncertain = True
-                        if cell_callback_set:
-                            with contextlib.suppress(Exception):
-                                policy_tools.set_cell_callback(None)
-                        if cell_worker_unreaped or not policy_cancel_ok:
-                            mark_unreaped = getattr(
-                                policy_tools, "mark_worker_unreaped", None
-                            )
-                            if callable(mark_unreaped):
-                                with contextlib.suppress(Exception):
-                                    mark_unreaped()
-                        if owns_policy_tools:
-                            with contextlib.suppress(Exception):
-                                policy_tools.close()
-                    if temp_dir is not None:
+                if policy_tools is not None:
+                    if getattr(policy_tools, "execution_uncertain", False) is True:
+                        execution_uncertain = True
+                    if cell_callback_set:
                         with contextlib.suppress(Exception):
-                            temp_dir.cleanup()
-                    if dashboard_interaction is not None:
-                        if interrupt_claimed:
-                            complete_interrupt = getattr(
-                                dashboard_interaction, "complete_interrupt", None
-                            )
-                            if callable(complete_interrupt):
-                                with contextlib.suppress(Exception):
-                                    complete_interrupt()
-                        seal_interaction = getattr(
-                            dashboard_interaction, "seal_interaction", None
+                            policy_tools.set_cell_callback(None)
+                    if cell_worker_unreaped or not policy_cancel_ok:
+                        mark_unreaped = getattr(
+                            policy_tools, "mark_worker_unreaped", None
                         )
-                        if callable(seal_interaction):
+                        if callable(mark_unreaped):
                             with contextlib.suppress(Exception):
-                                seal_interaction()
+                                mark_unreaped()
+                    if owns_policy_tools:
+                        with contextlib.suppress(Exception):
+                            policy_tools.close()
+                if temp_dir is not None:
+                    with contextlib.suppress(Exception):
+                        temp_dir.cleanup()
+                if dashboard_interaction is not None:
+                    if interrupt_claimed:
+                        complete_interrupt = getattr(
+                            dashboard_interaction, "complete_interrupt", None
+                        )
+                        if callable(complete_interrupt):
+                            with contextlib.suppress(Exception):
+                                complete_interrupt()
+                    seal_interaction = getattr(
+                        dashboard_interaction, "seal_interaction", None
+                    )
+                    if callable(seal_interaction):
+                        with contextlib.suppress(Exception):
+                            seal_interaction()
+                try:
+                    watcher_grace_s = max(_STREAM_CLEANUP_GRACE_S, 0.35)
+                    for watcher in watcher_tasks:
+                        with contextlib.suppress(Exception):
+                            if not watcher.done():
+                                try:
+                                    await _shielded_cleanup(
+                                        asyncio.wait_for(
+                                            asyncio.shield(watcher),
+                                            timeout=watcher_grace_s,
+                                        )
+                                    )
+                                except (asyncio.TimeoutError, TimeoutError):
+                                    await _shielded_cleanup(
+                                        _cancel_and_reap(
+                                            watcher, _STREAM_CLEANUP_GRACE_S
+                                        )
+                                    )
+                finally:
                     if (
                         finalize_trace
                         and trace_root is not None

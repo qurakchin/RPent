@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import random
 import re
 import threading
@@ -329,6 +330,16 @@ class WallBudgetExhaustedError(TimeoutError):
         )
 
 
+def _validate_backoff_value(value: Any, name: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{name} values must be finite and non-negative")
+
+
 @dataclass(frozen=True)
 class RetryBudget:
     """Run-level wall/turn timeout, backoff, and cancellation inputs."""
@@ -343,6 +354,14 @@ class RetryBudget:
     backoffs_s: tuple[float, ...] = DEFAULT_RETRY_BACKOFFS_S
     jitter: bool = True
     stop_event: asyncio.Event | threading.Event | None = None
+
+    def __post_init__(self) -> None:
+        for val in self.backoffs_s:
+            _validate_backoff_value(val, "backoffs_s")
+        for val in self.capacity_backoffs_s:
+            _validate_backoff_value(val, "capacity_backoffs_s")
+        if self.capacity_backoff_s is not None:
+            _validate_backoff_value(self.capacity_backoff_s, "capacity_backoff_s")
 
     @property
     def min_attempt_budget_s(self) -> float:
@@ -529,6 +548,22 @@ async def run_with_transient_retries(
             raise
         except Exception as exc:
             elapsed_s = round(time.monotonic() - started, 4)
+            if (
+                isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+                and budget.is_stopped()
+            ):
+                if stats is not None:
+                    stats.attempts.append(
+                        {
+                            "turn": turn,
+                            "attempt": attempt,
+                            "status": "cancelled",
+                            "retryable": False,
+                            "error": "cancelled",
+                            "elapsed_s": elapsed_s,
+                        }
+                    )
+                raise asyncio.CancelledError from None
             capacity_err = (
                 is_capacity_error(exc) if is_capacity_error is not None else False
             )

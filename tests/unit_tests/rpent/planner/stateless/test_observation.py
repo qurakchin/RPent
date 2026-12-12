@@ -716,3 +716,43 @@ def test_early_return_fallback_preserves_execution_uncertain() -> None:
     ).collect()
     assert snap_empty_state.state is None
     assert snap_empty_state.execution_uncertain is True
+
+
+def test_observation_collector_sanitizes_non_finite_and_uncloneable_values() -> None:
+    """R16-05: ObservationCollector handles NaN/Inf, non-deepcopyable objects, and strict JSON."""
+
+    class _NoCopy:
+        def __deepcopy__(self, memo: Any) -> Any:
+            raise TypeError("cannot deepcopy _NoCopy")
+
+        def __str__(self) -> str:
+            return "<uncloneable-obj>"
+
+    class _ImageKeyObj:
+        def __str__(self) -> str:
+            return "image"
+
+    payload: dict[Any, Any] = {
+        "nan_val": float("nan"),
+        "inf_val": float("inf"),
+        "ninf_val": float("-inf"),
+        "opaque": _NoCopy(),
+        _ImageKeyObj(): "should-be-stripped",
+        "ok": True,
+    }
+    policy = _HostPolicyStub(
+        state=None,
+        has_observe=True,
+        observe_result=ToolResult(data=payload),
+    )
+    snap = ObservationCollector(policy, no_images=True).collect()  # type: ignore[arg-type]
+    assert snap.state is not None
+    assert snap.state["nan_val"] == "nan"
+    assert snap.state["inf_val"] == "inf"
+    assert snap.state["ninf_val"] == "-inf"
+    assert snap.state["opaque"] == "<uncloneable-obj>"
+    assert "image" not in snap.state
+    assert snap.state["ok"] is True
+    # Strict JSON: allow_nan=False produced valid JSON with stringified non-finite floats.
+    parsed = json.loads(snap.text)
+    assert parsed == snap.state

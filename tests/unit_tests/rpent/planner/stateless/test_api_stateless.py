@@ -5091,3 +5091,101 @@ def test_api_agent_loop_rejects_non_finite_or_bool_retry_backoffs() -> None:
                 stateless=True,
                 retry_backoffs_s=bad,  # type: ignore[arg-type]
             )
+
+
+def test_stateless_timeout_model_request_timeout_while_stopped_raises_cancelled() -> (
+    None
+):
+    """R16-01: _StatelessTimeoutModel.request() converts timeout to CancelledError when stopped."""
+    from pydantic_ai.models import ModelRequestParameters
+
+    from rpent.planner.api_loop import _StatelessTimeoutModel
+
+    async def _run() -> None:
+        stop_event = asyncio.Event()
+        budget = RetryBudget(
+            turn_timeout_s=0.05,
+            wall_timeout_s=None,
+            max_retries=0,
+            backoffs_s=(0.0,),
+            jitter=False,
+            stop_event=stop_event,
+        )
+
+        async def _slow_model(messages: list[Any], info: AgentInfo) -> ModelResponse:
+            del messages, info
+            stop_event.set()
+            await asyncio.sleep(0.5)
+            raise AssertionError("should have timed out")
+
+        wrapped = _StatelessTimeoutModel(
+            FunctionModel(_slow_model),
+            budget=budget,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await wrapped.request([], None, ModelRequestParameters())
+
+    asyncio.run(_run())
+
+
+def test_stateless_compaction_wrap_model_request_handles_run_cancelled_and_repair_deadline(
+    tmp_path: Path,
+) -> None:
+    """R16-10 & R16-12: wrap_model_request records RunCancelled as cancelled, enforces repair deadline, and compaction drops _last_snapshot."""
+    import time as time_mod
+
+    from pydantic_ai import RunCancelled
+
+    from rpent.planner.stateless.artifacts import StatelessArtifacts
+    from rpent.planner.stateless.retry import RetryStats
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    budget = RetryBudget(
+        turn_timeout_s=10.0,
+        wall_timeout_s=None,
+        max_retries=2,
+        backoffs_s=(5.0,),
+        jitter=False,
+    )
+    stats = RetryStats()
+    cap = StatelessCompaction(
+        policy_tools=policy_tools,
+        observation_collector=ObservationCollector(policy_tools, no_images=True),
+        artifacts=StatelessArtifacts(tmp_path),
+        max_turns=3,
+        task_prompt=TASK_PROMPT,
+        retry_budget=budget,
+        retry_stats=stats,
+    )
+    assert not hasattr(cap, "_last_snapshot")
+    assert not hasattr(cap, "_last_observation_summary")
+
+    async def _run() -> None:
+        async def _raise_cancel(_req: Any) -> Any:
+            raise RunCancelled("stopped")
+
+        with pytest.raises(RunCancelled):
+            await cap.wrap_model_request(
+                None,  # type: ignore[arg-type]
+                request_context=None,  # type: ignore[arg-type]
+                handler=_raise_cancel,
+            )
+        assert stats.attempts[-1]["status"] == "cancelled"
+
+        # During repair, wrap_model_request enforces _turn_deadline so a 5s backoff fails fast.
+        cap._in_repair = True
+        cap._turn_deadline = time_mod.monotonic() + 0.1
+
+        async def _raise_transient(_req: Any) -> Any:
+            raise ConnectionResetError("transient drop")
+
+        started = time_mod.monotonic()
+        with pytest.raises(ConnectionResetError):
+            await cap.wrap_model_request(
+                None,  # type: ignore[arg-type]
+                request_context=None,  # type: ignore[arg-type]
+                handler=_raise_transient,
+            )
+        assert (time_mod.monotonic() - started) < 0.5
+
+    asyncio.run(_run())

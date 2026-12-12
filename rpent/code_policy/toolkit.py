@@ -185,7 +185,8 @@ class CodePolicyTools(Toolkit):
         """
         self._before_python_cell(code)
         self._calls = 0
-        self._cell_calls = []
+        with self._scheduler.condition:
+            self._cell_calls = []
         self._images = []
         self._last_result = None
         self._finish_result = None
@@ -293,9 +294,15 @@ class CodePolicyTools(Toolkit):
             raise
         finally:
             entry["elapsed_s"] = time.perf_counter() - started
-            self._cell_calls.append(entry)
+            with self._scheduler.condition:
+                self._cell_calls.append(entry)
             with (self._output_dir / "calls.jsonl").open("a", encoding="utf-8") as file:
                 file.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+
+    def _snapshot_cell_calls(self) -> list[dict[str, Any]]:
+        """Return a thread-safe shallow snapshot of calls recorded for the active cell."""
+        with self._scheduler.condition:
+            return list(self._cell_calls)
 
     def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         parent = current_tool_call.get()

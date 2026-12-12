@@ -865,10 +865,15 @@ class _StatelessTimeoutModel(WrapperModel):
             settings["timeout"] = attempt_timeout_s
         self.requests += 1
         if attempt_timeout_s is not None:
-            response = await asyncio.wait_for(
-                self.wrapped.request(messages, settings, model_request_parameters),
-                timeout=attempt_timeout_s,
-            )
+            try:
+                response = await asyncio.wait_for(
+                    self.wrapped.request(messages, settings, model_request_parameters),
+                    timeout=attempt_timeout_s,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                if self._budget.is_stopped():
+                    raise asyncio.CancelledError from None
+                raise
         else:
             response = await self.wrapped.request(
                 messages, settings, model_request_parameters

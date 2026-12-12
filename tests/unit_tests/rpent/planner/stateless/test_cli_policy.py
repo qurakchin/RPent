@@ -1279,3 +1279,44 @@ def test_collect_explicit_cli_args_skips_option_values_and_supports_abbreviation
     assert "codex_sandbox" in explicit
     assert "code_timeout_s" in explicit
     assert "no_images" not in explicit
+
+
+def test_scoped_output_dir_isolates_threads_without_mutating_global(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R16-04: scoped_output_dir overrides get_output_dir per thread without touching _output_dir."""
+    import threading
+
+    from rpent.utils import logging as rpent_logging
+
+    base_dir = tmp_path / "base"
+    scoped_dir = tmp_path / "scoped"
+    base_dir.mkdir()
+    scoped_dir.mkdir()
+    monkeypatch.setattr(rpent_logging, "_output_dir", base_dir)
+
+    entered = threading.Event()
+    release = threading.Event()
+    observed_in_scoped: list[Path] = []
+    observed_in_other: list[Path] = []
+
+    def _scoped_worker() -> None:
+        with rpent_logging.scoped_output_dir(scoped_dir):
+            observed_in_scoped.append(rpent_logging.get_output_dir())
+            entered.set()
+            release.wait(timeout=5.0)
+
+    worker = threading.Thread(target=_scoped_worker, daemon=True)
+    worker.start()
+    assert entered.wait(timeout=5.0)
+    try:
+        # Global _output_dir and other threads are unaffected by the scoped override.
+        assert rpent_logging._output_dir == base_dir
+        observed_in_other.append(rpent_logging.get_output_dir())
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert observed_in_scoped == [scoped_dir]
+    assert observed_in_other == [base_dir]
+    assert rpent_logging.get_output_dir() == base_dir

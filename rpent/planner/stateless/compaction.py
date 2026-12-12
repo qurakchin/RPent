@@ -316,8 +316,6 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._tool_execute_handled_retry = False
         self._repair_exhausted_msg: str | None = None
         self._pending_instruction: str | None = None
-        self._last_snapshot: ObservationSnapshot | None = None
-        self._last_observation_summary = ""
         self._prepared_turn_messages: list[ModelMessage] | None = None
         self._turn_base_messages: list[ModelMessage] | None = None
         self._turn_request_text = ""
@@ -818,8 +816,6 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._turn_submission_attempts = []
         self._policy_tools.begin_turn(self._turn)
         snapshot = await asyncio.to_thread(self._observation_collector.collect)
-        self._last_snapshot = snapshot
-        self._last_observation_summary = snapshot.summary
         saved_imgs = self._artifacts.save_input_images(self._turn, snapshot.images)
         self._turn_image_paths = [str(path) for path in saved_imgs]
 
@@ -868,6 +864,8 @@ class StatelessCompaction(AbstractCapability[Any]):
             can_retry=self._can_retry_request,
             is_capacity_error=_is_capacity_error,
             has_executed_cells=lambda: len(self._history.records) > 0,
+            max_backoff_deadline_s=self._turn_deadline if self._in_repair else None,
+            cancel_exceptions=(RunCancelled,),
         )
 
     async def wrap_tool_execute(
@@ -1225,8 +1223,6 @@ class StatelessCompaction(AbstractCapability[Any]):
                         error=f"{type(exc).__name__}: {exc}",
                     )
                 raise
-            self._last_snapshot = snapshot
-            self._last_observation_summary = snapshot.summary
             if getattr(snapshot, "cancelled", False):
                 cancel_detail = (
                     getattr(snapshot, "error", None) or "observation cancelled"

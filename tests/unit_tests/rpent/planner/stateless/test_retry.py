@@ -1007,3 +1007,48 @@ def test_run_with_transient_retries_cancel_exceptions_records_cancelled() -> Non
         assert stats.attempts[0]["retryable"] is False
 
     asyncio.run(_run())
+
+
+def test_run_with_transient_retries_timeout_while_stopped_raises_cancelled() -> None:
+    """R16-01: TimeoutError racing with stop_event converts to CancelledError with status='cancelled'."""
+
+    async def _run() -> None:
+        stop_event = asyncio.Event()
+        budget = RetryBudget(
+            turn_timeout_s=0.05,
+            wall_timeout_s=None,
+            max_retries=2,
+            backoffs_s=(0.0,),
+            jitter=False,
+            stop_event=stop_event,
+        )
+        stats = RetryStats()
+
+        async def _timeout_and_stop(_timeout: float | None) -> str:
+            stop_event.set()
+            raise asyncio.TimeoutError("same-tick timeout")
+
+        with pytest.raises(asyncio.CancelledError):
+            await run_with_transient_retries(
+                _timeout_and_stop,
+                budget=budget,
+                stats=stats,
+                turn=1,
+            )
+
+        assert len(stats.attempts) == 1
+        assert stats.attempts[0]["status"] == "cancelled"
+        assert stats.attempts[0]["retryable"] is False
+
+    asyncio.run(_run())
+
+
+def test_retry_budget_rejects_invalid_backoff_values() -> None:
+    """R16-09: RetryBudget validates backoffs_s, capacity_backoffs_s, and capacity_backoff_s."""
+    for bad in (float("nan"), float("inf"), float("-inf"), -0.1, True, False, "1.0"):
+        with pytest.raises(ValueError, match="backoffs_s"):
+            RetryBudget(backoffs_s=(bad,))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="capacity_backoffs_s"):
+            RetryBudget(capacity_backoffs_s=(bad,))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="capacity_backoff_s"):
+            RetryBudget(capacity_backoff_s=bad)  # type: ignore[arg-type]

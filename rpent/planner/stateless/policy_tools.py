@@ -268,7 +268,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
     ) -> None:
         raw_calls = result.get("calls")
         if raw_calls is None:
-            raw_calls = self._cell_calls
+            raw_calls = self._snapshot_cell_calls()
         calls = tuple(deepcopy(call) for call in raw_calls)
         with self._turn_lock:
             turn = self._turn
@@ -316,7 +316,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
         except Exception as exc:
             current_cell = self._session.cell
             epoch = self._session.namespace_epoch
-            calls = tuple(deepcopy(call) for call in self._cell_calls)
+            calls = tuple(deepcopy(call) for call in self._snapshot_cell_calls())
             record: CellRecord | None = None
             callback: Callable[[CellRecord], None] | None = None
             with self._turn_lock:

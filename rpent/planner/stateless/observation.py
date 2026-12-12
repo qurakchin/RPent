@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rpent.planner.stateless.history import sanitize_json_value
 from rpent.tools.base import ToolResult
 from rpent.tools.toolkit import Toolkit
 
@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _IMAGE_KEYS = frozenset({"image", "images"})
-_MAX_INLINE_ARRAY_SIZE = 64
 
 
 def infer_image_media_type(data: bytes, *, fallback_name: str | None = None) -> str:
@@ -96,55 +95,8 @@ class ObservationSnapshot:
         return self.step_index
 
 
-def _format_array_placeholder(value: Any) -> str:
-    try:
-        shape: Any = tuple(value.shape)
-    except TypeError:
-        shape = value.shape
-    return f"<ndarray shape={shape} dtype={value.dtype}>"
-
-
-def _array_size(value: Any) -> int | None:
-    size = getattr(value, "size", None)
-    if isinstance(size, int) and not isinstance(size, bool):
-        return size
-    try:
-        shape = tuple(value.shape)
-    except TypeError:
-        return None
-    total = 1
-    for dim in shape:
-        if not isinstance(dim, int) or isinstance(dim, bool) or dim < 0:
-            return None
-        total *= dim
-    return total
-
-
 def _strip_image_fields(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {
-            str(key): _strip_image_fields(item)
-            for key, item in value.items()
-            if key not in _IMAGE_KEYS
-        }
-    if isinstance(value, list):
-        return [_strip_image_fields(item) for item in value]
-    if isinstance(value, tuple):
-        return [_strip_image_fields(item) for item in value]
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return f"<bytes len={len(value)}>"
-    if hasattr(value, "shape") and hasattr(value, "dtype"):
-        size = _array_size(value)
-        if size is None or size > _MAX_INLINE_ARRAY_SIZE:
-            return _format_array_placeholder(value)
-        tolist = getattr(value, "tolist", None)
-        if callable(tolist):
-            try:
-                return _strip_image_fields(tolist())
-            except Exception:
-                return _format_array_placeholder(value)
-        return _format_array_placeholder(value)
-    return deepcopy(value)
+    return sanitize_json_value(value, strip_keys=_IMAGE_KEYS)
 
 
 def _format_camera_label(
@@ -441,6 +393,7 @@ class ObservationCollector:
                     obs_state,
                     ensure_ascii=False,
                     sort_keys=True,
+                    allow_nan=False,
                     default=str,
                 )
                 return ObservationSnapshot(
@@ -477,6 +430,7 @@ class ObservationCollector:
             obs_state,
             ensure_ascii=False,
             sort_keys=True,
+            allow_nan=False,
             default=str,
         )
 

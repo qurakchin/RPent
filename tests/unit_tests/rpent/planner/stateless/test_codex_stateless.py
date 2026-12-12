@@ -6556,3 +6556,89 @@ async def test_codex_stateless_interrupt_once_resets_flag_on_cancel_during_inter
 
     assert result.stop_reason == "cancelled"
     assert interrupt_calls >= 2
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_asyncio_event_and_dashboard_watchers_exit_promptly(
+    tmp_path: Path,
+) -> None:
+    """R16-02: asyncio.Event watcher exits immediately on stop and seal_interaction wakes dashboard watcher."""
+    import threading
+    import time as time_mod
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    wait_entered = threading.Event()
+    woken_by_seal = threading.Event()
+
+    class _SealWokenInteraction:
+        def __init__(self) -> None:
+            self._cond = threading.Condition()
+            self.interaction_version = 0
+            self.planner_activity = "running"
+
+        def wait_for_interaction_change(
+            self, version: int, timeout: float | None = None
+        ) -> int:
+            with self._cond:
+                wait_entered.set()
+                self._cond.wait_for(
+                    lambda: self.interaction_version != version,
+                    timeout=timeout,
+                )
+                if self.planner_activity == "ended":
+                    woken_by_seal.set()
+                return self.interaction_version
+
+        def seal_interaction(self) -> None:
+            with self._cond:
+                self.planner_activity = "ended"
+                self.interaction_version += 1
+                self._cond.notify_all()
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='done')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            for _ in range(50):
+                if wait_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    existing_stop = asyncio.Event()
+    budget = RetryBudget(
+        turn_timeout_s=5.0,
+        wall_timeout_s=None,
+        max_retries=1,
+        backoffs_s=(0.0,),
+        jitter=False,
+        stop_event=existing_stop,
+    )
+    started = time_mod.monotonic()
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        dashboard_interaction=_SealWokenInteraction(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=budget,
+    )
+    elapsed_s = time_mod.monotonic() - started
+    assert result.stop_reason == "finish"
+    assert woken_by_seal.is_set()
+    assert elapsed_s < 0.35

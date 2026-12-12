@@ -218,15 +218,14 @@ def planner_policy(
 
         policy_cls = CodePolicyTools
 
-    from rpent.utils import logging as rpent_logging
+    from rpent.utils.logging import scoped_output_dir
 
     # Toolkit.list_tools() substitutes {{output_dir}} via get_output_dir() when
     # CodePolicyTools.__init__ inspects the underlying robot toolkit. Scope
-    # _output_dir to the policy's output_dir so subdirectory runs stay aligned
-    # with code_policy_api_reference(..., variables={"output_dir": ...}).
-    prev_output_dir = getattr(rpent_logging, "_output_dir", None)
-    rpent_logging._output_dir = Path(output_dir)
-    try:
+    # get_output_dir() via ContextVar so subdirectory runs stay aligned with
+    # code_policy_api_reference(..., variables={"output_dir": ...}) without
+    # mutating process-global logging state.
+    with scoped_output_dir(output_dir):
         policy = policy_cls(
             toolkit,
             output_dir=output_dir,
@@ -234,8 +233,6 @@ def planner_policy(
             max_calls=args.code_max_calls,
             include_images=not args.no_images,
         )
-    finally:
-        rpent_logging._output_dir = prev_output_dir
     try:
         api_ref = code_policy_api_reference(
             policy.robot_tools(),

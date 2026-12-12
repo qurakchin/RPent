@@ -1398,3 +1398,38 @@ def test_stateless_policy_tools_close_unreaped_custom_session_without_timeout_kw
     policy.mark_worker_unreaped()
     policy.close()
     assert closed is True
+
+
+def test_stateless_policy_tools_snapshot_cell_calls_under_scheduler_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R16-03: _cell_calls concurrent append and snapshot reads are synchronized via _scheduler.condition."""
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        errors: list[BaseException] = []
+        stop = threading.Event()
+
+        def _writer() -> None:
+            try:
+                for i in range(50):
+                    with policy._scheduler.condition:
+                        policy._cell_calls.append(
+                            {"cell": 1, "call": i, "tool": "sense"}
+                        )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                stop.set()
+
+        writer = threading.Thread(target=_writer, daemon=True)
+        writer.start()
+        while not stop.is_set():
+            snap = policy._snapshot_cell_calls()
+            assert isinstance(snap, list)
+        writer.join(timeout=5.0)
+        assert not errors
+        assert len(policy._snapshot_cell_calls()) == 50
+    finally:
+        policy.close()
