@@ -51,7 +51,7 @@
      - 仅 ``api``：每次模型回复的 token 上限。
    * - ``--context-window``
      - ``—``
-     - 适用于 ``api``\ ，以及配 ``--policy-mode stateless`` 的 ``codex``：上下文窗口上限（整数 token 数）。非无状态模式下，``api`` 在占用达上限的 80% 时触发压缩，默认识别模型的上下文长度，无法获取时回退到 200K token。无状态模式把该窗口上限的 70% 当作每轮重新拼出的提示词的预算，token 数为粗略估算；不传该参数时，``api`` 沿用同一默认值，``codex`` 则每轮发送完整历史并打印一条告警。其他规划器会拒绝此参数。见 :ref:`planner-api`。
+     - 适用于 ``api``\ ，以及配 ``--policy-mode stateless`` 的 ``codex``：上下文窗口上限（整数 token 数）。非无状态模式下，``api`` 在占用达上限的 80% 时触发压缩，默认识别模型的上下文长度，无法获取时回退到 200K token。无状态模式把该窗口上限的 70% 当作每轮重新拼出的提示词的预算，token 数为粗略估算；不传该参数时，``api`` 沿用同一默认值，``codex`` 则每轮发送完整历史，每次运行只打印一条告警。其他规划器会拒绝此参数。见 :ref:`planner-api`。
    * - ``--reasoning-effort``
      - ``api``：``high``；``claude_code``、``codex``、``gemini_cli``、``opencode``：``none``
      - 在线规划器的推理强度：``none``、``low``、``medium``、``high`` 或 ``xhigh``，实际支持取决于后端和模型。在我们的 LIBERO Pro Long 评测中，关闭 reasoning 将平均运行时间从约 13.2 分钟缩短至 7.9 分钟（约 40%）。较高强度可能提升任务成功率，但也有可能增大任务完成时间。

@@ -82,11 +82,11 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 
 ``--policy-mode stateless`` 让 PyRUA 逐轮推进。每一轮，RPent 都会重新拼一份提示词，内容包括任务说明、此前各轮 Python 代码和顶层工具调用的执行记录，以及当前观测；规划器在这一轮里最多提交一段 Python 代码。轮与轮之间不保留对话本身。
 
-``--policy-mode stateless`` 只支持 ``api`` 和 ``codex`` 规划器，不能与 ``--explore``\ 、``--tui`` 或 ``--dashboard`` 同用。无状态运行的每次请求都从记录重建，没有承接 Dashboard 操作员消息的交互通道，因此 RPent 在解析参数时就拒绝 ``--dashboard``\ ，此时机器人服务尚未启动；无状态运行请从命令行启动。:ref:`沙箱 <pyrua-sandbox>`\ 、``--no-am``\ 、``--code-timeout-s`` 和 ``--code-max-calls`` 的用法与 ``code`` 模式一致；``--no-images`` 还会关闭每轮观测中附带的相机图像。无状态模式每轮都会附带当前相机图像，不提供按需读图工具。
+``--policy-mode stateless`` 只支持 ``api`` 和 ``codex`` 规划器，不能与 ``--explore``\ 、``--tui`` 或 ``--dashboard`` 同用。无状态运行的每次请求都从记录重建，没有承接 Dashboard 操作员消息的交互通道，因此 RPent 在解析参数时就拒绝 ``--dashboard``\ ，此时机器人服务尚未启动；无状态运行请从命令行启动。:ref:`沙箱 <pyrua-sandbox>`\ 、``--no-am``\ 、``--code-timeout-s`` 和 ``--code-max-calls`` 的用法与 ``code`` 模式一致；``--no-images`` 还会关闭每轮观测中附带的相机图像。无状态模式每轮都会附带当前相机图像，不提供按需读图工具；cell 内调用返回图像的机器人方法仍会执行，但规划器可能只保留其文本结果。
 
 Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下一轮依然可用。只有某段代码超时、被取消，或 Python worker 进程失败时，命名空间才会被重置；重置会记入规划器读到的执行历史，它由此可以判断之前的变量已经不存在。已经执行过的机器人动作不会回滚，继续操作前请先确认机器人当前状态。
 
-传入 ``--context-window`` 可把每轮重新拼出的提示词限制在 token 预算内：预算取该值的 70%，token 数为粗略估算；超出时 RPent 先压缩最早的历史记录，仍超出则逐条丢弃最早的记录，最新一条始终完整保留，因此最新一条过长时仍可能超出预算。不传该参数时，``api`` 使用模型的上下文长度（无法获取时回退到 200K token），``codex`` 则每轮都发送完整历史并打印一条告警。
+传入 ``--context-window`` 可把每轮重新拼出的提示词限制在 token 预算内：预算取该值的 70%，token 数为粗略估算；超出时 RPent 先压缩最早的历史记录，仍超出则逐条丢弃最早的记录，最新一条始终完整保留，因此最新一条过长时仍可能超出预算。不传该参数时，``api`` 使用模型的上下文长度（无法获取时回退到 200K token），``codex`` 则每轮都发送完整历史，每次运行只打印一条告警。
 
 如果规划器连续 4 轮只回复文字而不提交 Python 代码，运行随之结束，结束原因为 ``no_code_budget``\ 。
 
@@ -140,7 +140,7 @@ Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下�
 
 - **Python 沙箱启动失败。** 查看 ``code_policy/worker.stderr.log`` 中的报错，并在 RPent 主机上执行 ``nono --version``\ ，确认 ``nono`` 已正确安装且在 ``PATH`` 中。
 - **代码执行超时或调用次数超限。** 查看对应的 ``code_policy/cell_*.json``\ 。每段代码默认限时 120 秒（包含工具调用耗时），最多调用 100 次机器人工具，可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
-- **无状态运行提前结束。** 传入 ``--record-trajectory`` 时查看 ``trajectories/<task_id>/task.json`` 中的 ``stop_reason``\ ；在 LIBERO 上，同一个原因记在 ``result.json`` 的 ``termination_reason`` 中。``no_code_budget`` 表示规划器连续 4 轮只回复文字、没有提交 Python 代码。同一轮内的第二次 ``python`` 调用会被拒绝，请把这一轮的全部动作写进同一段代码。
+- **无状态运行提前结束。** 传入 ``--record-trajectory`` 时查看 ``trajectories/<task_id>/task.json`` 中的 ``task.stop_reason``\ ；在 LIBERO 上，同一个原因记在 ``result.json`` 的 ``termination_reason`` 中。``no_code_budget`` 表示规划器连续 4 轮只回复文字、没有提交 Python 代码。同一轮内的第二次 ``python`` 调用会被拒绝，请把这一轮的全部动作写进同一段代码。
 
 代码执行超时或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。
 

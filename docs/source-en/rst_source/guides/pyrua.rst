@@ -122,7 +122,8 @@ Start a stateless run from the CLI. The :ref:`sandbox <pyrua-sandbox>`,
 ``--no-am``, ``--code-timeout-s``, and ``--code-max-calls`` work as in ``code``
 mode. ``--no-images`` also omits the camera images that are otherwise attached
 to each turn's observation; stateless attaches the current camera images to
-every turn and exposes no on-demand image reader.
+every turn and exposes no on-demand image reader. A robot method that returns
+images still runs inside a cell, but the planner may keep only its text result.
 
 The Python namespace still persists across turns: variables, helper functions,
 and imports remain available in the next turn. Only a cell that times out, is
@@ -137,7 +138,7 @@ estimate. It compacts the oldest history entries first, drops them if the
 prompt is still over budget, and always keeps the latest entry in full, so a
 long latest entry can exceed the budget. Without this flag, ``api`` uses the
 model's context length, or 200K tokens when it is unavailable, and ``codex``
-sends the full history on every turn and logs a warning.
+sends the full history on every turn and logs a warning once per run.
 
 A planner that keeps replying without submitting a Python cell ends the run
 after four consecutive such turns, with the stop reason ``no_code_budget``.
@@ -225,7 +226,7 @@ Troubleshoot a Run
   The defaults are 120 seconds, including tool calls, and 100 robot calls
   per cell. Set ``--code-timeout-s`` or ``--code-max-calls`` to adjust them.
 - **A stateless run ends without finishing.** With ``--record-trajectory``, read
-  ``stop_reason`` in ``trajectories/<task_id>/task.json``; on LIBERO the same
+  ``task.stop_reason`` in ``trajectories/<task_id>/task.json``; on LIBERO the same
   reason is ``termination_reason`` in ``result.json``. ``no_code_budget`` means
   the planner kept replying without submitting a Python cell. A second
   ``python`` call within one turn is rejected, so put the whole turn's actions

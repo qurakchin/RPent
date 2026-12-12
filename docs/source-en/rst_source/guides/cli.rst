@@ -51,7 +51,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``api`` only: token limit per model response.
    * - ``--context-window``
      - ``—``
-     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. Outside stateless mode, ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable. Stateless uses 70% of it as a roughly estimated budget for each turn's rebuilt prompt, and without it ``api`` keeps the same default while ``codex`` sends the full history and logs a warning. Other planners reject this flag. See :ref:`planner-api`.
+     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. Outside stateless mode, ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable. Stateless uses 70% of it as a roughly estimated budget for each turn's rebuilt prompt, and without it ``api`` keeps the same default while ``codex`` sends the full history and logs a warning once per run. Other planners reject this flag. See :ref:`planner-api`.
    * - ``--reasoning-effort``
      - ``api``: ``high``; ``claude_code``, ``codex``, ``gemini_cli``, ``opencode``: ``none``
      - Reasoning effort for online planners:
