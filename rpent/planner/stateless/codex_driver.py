@@ -28,7 +28,7 @@ from typing import Any
 import openai_codex
 
 from rpent.dashboard.events import UsageEvent
-from rpent.planner.base import PlannerResult, strip_mcp_prefix
+from rpent.planner.base import PlannerResult, cancel_and_wait, strip_mcp_prefix
 from rpent.planner.codex import _Recorder, _status, build_codex_config
 from rpent.planner.stateless.history import HistoryStore
 from rpent.planner.stateless.observation import ObservationCollector
@@ -36,6 +36,7 @@ from rpent.planner.stateless.policy_tools import (
     StatelessCodePolicyTools,
     reject_stateless_codex_operator_tools,
 )
+from rpent.planner.stop import normalize_stop_info
 from rpent.planner.utils.agent_runtime import AgentArtifacts, write_jsonl
 from rpent.planner.utils.http_mcp_server import HttpMcpServer
 from rpent.planner.utils.sdk import get_field, int_field, jsonable, unwrap
@@ -548,9 +549,26 @@ async def run_stateless_codex(
                 write_jsonl(raw_file, {"type": "error", "message": error})
     finally:
         await _close_codex(codex)
+        # Every exit above can leave a python call admitted on the server
+        # thread. Cancelling drains it before the server stops, and a failed
+        # cancellation must not replace the result the caller is waiting for.
+        try:
+            await cancel_and_wait(policy_tools.cancel_active_and_wait)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            logger.warning("Codex stateless cleanup failed: %s", message)
+            error = message if error is None else f"{error}; {message}"
         policy_tools.set_cell_callback(None)
         with contextlib.suppress(Exception):
             await asyncio.to_thread(server.stop)
+
+    if policy_tools.finish_result is not None and stop_reason != "completed":
+        # A cell that finished while the run was being torn down ends the
+        # task, so the timeout or failure that stopped the loop no longer
+        # applies.
+        logger.warning("Codex stateless finished while draining after %s", stop_reason)
+        stop_reason = "completed"
+        error = None
 
     last_message_path = artifacts.sidecar(".last")
     if recorder.final_response is not None:
@@ -560,7 +578,7 @@ async def run_stateless_codex(
         "turns_used": policy_tools.tool_calls_used,
     }
     stop_info = (
-        {"reason": "no_code_budget", "category": "budget"}
+        normalize_stop_info(None, reason="no_code_budget")
         if stop_reason == "no_code_budget"
         else None
     )

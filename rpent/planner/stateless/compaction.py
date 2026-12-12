@@ -47,6 +47,7 @@ _NO_CODE_RETRY_PROMPT = (
     "robo.finish(...) inside Python when the task is complete."
 )
 _PYTHON_TOOL = "python"
+_MAX_NO_CODE_RETRIES = 3
 
 
 class StatelessDrainTimeout(TimeoutError):
@@ -124,35 +125,20 @@ class StatelessCompaction(AbstractCapability[Any]):
         system_prompt: str,
         *,
         context_window: int | None = None,
-        max_no_code_retries: int = 3,
-        history: HistoryStore | None = None,
         deadline_s: float,
     ) -> None:
-        if max_no_code_retries < 0:
-            raise ValueError("max_no_code_retries must be non-negative")
         self._policy_tools = policy_tools
         self._observation_collector = observation_collector
         self._task_prompt = task_prompt
         self._system_prompt = system_prompt
         self._context_window = context_window
-        self._max_no_code_retries = max_no_code_retries
         self._deadline_s = deadline_s
-        self._history = history if history is not None else HistoryStore()
+        self._history = HistoryStore()
         self._turn = 0
         self._no_code_retries = 0
         self._no_code_budget_exhausted = False
         self._pending_nudge = ""
         self._policy_tools.set_cell_callback(self._history.append_cell)
-
-    @property
-    def history(self) -> HistoryStore:
-        """Return the in-memory cell and note history store."""
-        return self._history
-
-    @property
-    def turn(self) -> int:
-        """Return the number of model requests prepared so far."""
-        return self._turn
 
     @property
     def no_code_budget_exhausted(self) -> bool:
@@ -291,7 +277,7 @@ class StatelessCompaction(AbstractCapability[Any]):
             text = _extract_plain_text(node, result)
             if text:
                 self._history.append_note(self._turn, text)
-            if self._no_code_retries < self._max_no_code_retries:
+            if self._no_code_retries < _MAX_NO_CODE_RETRIES:
                 self._no_code_retries += 1
                 self._pending_nudge = _NO_CODE_RETRY_PROMPT
                 return ModelRequestNode(

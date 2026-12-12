@@ -111,12 +111,14 @@ def test_render_multiple_cells_notes_and_namespace_reset_annotation() -> None:
         )
     )
 
-    assert store.notes == [(1, "Waiting before retry.")]
     rendered = store.render_history_first_prompt(
         task_prompt="Complete the task.",
         observation_summary="step=3",
         current_turn=4,
     )
+
+    # A whitespace-only note is dropped, so only the recorded turn is rendered.
+    assert "### Turn 0 — Assistant Note" not in rendered
 
     idx_c1 = rendered.index("### Turn 0 — Cell 1 (epoch=0, calls=1, status=ok)")
     idx_note = rendered.index("### Turn 1 — Assistant Note\nWaiting before retry.")

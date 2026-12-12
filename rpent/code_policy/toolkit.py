@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -65,18 +64,16 @@ class CodePolicyTools(Toolkit):
         timeout_s: float = 120.0,
         max_calls: int = 100,
         include_images: bool = True,
-        exclude_tools: Collection[str] = (),
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("code timeout must be finite and positive")
         if type(max_calls) is not int or max_calls <= 0:
             raise ValueError("code call budget must be a positive integer")
         self._toolkit = toolkit
-        excluded = MEMORY_TOOLS | frozenset(exclude_tools)
         self._declarations = {
             item.name: item
             for item in toolkit.list_tools()
-            if item.name not in excluded
+            if item.name not in MEMORY_TOOLS
         }
         if "python" in self._declarations:
             raise ValueError("Robot tools conflict with the code-policy API")
@@ -149,11 +146,14 @@ class CodePolicyTools(Toolkit):
             finished=verdict is not None,
         )
         result_path = self._output_dir / f"cell_{result['cell']:06d}.json"
-        result_path.write_text(
-            json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n",
-            encoding="utf-8",
-        )
-        self._after_python_cell(code, result, verdict)
+        try:
+            result_path.write_text(
+                json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n",
+                encoding="utf-8",
+            )
+        finally:
+            # A failed write must not drop the caller's cell record or verdict.
+            self._after_python_cell(code, result, verdict)
         if verdict is not None:
             # Planners end on the finish payload; later cells are rejected.
             self._scheduler.cancel(close=True)

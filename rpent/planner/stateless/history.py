@@ -187,7 +187,6 @@ class HistoryStore:
 
     def __init__(self) -> None:
         self.records: list[CellRecord] = []
-        self.notes: list[tuple[int, str]] = []
         self.tool_calls: list[ToolCallRecord] = []
         self._timeline: list[tuple[int, int, _Entry]] = []
 
@@ -207,7 +206,6 @@ class HistoryStore:
         if not cleaned:
             return
         entry = (turn, cleaned)
-        self.notes.append(entry)
         self._timeline.append((turn, len(self._timeline), entry))
 
     def render_history_first_prompt(
@@ -224,7 +222,6 @@ class HistoryStore:
             item for _, _, item in sorted(self._timeline, key=lambda x: (x[0], x[1]))
         ]
         full_blocks = [_render_entry_full(item) for item in ordered]
-        compact_blocks = [_render_entry_compact(item) for item in ordered]
 
         obs_body = observation_summary.strip() or "(no observation recorded)"
         if image_count > 0:
@@ -248,7 +245,7 @@ class HistoryStore:
         blocks = list(full_blocks)
         # Compact oldest entries first while keeping the latest entry intact.
         for idx in range(len(blocks) - 1):
-            blocks[idx] = compact_blocks[idx]
+            blocks[idx] = _render_entry_compact(ordered[idx])
             rendered = _assemble(blocks)
             if _estimate_tokens(rendered, image_count) <= budget:
                 return rendered

@@ -32,6 +32,7 @@ from openai_codex import JsonRpcError, TransportClosedError
 
 import rpent.planner.stateless.codex_driver as codex_driver
 from rpent.dashboard.events import NullDashboardEventSink
+from rpent.planner.base import PlannerResult
 from rpent.planner.codex import CodexPlanner
 from rpent.planner.stateless.codex_driver import (
     build_stateless_codex_config,
@@ -40,6 +41,7 @@ from rpent.planner.stateless.codex_driver import (
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 from rpent.tools import Toolkit, ToolResult, common
 from rpent.tools import tool as declare_tool
+from rpent.tools.toolkit import current_tool_operation
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-codex-png"
 SYSTEM_PROMPT = "You are a stateless Codex robot planner."
@@ -1212,3 +1214,127 @@ async def test_codex_stateless_finish_survives_a_deadline_while_draining(
     assert result.stop_reason == "completed"
     assert result.error is None
     assert result.finish_result is not None
+
+
+def _hold_an_admitted_call(
+    policy_tools: StatelessCodePolicyTools,
+    admitted: threading.Event,
+    cancelled: threading.Event,
+    hold_s: float,
+) -> None:
+    """Keep one real scheduler call admitted until the toolkit cancels it."""
+    with policy_tools.tool_operation(readonly=True):
+        operation = current_tool_operation()
+        assert operation is not None
+        admitted.set()
+        if operation.cancel_event.wait(hold_s):
+            cancelled.set()
+
+
+def _held_call_turn(
+    holder: threading.Thread, admitted: threading.Event
+) -> Callable[[int, list[Any], dict[str, Any]], _ScriptedTurn]:
+    """Script one turn that leaves a tool call admitted behind it."""
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del inputs, turn_opts
+        if turn_num != 1:
+            pytest.fail("the run must stop at its deadline before a second turn")
+        holder.start()
+
+        async def held_stream() -> AsyncIterator[dict[str, Any]]:
+            await asyncio.to_thread(admitted.wait, 2.0)
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(held_stream)
+
+    return handle_turn
+
+
+def test_codex_stateless_drains_an_admitted_call_before_solve_returns(
+    tmp_path: Path,
+) -> None:
+    """A call still admitted at the deadline must not cost the planner result."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    admitted = threading.Event()
+    cancelled = threading.Event()
+    holder = threading.Thread(
+        target=_hold_an_admitted_call,
+        args=(policy_tools, admitted, cancelled, 2.0),
+        name="held-tool-call",
+        daemon=True,
+    )
+    _ScriptedCodex.turn_handler = staticmethod(_held_call_turn(holder, admitted))
+
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=True,
+        timeout_s=0.3,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    holder.join(timeout=5.0)
+    # The driver cancelled the admitted call instead of leaving it for the
+    # caller, so solve could clear the budget and return its own result.
+    assert cancelled.is_set()
+    assert isinstance(result, PlannerResult)
+    assert result.stop_reason == "timeout"
+    assert result.error is not None
+    assert "timed out" in result.error
+
+
+def test_codex_stateless_failed_cleanup_keeps_the_planner_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancellation that fails must leave evidence instead of raising."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    admitted = threading.Event()
+    cancelled = threading.Event()
+    holder = threading.Thread(
+        target=_hold_an_admitted_call,
+        args=(policy_tools, admitted, cancelled, 1.0),
+        name="held-tool-call",
+        daemon=True,
+    )
+    _ScriptedCodex.turn_handler = staticmethod(_held_call_turn(holder, admitted))
+
+    def refuse_cancel() -> None:
+        raise RuntimeError("code session refused to cancel")
+
+    monkeypatch.setattr(policy_tools._session, "cancel", refuse_cancel)
+
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=True,
+        timeout_s=0.3,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    holder.join(timeout=5.0)
+    # The cancellation failed before it reached the scheduler, so the call is
+    # still admitted; the result survives that instead of being replaced.
+    assert not cancelled.is_set()
+    assert isinstance(result, PlannerResult)
+    assert result.stop_reason == "timeout"
+    assert result.error is not None
+    assert "code session refused to cancel" in result.error

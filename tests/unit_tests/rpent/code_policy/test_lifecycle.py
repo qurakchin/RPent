@@ -705,3 +705,38 @@ def test_resume_during_active_drain_keeps_inner_toolkit_paused(tmp_path, monkeyp
     finally:
         provider.close()
         robot.close()
+
+
+def test_memory_tools_are_not_exposed_through_the_python_proxy(tmp_path, monkeypatch):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = Toolkit(
+        dashboard_events=NullDashboardEventSink(),
+        state=EnvState(tmp_path / "state"),
+        memory=None,
+    )
+
+    @tool(name="read_text_file", readonly=True)
+    def read_text_file() -> ToolResult:
+        return ToolResult(data={"text": ""})
+
+    @tool(name="write_text_file")
+    def write_text_file() -> ToolResult:
+        return ToolResult(data={"written": True})
+
+    @tool(name="list_dir", readonly=True)
+    def list_dir() -> ToolResult:
+        return ToolResult(data={"entries": []})
+
+    @tool(readonly=True)
+    def sense() -> ToolResult:
+        return ToolResult(data={"ok": True})
+
+    robot.add_tools((read_text_file, write_text_file, list_dir, sense))
+    provider = CodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        names = {item.name for item in provider.robot_tools()}
+        assert "sense" in names
+        assert names.isdisjoint({"read_text_file", "write_text_file", "list_dir"})
+    finally:
+        provider.close()
+        robot.close()

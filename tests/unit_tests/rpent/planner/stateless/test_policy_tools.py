@@ -315,26 +315,6 @@ def test_resume_calls_gives_up_at_its_timeout_without_resuming(
         policy.close()
 
 
-def test_exclude_tools_removes_tools_from_declarations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
-    robot = _DemoToolkit(tmp_path / "robot")
-    policy = StatelessCodePolicyTools(
-        robot,
-        output_dir=tmp_path,
-        exclude_tools=("secret_tool", "move"),
-    )
-    try:
-        names = {decl.name for decl in policy.robot_tools()}
-        assert "sense" in names
-        assert "finish" in names
-        assert "secret_tool" not in names
-        assert "move" not in names
-    finally:
-        policy.close()
-
-
 def test_code_session_namespace_epoch_increments_on_worker_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

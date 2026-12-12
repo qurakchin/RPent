@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +87,6 @@ class StatelessCodePolicyTools(CodePolicyTools):
         timeout_s: float = 120.0,
         max_calls: int = 100,
         include_images: bool = True,
-        exclude_tools: Collection[str] = (),
         on_cell_record: Callable[[CellRecord], None] | None = None,
     ) -> None:
         super().__init__(
@@ -96,7 +95,6 @@ class StatelessCodePolicyTools(CodePolicyTools):
             timeout_s=timeout_s,
             max_calls=max_calls,
             include_images=include_images,
-            exclude_tools=exclude_tools,
         )
         self._turn: int = 0
         self._cells_in_turn: int = 0

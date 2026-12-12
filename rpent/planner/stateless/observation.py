@@ -45,7 +45,6 @@ class ObservationSnapshot:
 
     summary: str
     images: tuple[TurnImage, ...] = ()
-    step_idx: int | None = None
 
 
 def _media_type_for(name: str) -> str:
@@ -105,7 +104,6 @@ class ObservationCollector:
             return ObservationSnapshot(
                 summary="No environment state available.",
                 images=(),
-                step_idx=None,
             )
 
         record = state.latest_record()
@@ -113,7 +111,6 @@ class ObservationCollector:
             return ObservationSnapshot(
                 summary="No observation steps recorded yet.",
                 images=(),
-                step_idx=None,
             )
 
         blob = _compact_value(record.to_blob())
@@ -153,5 +150,4 @@ class ObservationCollector:
         return ObservationSnapshot(
             summary=summary,
             images=tuple(images),
-            step_idx=record.step_idx,
         )

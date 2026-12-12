@@ -114,10 +114,10 @@ submits at most one Python cell. The conversation itself is not carried from
 turn to turn.
 
 ``--policy-mode stateless`` supports the ``api`` and ``codex`` planners only,
-and cannot be combined with ``--explore``, ``--tui``, or ``--dashboard``.
-Every request is rebuilt from recorded history, so a stateless run has no
-interactive port for the Dashboard's operator input; RPent rejects
-``--dashboard`` while it parses the options, before any robot service starts.
+and cannot be combined with ``--explore``, ``--tui``, ``--interactive``, or
+``--dashboard``. Every request is rebuilt from recorded history, so a stateless
+run has no interactive port for operator input; RPent rejects these combinations
+while it parses the options, before any robot service starts.
 Start a stateless run from the CLI. The :ref:`sandbox <pyrua-sandbox>`,
 ``--no-am``, ``--code-timeout-s``, and ``--code-max-calls`` work as in ``code``
 mode. ``--no-images`` also omits the camera images that are otherwise attached
@@ -229,9 +229,11 @@ Troubleshoot a Run
   ``task.stop_reason`` in ``trajectories/<task_id>/task.json``; on LIBERO the same
   reason is ``termination_reason`` in ``result.json``. ``no_code_budget`` means
   the planner kept replying without submitting a Python cell. ``timeout`` means
-  the run reached ``--planner-timeout-s``: a turn boundary that still has robot
-  calls in flight gives up at that deadline, and the trajectory records the task
-  as ``completed`` rather than ``failed``. A second
+  the run reached ``--planner-timeout-s``; without that flag ``api`` falls back
+  to ``CELL_TIMEOUT_S`` and ``codex`` to ``CODEX_TIMEOUT_S`` then
+  ``CELL_TIMEOUT_S``, both defaulting to 1200 seconds. A turn boundary that
+  still has robot calls in flight gives up at that deadline, and the trajectory
+  records the task as ``completed`` rather than ``failed``. A second
   ``python`` call within one turn is rejected, so put the whole turn's actions
   in a single cell.
 

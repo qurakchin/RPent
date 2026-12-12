@@ -58,12 +58,13 @@ class _FakeState:
         self._record = record
         self._files = dict(files or {})
         self.write_calls: list[str] = []
+        self.load_steps: list[int | None] = []
 
     def latest_record(self) -> _FakeRecord | None:
         return self._record
 
     def load_bytes(self, name: str, *, step: int | None = -1) -> bytes:
-        del step
+        self.load_steps.append(step)
         if name not in self._files:
             raise FileNotFoundError(name)
         return self._files[name]
@@ -79,14 +80,12 @@ def test_collect_when_toolkit_state_raises_or_is_missing() -> None:
     ).collect()
     assert snap_err.summary == "No environment state available."
     assert snap_err.images == ()
-    assert snap_err.step_idx is None
 
     snap_none = ObservationCollector(
         _StubToolkit(None)  # type: ignore[arg-type]
     ).collect()
     assert snap_none.summary == "No environment state available."
     assert snap_none.images == ()
-    assert snap_none.step_idx is None
 
 
 def test_collect_when_no_record_available() -> None:
@@ -95,7 +94,6 @@ def test_collect_when_no_record_available() -> None:
     ).collect()
     assert snap_empty.summary == "No observation steps recorded yet."
     assert snap_empty.images == ()
-    assert snap_empty.step_idx is None
 
 
 def test_collect_record_with_images_and_readonly_behavior() -> None:
@@ -122,7 +120,9 @@ def test_collect_record_with_images_and_readonly_behavior() -> None:
 
     snapshot = collector.collect()
 
-    assert snapshot.step_idx == 4
+    # Images come from the record's own step, read in sorted artifact order;
+    # the missing artifact is attempted too, and the non-image one is skipped.
+    assert state.load_steps == [4, 4, 4]
     parsed = json.loads(snapshot.summary)
     assert parsed["state"] == {"ee_pos": [0.1, 0.2, 0.3]}
     assert "images" not in parsed
@@ -160,7 +160,6 @@ def test_collect_respects_no_images_max_images_and_max_total_bytes() -> None:
         toolkit,  # type: ignore[arg-type]
         no_images=True,
     ).collect()
-    assert snap_no_img.step_idx == 2
     assert snap_no_img.images == ()
 
     snap_max_img = ObservationCollector(

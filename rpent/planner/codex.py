@@ -60,6 +60,9 @@ from rpent.session.codex_capture import finalize_codex_capture
 from rpent.tools.base import FINISH_TOOLS, finish_payload
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.config import get_repo_root
+from rpent.utils.logging import get_logger
+
+logger = get_logger("codex")
 
 PROVIDER_ID = "rpent_proxy"
 PROVIDER_ENV_KEY = "RPENT_CODEX_PROVIDER_KEY"
@@ -191,7 +194,12 @@ class CodexPlanner(Planner):
             result = run_planner_loop(coro, cancellation)
             return result
         finally:
-            toolkit.set_tool_budget(None)
+            try:
+                toolkit.set_tool_budget(None)
+            except Exception as exc:
+                # A cancellation that failed leaves calls admitted, and raising
+                # here would replace the planner result and skip the capture.
+                logger.warning("Codex tool budget was not cleared: %s", exc)
             if trace_root is not None:
                 capture_stats = finalize_codex_capture(capture_state, trace_root)
                 if result is not None:

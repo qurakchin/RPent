@@ -109,6 +109,7 @@ from rpent.planner.stateless.compaction import (
 )
 from rpent.planner.stateless.observation import ObservationCollector
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.stop import normalize_stop_info
 from rpent.prompt.api import (
     API_COMPACTION_SUMMARY_PROMPT,
     API_PLANNER_INSTRUCTIONS,
@@ -313,12 +314,15 @@ class ApiAgentLoop(Planner):
             if not session.diagnostics:
                 session.stop_reason = "tool_limit"
             logger.info("%s", exc)
-        except StatelessDrainTimeout:
+        except StatelessDrainTimeout as exc:
             # The turn-boundary drain gives up at the run deadline, so this is
             # the run's own timeout rather than a planner failure.
             session.stop_reason = "timeout"
             session.stop_info = None
-            session.diagnostics.append(f"planner timed out after {self.timeout_s:g}s")
+            session.diagnostics.clear()
+            session.diagnostics.append(
+                f"planner timed out after {self.timeout_s:g}s: {exc}"
+            )
         except Exception as exc:
             session.record_failure(exc)
             if session.stop_reason == "response_truncated":
@@ -346,7 +350,7 @@ class ApiAgentLoop(Planner):
         ):
             session.stop_reason = "no_code_budget"
             # Without evidence, a budget stop is indistinguishable from success.
-            session.stop_info = {"reason": "no_code_budget", "category": "budget"}
+            session.stop_info = normalize_stop_info(None, reason="no_code_budget")
         return PlannerResult(
             finish_result=finish_result,
             messages=adapter.messages,
