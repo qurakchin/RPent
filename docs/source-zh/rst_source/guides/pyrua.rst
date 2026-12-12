@@ -90,6 +90,8 @@ Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下�
 
 ``codex`` 的每一轮都运行在独立的临时线程中，宿主的 skills、记忆和联网搜索均被关闭，只暴露 RPent 的 ``python`` 工具。如果规划器连续多轮只回复文字而不提交代码，运行会在几轮之后结束，结束原因为 ``no_code_budget``\ 。
 
+正因如此，有些机器人的运动或收尾必须先由操作员确认，而无状态 ``codex`` 只暴露 ``python`` 工具，够不到这些操作员工具，任务永远无法完成。RPent 会在启动时拒绝这种组合，并列出被拦下的操作员工具。这类机器人请改用 ``--planner api``\ ，或让 ``codex`` 以 ``code`` 模式运行。
+
 .. code-block:: bash
 
    rpent --robot libero --libero-type pro \

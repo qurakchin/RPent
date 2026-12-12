@@ -32,10 +32,46 @@ from rpent.prompt import code_policy as code_policy_prompt
 from rpent.prompt import stateless_code as stateless_code_prompt
 from rpent.robots.prompt_bundle import PromptBundle
 from rpent.robots.robot_spec import RunConfig
+from rpent.session import EnvState
+from rpent.tools import Toolkit, ToolResult, tool
+from rpent.utils import logging as logging_module
 
 
 def _stub_robot(*, supports_no_am: bool = True) -> Any:
     return SimpleNamespace(name="demo_robot", supports_no_am=supports_no_am)
+
+
+class _OperatorRobotToolkit(Toolkit):
+    """A robot whose work is gated on operator answers reached by top-level tools."""
+
+    def __init__(self, root: Path, *, with_operator_tools: bool = True) -> None:
+        super().__init__(
+            dashboard_events=NullDashboardEventSink(),
+            state=EnvState(root),
+            memory=None,
+        )
+        if with_operator_tools:
+            self.add_tools((self.request_scene_reset, self.request_operator_verdict))
+
+    @tool(name="request_scene_reset")
+    def request_scene_reset(self, reason: str) -> ToolResult:
+        """Ask the operator to restore the scene."""
+        return ToolResult(data={"reset": True, "reason": reason})
+
+    @tool(name="request_operator_verdict")
+    def request_operator_verdict(self, reason: str) -> ToolResult:
+        """Ask the operator to judge the attempt."""
+        return ToolResult(data={"verdict": "success", "reason": reason})
+
+
+def _policy_args(policy_mode: str, planner: str) -> Namespace:
+    return Namespace(
+        policy_mode=policy_mode,
+        planner=planner,
+        code_timeout_s=10,
+        code_max_calls=4,
+        no_images=True,
+    )
 
 
 def test_policy_modes_and_is_code_policy() -> None:
@@ -111,6 +147,48 @@ def test_validate_policy_options_rejects_explore_tui_and_interactive(
 
     with pytest.raises(ValueError, match=match):
         cli_policy.validate_policy_options(args, _stub_robot())
+
+
+def test_planner_policy_rejects_stateless_codex_with_operator_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stateless codex cannot reach operator tools, so it must refuse to start."""
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _OperatorRobotToolkit(tmp_path / "robot")
+
+    with pytest.raises(ValueError, match="operator tools"):
+        with cli_policy.planner_policy(
+            robot, _policy_args("stateless", "codex"), tmp_path, {}
+        ):
+            pytest.fail("stateless codex must not lend an operator-gated toolkit")
+
+
+@pytest.mark.parametrize(
+    ("policy_mode", "planner", "with_operator_tools"),
+    [
+        ("stateless", "api", True),
+        ("stateless", "codex", False),
+        ("code", "codex", True),
+    ],
+)
+def test_planner_policy_allows_operator_tools_outside_stateless_codex(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    policy_mode: str,
+    planner: str,
+    with_operator_tools: bool,
+) -> None:
+    """The refusal is limited to stateless codex with registered operator tools."""
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _OperatorRobotToolkit(
+        tmp_path / "robot", with_operator_tools=with_operator_tools
+    )
+
+    with cli_policy.planner_policy(
+        robot, _policy_args(policy_mode, planner), tmp_path, {}
+    ) as (policy_tools, _):
+        exposed = {item.name for item in policy_tools.list_tools()}
+        assert ("request_operator_verdict" in exposed) is with_operator_tools
 
 
 def test_configure_policy_for_stateless_code_and_tools(tmp_path: Path) -> None:

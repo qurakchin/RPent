@@ -137,6 +137,13 @@ memories, and web search disabled and only RPent's ``python`` tool exposed.
 A run that keeps replying without submitting a cell ends after a few such
 turns, and its stop reason is ``no_code_budget``.
 
+Because of that restriction, a robot whose motion or ``finish`` waits for an
+operator answer cannot run under a stateless ``codex`` planner: the operator
+tools are unreachable from the exposed ``python`` tool, so the task could
+never complete. RPent refuses this combination at startup and names the
+operator tools it found. Run such a robot with ``--planner api``, or run
+``codex`` in ``code`` mode.
+
 .. code-block:: bash
 
    rpent --robot libero --libero-type pro \

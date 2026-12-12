@@ -32,7 +32,10 @@ from rpent.planner.base import PlannerResult, strip_mcp_prefix
 from rpent.planner.codex import _Recorder, _status, build_codex_config
 from rpent.planner.stateless.history import HistoryStore
 from rpent.planner.stateless.observation import ObservationCollector
-from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.stateless.policy_tools import (
+    StatelessCodePolicyTools,
+    reject_stateless_codex_operator_tools,
+)
 from rpent.planner.utils.agent_runtime import AgentArtifacts, write_jsonl
 from rpent.planner.utils.http_mcp_server import HttpMcpServer
 from rpent.planner.utils.sdk import get_field, int_field, jsonable, unwrap
@@ -347,6 +350,7 @@ async def run_stateless_codex(
         raise TypeError(
             "run_stateless_codex requires a StatelessCodePolicyTools toolkit"
         )
+    reject_stateless_codex_operator_tools(toolkit)
     policy_tools = toolkit
     toolkit.set_tool_budget(max_turns)
     artifacts = AgentArtifacts(

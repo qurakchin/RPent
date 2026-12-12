@@ -89,8 +89,13 @@ def planner_policy(
         return
 
     if args.policy_mode == "stateless":
-        from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+        from rpent.planner.stateless.policy_tools import (
+            StatelessCodePolicyTools,
+            reject_stateless_codex_operator_tools,
+        )
 
+        if args.planner == "codex":
+            reject_stateless_codex_operator_tools(toolkit)
         policy_cls = StatelessCodePolicyTools
     else:
         from rpent.code_policy.toolkit import CodePolicyTools

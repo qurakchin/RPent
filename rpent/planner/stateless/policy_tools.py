@@ -20,13 +20,44 @@ from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import Any
 
-from rpent.code_policy.toolkit import CodePolicyCallLimitError, CodePolicyTools
+from rpent.code_policy.toolkit import (
+    OPERATOR_TOOLS,
+    CodePolicyCallLimitError,
+    CodePolicyTools,
+)
 from rpent.planner.stateless.history import CellRecord
 from rpent.tools.base import ToolResult
 from rpent.tools.toolkit import Toolkit
 
 _ONE_CELL_ERROR = "Only one python cell is allowed per turn in stateless mode"
 _FINISHED_ERROR = "Task already finished; no further python cells allowed"
+
+
+def reject_stateless_codex_operator_tools(toolkit: Toolkit) -> None:
+    """Refuse a stateless Codex run whose operator tools the planner cannot reach.
+
+    A stateless Codex turn exposes only the ``python`` MCP tool, and operator
+    requests are deliberately absent from ``robo`` inside a cell. A robot that
+    registers them gates motion or ``finish`` on an operator answer, so such a
+    run could never complete; fail before it starts instead.
+
+    Args:
+        toolkit: The policy toolkit the stateless Codex driver would mount.
+
+    Raises:
+        ValueError: If the toolkit exposes at least one operator-request tool.
+    """
+    unreachable = sorted(
+        item.name for item in toolkit.list_tools() if item.name in OPERATOR_TOOLS
+    )
+    if not unreachable:
+        return
+    raise ValueError(
+        "codex --policy-mode stateless exposes only the python tool, so this "
+        f"robot's operator tools ({', '.join(unreachable)}) are unreachable and "
+        "the run could never finish; use --planner api, or run codex without "
+        "--policy-mode stateless"
+    )
 
 
 def _format_exception(exc: Any) -> str | None:

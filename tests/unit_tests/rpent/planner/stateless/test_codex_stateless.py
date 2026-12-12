@@ -104,6 +104,19 @@ class _FakeRobotToolkit(Toolkit):
         return ToolResult(data={"_finish": True, "status": status, "summary": summary})
 
 
+class _OperatorRobotToolkit(_FakeRobotToolkit):
+    """A robot that gates motion and finish on operator answers."""
+
+    def _register_common_tools(self) -> None:
+        super()._register_common_tools()
+        self.add_tool(
+            declare_tool(name="request_operator_verdict")(self.request_operator_verdict)
+        )
+
+    def request_operator_verdict(self, reason: str) -> ToolResult:
+        return ToolResult(data={"verdict": "success", "reason": reason})
+
+
 class _FakeCodeSession:
     def __init__(
         self,
@@ -164,6 +177,18 @@ def _make_stateless_toolkit(
     fake_session = _FakeCodeSession(policy_tools, state)
     policy_tools._session = fake_session  # type: ignore[assignment]
     return policy_tools, state
+
+
+def _make_operator_toolkit(tmp_path: Path) -> StatelessCodePolicyTools:
+    state = _FakeEnvState(include_image=False)
+    robot = _OperatorRobotToolkit(state=state)
+    policy_tools = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        include_images=False,
+    )
+    policy_tools._session = _FakeCodeSession(policy_tools, state)  # type: ignore[assignment]
+    return policy_tools
 
 
 class _FakeMcpServer:
@@ -620,6 +645,53 @@ async def test_codex_stateless_rejects_bare_toolkit(tmp_path: Path) -> None:
         )
 
     assert _FakeMcpServer.instances == []
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_rejects_unreachable_operator_tools(
+    tmp_path: Path,
+) -> None:
+    """Operator tools are hidden from stateless codex, so the run must not start."""
+    policy_tools = _make_operator_toolkit(tmp_path)
+
+    with pytest.raises(ValueError, match="request_operator_verdict"):
+        await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=1,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            no_images=True,
+        )
+
+    assert _FakeMcpServer.instances == []
+    assert _ScriptedCodex.instances == []
+
+
+def test_codex_planner_rejects_unreachable_operator_tools(tmp_path: Path) -> None:
+    """The planner entry point refuses the same toolkit before opening a turn."""
+    policy_tools = _make_operator_toolkit(tmp_path)
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=True,
+    )
+
+    with pytest.raises(ValueError, match="operator tools"):
+        planner.solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+        )
+
+    assert _ScriptedCodex.instances == []
 
 
 @pytest.mark.asyncio
