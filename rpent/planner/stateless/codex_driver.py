@@ -295,6 +295,13 @@ async def _execute_ephemeral_turn(
                 except openai_codex.JsonRpcError as exc:
                     if "no active turn" not in str(exc.message).lower():
                         raise
+                except asyncio.TimeoutError:
+                    # The cell already ran; keep draining so the run deadline,
+                    # not the interrupt acknowledgement, decides the outcome.
+                    logger.warning(
+                        "Codex stateless interrupt was not acknowledged within %.0fs",
+                        _INTERRUPT_TIMEOUT_S,
+                    )
         if method == "turn/completed":
             terminal = get_field(payload, "turn")
             status = _status(terminal)

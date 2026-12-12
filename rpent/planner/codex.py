@@ -147,6 +147,14 @@ class CodexPlanner(Planner):
             raise ValueError(
                 "input_queue and dashboard_interaction cannot be used together"
             )
+        if self._stateless and (
+            input_queue is not None or dashboard_interaction is not None
+        ):
+            raise ValueError(
+                "codex --policy-mode stateless has no interaction port and cannot "
+                "accept queued input or Dashboard interaction; run it from the CLI "
+                "without --tui"
+            )
         try:
             capture_state = toolkit.state
         except RuntimeError:

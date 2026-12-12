@@ -66,6 +66,7 @@ def normalize_stop_info(
             "request_limit": "budget",
             "response_truncated": "budget",
             "tool_limit": "budget",
+            "no_code_budget": "budget",
             "timeout": "timeout",
             "interrupted": "cancelled",
             "cancelled": "cancelled",

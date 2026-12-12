@@ -11,7 +11,7 @@ PyRUA 模式不支持任务记忆、动作序列导出、``--explore`` 和 ``--p
 
 代码执行结果默认附带工具返回的图像，传入 ``--no-images`` 可关闭；完整参数见 :doc:`命令行参考 <cli>`\ 。
 
-``--policy-mode stateless`` 是 PyRUA 的按轮版本，仅支持 ``api`` 和 ``codex`` 规划器，详见 :ref:`pyrua-stateless`\ 。
+``--policy-mode stateless`` 是 PyRUA 的逐轮变体，仅支持 ``api`` 和 ``codex`` 规划器，详见 :ref:`pyrua-stateless`\ 。
 
 .. _pyrua-sandbox:
 
@@ -80,22 +80,25 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 无状态模式
 ----------
 
-``--policy-mode stateless`` 让 PyRUA 一轮一轮地推进。每一轮，RPent 都会重新拼一份提示词，内容包括任务说明、此前各轮 Python 代码的执行记录和当前观测；规划器在这一轮里最多提交一段 Python 代码。轮与轮之间不保留对话本身，因此长任务中每轮提示词的长度是可控的。
+``--policy-mode stateless`` 让 PyRUA 逐轮推进。每一轮，RPent 都会重新拼一份提示词，内容包括任务说明、此前各轮 Python 代码的执行记录和当前观测；规划器在这一轮里最多提交一段 Python 代码。轮与轮之间不保留对话本身。
 
-无状态模式目前只支持 ``api`` 和 ``codex`` 规划器，不能与 ``--explore`` 或 ``--tui`` 同用。:ref:`沙箱 <pyrua-sandbox>`\ 、``--no-am``\ 、``--code-timeout-s``\ 、``--code-max-calls`` 和 ``--no-images`` 的用法与 ``code`` 模式一致。
+``--policy-mode stateless`` 只支持 ``api`` 和 ``codex`` 规划器，不能与 ``--explore`` 或 ``--tui`` 同用。``codex`` 的无状态运行没有交互通道，Dashboard 会拒绝启动，请从命令行运行。:ref:`沙箱 <pyrua-sandbox>`\ 、``--no-am``\ 、``--code-timeout-s`` 和 ``--code-max-calls`` 的用法与 ``code`` 模式一致；``--no-images`` 还会关闭每轮观测中附带的相机图像。
 
-Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下一轮依然可用。只有某段代码超时、崩溃或被取消时，命名空间才会被重置；重置会记入规划器读到的执行历史，它由此可以判断之前的变量已经不存在。已经执行过的机器人动作不会回滚，继续操作前请先确认机器人当前状态。
+Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下一轮依然可用。只有某段代码超时、被取消，或 Python worker 进程失败时，命名空间才会被重置；重置会记入规划器读到的执行历史，它由此可以判断之前的变量已经不存在。已经执行过的机器人动作不会回滚，继续操作前请先确认机器人当前状态。
 
-配 ``codex`` 时，可用 ``--context-window`` 限制每轮提示词的 token 预算，超出时 RPent 会先压缩最早的历史记录。
+传入 ``--context-window`` 可把每轮重新拼出的提示词限制在 token 预算内：超出时 RPent 先压缩最早的历史记录，仍超出则整条丢弃，最新一条始终完整保留。不传该参数时，``api`` 使用模型的上下文长度（无法获取时回退到 200K token），``codex`` 则每轮都发送完整历史。
+
+``codex`` 的每一轮都运行在独立的临时线程中，宿主的 skills、记忆和联网搜索均被关闭，只暴露 RPent 的 ``python`` 工具。如果规划器连续多轮只回复文字而不提交代码，运行会在几轮之后结束，结束原因为 ``no_code_budget``\ 。
 
 .. code-block:: bash
 
    rpent --robot libero --libero-type pro \
      --suite libero_object_swap --task 2 --seed 0 \
      --planner codex --reasoning-effort low \
-     --policy-mode stateless --output-dir ./runs/pyrua-stateless
+     --policy-mode stateless --context-window 200000 \
+     --output-dir ./runs/pyrua-stateless
 
-``codex`` 的无状态运行还会在输出目录写入 ``codex_stateless_task_*.out``\ ，并附带 ``.out.stream.jsonl`` 和 ``.out.last`` 两个附属文件；代码与执行结果仍按 :ref:`pyrua-run-records` 保存在 ``code_policy/`` 下。
+``codex`` 运行会在输出目录写入 ``codex_*.txt`` 对话记录，并附带 ``.txt.stream.jsonl`` 和 ``.txt.last`` 两个附属文件；代码与执行结果仍按 :ref:`pyrua-run-records` 保存在 ``code_policy/`` 下。
 
 .. _pyrua-no-am:
 
@@ -133,6 +136,7 @@ Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下�
 
 - **Python 沙箱启动失败。** 查看 ``code_policy/worker.stderr.log`` 中的报错，并在 RPent 主机上执行 ``nono --version``\ ，确认 ``nono`` 已正确安装且在 ``PATH`` 中。
 - **代码执行超时或调用次数超限。** 查看对应的 ``code_policy/cell_*.json``\ 。每段代码默认限时 120 秒（包含工具调用耗时），最多调用 100 次机器人工具，可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
+- **无状态运行提前结束。** 查看对话记录中的结束原因：``no_code_budget`` 表示规划器连续多轮只回复文字、没有提交 Python 代码。同一轮内的第二次 ``python`` 调用会被拒绝，请把这一轮的全部动作写进同一段代码。
 
 代码执行超时或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。
 

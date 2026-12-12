@@ -30,6 +30,7 @@ from rpent.planner.base import (
         ("budget", "budget"),
         ("request_limit", "budget"),
         ("tool_limit", "budget"),
+        ("no_code_budget", "budget"),
         ("timeout", "timeout"),
         ("interrupted", "cancelled"),
         ("planner_error", "error"),

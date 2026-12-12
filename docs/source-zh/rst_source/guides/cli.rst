@@ -36,7 +36,7 @@
      - 整个任务的 RPent 工具调用上限，追加消息和中断均不重置额度。见 :ref:`planner-limits`。
    * - ``--policy-mode``
      - ``tools``
-     - 设为 ``code`` 后，规划器可用 Python 调用机器人工具；设为 ``stateless`` 后，每轮重新拼一份提示词，规划器每轮最多提交一段 Python 代码（见 :ref:`pyrua-stateless`\ ）。两者均不支持与 ``--explore`` 或 ``--planner flash`` 同用；``stateless`` 还要求规划器为 ``api`` 或 ``codex``\ ，且不能与 ``--tui`` 同用。安装要求和支持的规划器见 :doc:`pyrua`\ 。
+     - 设为 ``code`` 后，规划器可用 Python 调用机器人工具；设为 ``stateless`` 后，每轮重新拼一份提示词，规划器每轮最多提交一段 Python 代码（见 :ref:`pyrua-stateless`\ ）。两者均不支持与 ``--explore`` 或 ``--planner flash`` 同用；``stateless`` 还要求规划器为 ``api`` 或 ``codex``\ ，且不能与 ``--tui`` 同用。``codex`` 的无状态运行只能从命令行启动，Dashboard 会拒绝。安装要求和支持的规划器见 :doc:`pyrua`\ 。
    * - ``--no-am``
      - ``false``
      - 本次运行跳过动作模型，只提供无需动作模型的工具。须同时指定 ``--policy-mode code`` 或 ``stateless``\ （单独传入会报错）。支持的机器人和仿真环境见 :doc:`pyrua`\ 。
@@ -51,7 +51,7 @@
      - 仅 ``api``：每次模型回复的 token 上限。
    * - ``--context-window``
      - ``—``
-     - 适用于 ``api``\ ，以及配 ``--policy-mode stateless`` 的 ``codex``：上下文窗口上限（整数 token 数）。``api`` 在占用达上限的 80% 时触发压缩，默认识别模型的上下文长度，无法获取时回退到 200K token；无状态模式则把它当作每轮提示词的预算。其他规划器会拒绝此参数。见 :ref:`planner-api`。
+     - 适用于 ``api``\ ，以及配 ``--policy-mode stateless`` 的 ``codex``：上下文窗口上限（整数 token 数）。非无状态模式下，``api`` 在占用达上限的 80% 时触发压缩，默认识别模型的上下文长度，无法获取时回退到 200K token。无状态模式把该窗口上限当作每轮重新拼出的提示词的预算；不传该参数时，``api`` 沿用同一默认值，``codex`` 则每轮发送完整历史。其他规划器会拒绝此参数。见 :ref:`planner-api`。
    * - ``--reasoning-effort``
      - ``api``：``high``；``claude_code``、``codex``、``gemini_cli``、``opencode``：``none``
      - 在线规划器的推理强度：``none``、``low``、``medium``、``high`` 或 ``xhigh``，实际支持取决于后端和模型。在我们的 LIBERO Pro Long 评测中，关闭 reasoning 将平均运行时间从约 13.2 分钟缩短至 7.9 分钟（约 40%）。较高强度可能提升任务成功率，但也有可能增大任务完成时间。
@@ -236,8 +236,8 @@ RPent CLI 保留原有 ``--cuda-device`` 作为本地服务的共享默认值；
      - 规划器对话、工具调用及结束信息。
    * - ``code_policy/``
      - PyRUA 保存的代码、执行结果和日志。详见 :ref:`pyrua-run-records`。
-   * - ``codex_stateless_task_*.out``
-     - 仅 ``--planner codex --policy-mode stateless`` 生成：各轮的渲染输出，附属文件 ``.out.stream.jsonl`` 保存 Codex 原始事件，``.out.last`` 保存最后一条助手消息。详见 :ref:`pyrua-stateless`。
+   * - ``codex_*.txt``
+     - 仅 ``--planner codex`` 生成：各轮的渲染输出，附属文件 ``.txt.stream.jsonl`` 保存 Codex 原始事件，``.txt.last`` 保存最后一条助手消息。在 ``--policy-mode stateless`` 下，每一轮都是独立的临时线程。详见 :ref:`pyrua-stateless`。
    * - ``trajectories/<task_id>/``
      - ``--record-trajectory`` 保存的任务记录及附件。探索模式的记录位于各 ``sessions/session_*/`` 目录下。详见 :doc:`flywheel`。
    * - ``episode.mp4``

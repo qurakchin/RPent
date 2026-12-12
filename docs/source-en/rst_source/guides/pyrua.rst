@@ -110,34 +110,44 @@ Stateless Mode
 ``--policy-mode stateless`` advances PyRUA one turn at a time. Each turn RPent
 rebuilds one prompt from the task, the recorded history of earlier Python
 cells, and the current observation; the planner then submits at most one
-Python cell. The conversation itself is not carried from turn to turn, so the
-prompt stays a bounded size on long tasks.
+Python cell. The conversation itself is not carried from turn to turn.
 
-Stateless Mode supports the ``api`` and ``codex`` planners only, and cannot be
-combined with ``--explore`` or ``--tui``. The :ref:`sandbox <pyrua-sandbox>`,
-``--no-am``, ``--code-timeout-s``, ``--code-max-calls``, and ``--no-images``
-work as in ``code`` mode.
+``--policy-mode stateless`` supports the ``api`` and ``codex`` planners only,
+and cannot be combined with ``--explore`` or ``--tui``. A stateless ``codex``
+run has no interactive port, so the Dashboard rejects it; start it from the
+CLI. The :ref:`sandbox <pyrua-sandbox>`, ``--no-am``, ``--code-timeout-s``,
+and ``--code-max-calls`` work as in ``code`` mode. ``--no-images`` also omits
+the camera images that are otherwise attached to each turn's observation.
 
 The Python namespace still persists across turns: variables, helper functions,
-and imports remain available in the next turn. Only a cell that times out,
-crashes, or is cancelled resets the namespace. Such a reset is recorded in the
-history the planner reads, so it can tell that its earlier variables are gone.
-Physical actions that already happened are never rolled back—check the robot
-state before continuing.
+and imports remain available in the next turn. Only a cell that times out, is
+cancelled, or fails with its Python worker resets the namespace. Such a reset
+is recorded in the history the planner reads, so it can tell that its earlier
+variables are gone. Physical actions that already happened are never rolled
+back—check the robot state before continuing.
 
-With ``codex``, pass ``--context-window`` to keep each rebuilt prompt inside a
-token budget; RPent compacts the oldest history entries first.
+Pass ``--context-window`` to keep each rebuilt prompt inside a token budget.
+RPent compacts the oldest history entries first, drops them if the prompt is
+still over budget, and always keeps the latest entry in full. Without this
+flag, ``api`` uses the model's context length, or 200K tokens when it is
+unavailable, and ``codex`` sends the full history on every turn.
+
+A stateless ``codex`` turn runs in an ephemeral thread with host skills,
+memories, and web search disabled and only RPent's ``python`` tool exposed.
+A run that keeps replying without submitting a cell ends after a few such
+turns, and its stop reason is ``no_code_budget``.
 
 .. code-block:: bash
 
    rpent --robot libero --libero-type pro \
      --suite libero_object_swap --task 2 --seed 0 \
      --planner codex --reasoning-effort low \
-     --policy-mode stateless --output-dir ./runs/pyrua-stateless
+     --policy-mode stateless --context-window 200000 \
+     --output-dir ./runs/pyrua-stateless
 
-A stateless ``codex`` run also writes ``codex_stateless_task_*.out`` in the
-output directory, with ``.out.stream.jsonl`` and ``.out.last`` sidecars; cell
-code and results stay under ``code_policy/`` as in :ref:`pyrua-run-records`.
+A ``codex`` run writes a ``codex_*.txt`` transcript in the output directory,
+with ``.txt.stream.jsonl`` and ``.txt.last`` sidecars; cell code and results
+stay under ``code_policy/`` as in :ref:`pyrua-run-records`.
 
 .. _pyrua-no-am:
 
@@ -196,6 +206,10 @@ Troubleshoot a Run
 - **A cell times out or exceeds its call limit.** Check ``code_policy/cell_*.json``.
   The defaults are 120 seconds, including tool calls, and 100 robot calls
   per cell. Set ``--code-timeout-s`` or ``--code-max-calls`` to adjust them.
+- **A stateless run ends without finishing.** Check the transcript's stop
+  reason: ``no_code_budget`` means the planner kept replying without submitting
+  a Python cell. A second ``python`` call within one turn is rejected, so put
+  the whole turn's actions in a single cell.
 
 If a cell times out or is cancelled, RPent stops the Python process,
 clears its variables, and waits for active robot calls to end. Completed

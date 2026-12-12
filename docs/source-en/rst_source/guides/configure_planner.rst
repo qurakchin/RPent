@@ -96,13 +96,14 @@ For example, set an Anthropic key, check the connection, and run a task:
 For a custom service, set the endpoint variable above or add ``--base-url`` to
 both the check and task commands. If both are set, ``--base-url`` takes precedence.
 
-For long conversations, the ``api`` planner (Pydantic AI) automatically compacts
-context once usage reaches 80% of the context window. By default, it detects the
-model's context length and falls back to 200K tokens when that length is
-unavailable; pass ``--context-window`` with an integer token count if your
-endpoint has a different limit. ``--context-window`` also applies to ``codex``
-with ``--policy-mode stateless``, where it bounds the prompt rebuilt for each
-turn (see :ref:`pyrua-stateless`).
+For long conversations, the ``api`` planner (Pydantic AI) automatically applies
+tiered compaction once usage reaches 80% of the context window. By default, it
+detects the model's context length and falls back to 200K tokens when that
+length is unavailable; pass ``--context-window`` with an integer token count if
+your endpoint has a different limit. This 80% compaction does not apply under
+``--policy-mode stateless``, which rebuilds each turn's prompt from the
+recorded history instead; there ``--context-window`` bounds the rebuilt prompt
+and also applies to ``codex`` (see :ref:`pyrua-stateless`).
 
 If the model supports only text, add ``--no-images``. The planner must then rely
 on textual state, which may reduce task performance.
@@ -402,7 +403,7 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - ``--max-tokens``
      - ``api`` only: token limit per response, default ``8192``.
    * - ``--context-window``
-     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable; stateless uses it as the budget for each turn's rebuilt prompt. Other planners reject this flag.
+     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. Outside stateless mode, ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable. Stateless uses it as the budget for each turn's rebuilt prompt, and without it ``api`` keeps the same default while ``codex`` sends the full history. Other planners reject this flag.
    * - ``--reasoning-effort``
      - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. API defaults to ``high``; others to ``none``.
 

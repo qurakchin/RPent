@@ -212,7 +212,9 @@ class ApiAgentLoop(Planner):
                 observation_collector=collector,
                 task_prompt=user_message,
                 system_prompt=system_prompt,
-                context_window=self.context_window,
+                context_window=_effective_context_window(
+                    self.model, self.context_window
+                ),
             )
         toolkit.set_tool_budget(max_turns)
         conversation_id = uuid4().hex
@@ -326,6 +328,13 @@ class ApiAgentLoop(Planner):
             if isinstance(toolkit, StatelessCodePolicyTools)
             else None
         )
+        if (
+            stateless_compaction is not None
+            and stateless_compaction.no_code_budget_exhausted
+            and finish_result is None
+            and session.stop_reason == "model_output"
+        ):
+            session.stop_reason = "no_code_budget"
         return PlannerResult(
             finish_result=finish_result,
             messages=adapter.messages,
@@ -463,6 +472,13 @@ class _SlidingWindowCompaction(SlidingWindowCompaction):
         )
 
 
+def _effective_context_window(model: Model, context_window: int | None) -> int:
+    """Resolve the window used for token budgets when the caller omitted one."""
+    if context_window is not None:
+        return context_window
+    return resolve_context_window(model) or DEFAULT_CONTEXT_WINDOW
+
+
 def _build_compaction(
     model: Model,
     *,
@@ -470,11 +486,7 @@ def _build_compaction(
     context_window: int | None = None,
 ) -> TieredCompaction:
     """Assemble tiered compaction: zero-LLM cleanup first, then incremental summary."""
-    effective_window = (
-        context_window
-        if context_window is not None
-        else resolve_context_window(model) or DEFAULT_CONTEXT_WINDOW
-    )
+    effective_window = _effective_context_window(model, context_window)
     max_part_tokens = max(512, min(30_000, int(effective_window * 0.25)))
     min_clear_tokens = max(1, min(12_000, int(effective_window * 0.05)))
     keep_tokens = max(256, min(24_000, int(effective_window * 0.20)))

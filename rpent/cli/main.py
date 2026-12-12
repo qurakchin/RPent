@@ -254,9 +254,11 @@ def _build_argparser() -> argparse.ArgumentParser:
         action="store_true",
         help="Omit images from API planner requests. With --policy-mode code "
         "or stateless, "
-        "omit tool images from Python cell replies for every supported planner. "
-        "Use for text-only models. The API planner's read_image then "
-        "returns the image name with a notice.",
+        "omit tool images from Python cell replies for every supported planner, "
+        "and under stateless also omit the camera images attached to each turn's "
+        "observation. "
+        "Use for text-only models. Outside stateless mode, the API planner's "
+        "read_image then returns the image name with a notice.",
     )
     ap.add_argument(
         "--planner-timeout-s",

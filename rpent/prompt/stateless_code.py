@@ -33,6 +33,10 @@ Python namespace.
 Submit at most one `python(code)` cell per turn. Any extra `python` tool call in
 the same turn is rejected; after your single cell completes, the harness captures
 fresh observations and begins the next turn with updated history.
+
+When the history exceeds the turn's context budget, the oldest entries are
+replaced by one-line placeholders or omitted altogether; the latest entry is
+always shown in full. Print anything you need to keep across turns.
 """
 
 NAMESPACE_AND_ROBOT_API = """
@@ -41,7 +45,8 @@ notebook: variables, helper functions, and imports survive from one turn to the
 next as long as `namespace_epoch` stays the same. Import `math` or `numpy` as
 needed.
 
-If a cell times out, crashes, or is cancelled, the worker restarts and
+If the Python worker fails, or a cell times out or is cancelled, the worker
+restarts and
 `namespace_epoch` increments. Previously defined Python variables and functions
 are discarded on a namespace reset, while physical actions already performed on
 the robot are never rolled back. Always inspect the current state before
@@ -62,8 +67,10 @@ grasp quality, or a scene change requires inspecting the updated images.
 
 COMPLETION_AND_SCORING = """
 Follow the task instruction verbatim and judge progress using the environment's
-public state, visual observations, or required operator verdict as described in
-the robot operating knowledge.
+public state, visual observations, or—when `request_scene_reset` and
+`request_operator_verdict` are registered as top-level tools—the required
+operator verdict described in the robot operating knowledge. Call those tools
+directly, not as methods on `robo`.
 
 Never infer physical task success from Python code executing without exceptions
 or from a primitive returning without error. Verify the actual post-action

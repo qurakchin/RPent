@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -188,9 +189,11 @@ class _ScriptedTurn:
         stream_factory: Callable[[], AsyncIterator[dict[str, Any]]],
         *,
         interrupt_error: Exception | None = None,
+        interrupt_delay_s: float | None = None,
     ) -> None:
         self._stream_factory = stream_factory
         self._interrupt_error = interrupt_error
+        self._interrupt_delay_s = interrupt_delay_s
         self.interrupt_calls = 0
 
     def stream(self) -> AsyncIterator[dict[str, Any]]:
@@ -198,6 +201,8 @@ class _ScriptedTurn:
 
     async def interrupt(self) -> None:
         self.interrupt_calls += 1
+        if self._interrupt_delay_s is not None:
+            await asyncio.sleep(self._interrupt_delay_s)
         if self._interrupt_error is not None:
             raise self._interrupt_error
 
@@ -702,6 +707,69 @@ async def test_codex_stateless_installs_tool_budget(tmp_path: Path) -> None:
     assert result.stop_reason == "completed"
     assert policy_tools.tool_calls_used == 1
     assert policy_tools.tool_limit_reached is True
+
+
+def test_codex_stateless_rejects_dashboard_interaction(tmp_path: Path) -> None:
+    """Stateless codex has no interaction port and must refuse one up front."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+    )
+
+    with pytest.raises(ValueError, match="no interaction port"):
+        planner.solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+            dashboard_interaction=SimpleNamespace(),
+        )
+
+
+def test_codex_stateless_unacknowledged_interrupt_does_not_end_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing interrupt acknowledgement must not be reported as a run timeout."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    monkeypatch.setattr(codex_driver, "_INTERRUPT_TIMEOUT_S", 0.01)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='done')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            policy_tools.execute_tool("python", {"code": code})
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream, interrupt_delay_s=5.0)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    planner = CodexPlanner(
+        output_dir=str(tmp_path),
+        repo_root=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        model="fake-codex",
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.error is None
+    assert result.finish_result is not None
 
 
 def test_disabled_host_skills_override_survives_symlink_cycle(

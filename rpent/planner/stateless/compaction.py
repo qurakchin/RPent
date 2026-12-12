@@ -38,8 +38,8 @@ from rpent.planner.stateless.observation import ObservationCollector
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 
 _NO_CODE_RETRY_PROMPT = (
-    "No Python cell was executed. Call the python tool to take action "
-    "or call finish() inside Python."
+    "No Python cell was executed. Call the python tool to take action, or call "
+    "robo.finish(...) inside Python when the task is complete."
 )
 
 
@@ -92,6 +92,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._history = history if history is not None else HistoryStore()
         self._turn = 0
         self._no_code_retries = 0
+        self._no_code_budget_exhausted = False
         self._pending_nudge = ""
         self._policy_tools.set_cell_callback(self._history.append_cell)
 
@@ -104,6 +105,11 @@ class StatelessCompaction(AbstractCapability[Any]):
     def turn(self) -> int:
         """Return the number of model requests prepared so far."""
         return self._turn
+
+    @property
+    def no_code_budget_exhausted(self) -> bool:
+        """Return whether the run ended without a finish after the no-code retries."""
+        return self._no_code_budget_exhausted
 
     def close(self) -> None:
         """Detach the cell-record callback from the underlying policy toolkit."""
@@ -181,5 +187,6 @@ class StatelessCompaction(AbstractCapability[Any]):
                         parts=[UserPromptPart(content=_NO_CODE_RETRY_PROMPT)]
                     )
                 )
+            self._no_code_budget_exhausted = True
 
         return result

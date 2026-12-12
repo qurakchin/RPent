@@ -378,6 +378,7 @@ def test_stateless_no_code_retry_records_notes_and_stops_when_exhausted(
     assert len(seen_texts) == 4
     assert result.finish_result is None
     assert result.error is None
+    assert result.stop_reason == "no_code_budget"
     # Subsequent turns include earlier assistant notes in Execution History.
     assert "### Turn 1 — Assistant Note" in seen_texts[1]
     assert "thinking without code #1" in seen_texts[1]
@@ -386,6 +387,45 @@ def test_stateless_no_code_retry_records_notes_and_stops_when_exhausted(
     # Each rebuilt request still carries the no-code instruction.
     for text in seen_texts[1:]:
         assert "No Python cell was executed" in text
+
+
+def test_stateless_history_budget_falls_back_to_the_model_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without ``--context-window`` the resolved model window still bounds history."""
+    policy_tools, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    seen_texts: list[str] = []
+    monkeypatch.setattr(
+        "rpent.planner.api_loop.resolve_context_window", lambda model: 40
+    )
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del info
+        text, _ = _extract_user_text_and_images(messages[0])
+        seen_texts.append(text)
+        if len(seen_texts) < 3:
+            yield _python_delta("robo.observe()\nprint('turn')")
+        else:
+            yield _python_delta("robo.finish(status='success', summary='done')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=6,
+    )
+
+    assert result.finish_result is not None
+    assert len(seen_texts) == 3
+    assert "omitted for context budget" in seen_texts[2]
 
 
 def test_stateless_rejects_non_stateless_toolkit(tmp_path: Path) -> None:
