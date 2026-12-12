@@ -87,10 +87,12 @@ API 规划器（直接调用模型 API）
 
 如果模型只支持文本，需加 ``--no-images``。规划器此时只能依赖文本状态，因此可能影响任务表现。
 
-请求参数覆盖（\ ``--model-settings``\ ）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+.. _planner-api-model-settings:
 
-对接自定义服务端点，或需要显式控制采样参数、``tool_choice`` 与厂商扩展字段时，可配合 ``--planner api`` 传入 ``--model-settings``\ （支持行内 JSON 对象或 ``@path/to/file.json``）。其他规划器会拒绝此参数，未知键也会直接报错。
+覆盖请求参数
+~~~~~~~~~~~~
+
+对接自定义服务端点，或需要调整采样参数、``tool_choice`` 及厂商扩展字段时，可配合 ``--planner api`` 使用 ``--model-settings``\ 。该参数支持行内 JSON 对象或 ``@path/to/file.json`` 文件；其他规划器会拒绝此参数，未知键也会报错。
 
 行内 JSON 示例（在无状态模式下启用 ``tool_choice: "auto"``\ ，省略顶层推理参数并通过 ``extra_body`` 关闭思考模式）：
 
@@ -115,7 +117,7 @@ API 规划器（直接调用模型 API）
    - ``parallel_tool_calls``\ ：布尔值。
    - ``omit_reasoning_effort``\ ：布尔值；为 ``true`` 时省略发送给服务方的顶层推理强度或思考参数。
    - ``tool_choice``\ ：仅允许在 ``--policy-mode stateless`` 下使用，且仅接受 ``"auto"``\ （不能写在 ``extra_body`` 内）。
-   - ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。当 ``extra_body.reasoning_effort`` 与生效的 ``--reasoning-effort`` 一致时允许使用；以下情况会报错拒绝：``omit_reasoning_effort`` 为 ``true``\ 、``extra_body.chat_template_kwargs.enable_thinking`` 为 ``false``\ 、顶层推理强度已被其他方式省略，或取值与 ``--reasoning-effort`` 不一致。
+   - ``extra_body``\ ：合并到服务方扩展请求体中的 JSON 对象。若包含 ``extra_body.reasoning_effort``\ ，其取值必须与生效的 ``--reasoning-effort`` 一致；当 ``omit_reasoning_effort`` 为 ``true``\ 、``extra_body.chat_template_kwargs.enable_thinking`` 为 ``false`` 或顶层推理强度已被省略时，传入该字段也会报错拒绝。
 
 .. _planner-claude-code:
 
@@ -374,11 +376,11 @@ RPent 需要 OpenCode 的 ``acp`` 子命令支持 ``--pure``，已测试版本�
    * - ``--max-turns``
      - 整个任务的 RPent 工具调用上限，默认 ``100``\ （``--policy-mode stateless`` 下为 ``120``）。追加消息和中断均不重置额度。
    * - ``--planner-timeout-s``
-     - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。默认按优先级取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``。
+     - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。常规模式下按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ 。在 ``--policy-mode stateless`` 下，未显式传入此参数时默认无整回合墙钟上限，改为由 ``CELL_TIMEOUT_S``\ （``api`` 默认 ``600`` 秒）和 ``CODEX_TIMEOUT_S``\ （``codex`` 默认 ``1800`` 秒，不读取 ``CELL_TIMEOUT_S``）控制单轮超时；显式传入 ``--planner-timeout-s`` 时仍作为整回合墙钟上限生效。
    * - ``--max-tokens``
      - 仅 ``api``：单次回复 token 上限，默认 ``8192``。
    * - ``--context-window``
-     - 上下文窗口上限（整数 token 数），适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝）。有状态 ``api`` 占用达 80% 时触发压缩，默认读取模型上下文长度（无法获取时回退到 200K）。无状态模式按 ``UTF-8 字节数 // 3`` 加每张附带图像 ``1200`` token 估算，``api`` 默认读取模型长度（回退 ``300000``），``codex`` 默认 ``300000``\ （详见 :ref:`pyrua-stateless`\ ）。
+     - 上下文窗口上限（整数 token 数），适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝）。有状态 ``api`` 占用达 80% 时触发压缩，默认读取模型上下文长度（无法获取时回退到 200K）。无状态模式下，``api`` 默认读取模型长度（回退 ``300000``），``codex`` 默认 ``300000``\ （详见 :ref:`pyrua-stateless`\ ）。
    * - ``--reasoning-effort``
      - 可选 ``none``、``low``、``medium``、``high``、``xhigh``，实际支持取决于后端和模型。``api`` 默认 ``high``，``--policy-mode stateless``\ （``api`` 与 ``codex``）默认 ``high``，其他 CLI/SDK 规划器默认 ``none``。
 

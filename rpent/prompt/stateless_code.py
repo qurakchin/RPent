@@ -30,6 +30,7 @@ Tool call formatting rules:
 - Always respond with a single tool call to `python` with JSON arguments `{"code": "..."}`; do not reply with plain text or markdown code fences instead of calling the tool.
 - Pass valid, self-contained Python source in the `code` string field with no extra keys and no surrounding ```python ... ``` fences.
 - Format `code` with real newlines and normal Python quotes; do not emit literal `\\n` sequences or backslash-escaped quotes inside the Python source.
+- Compound statements such as if/for/def must start on their own lines; do not put them after semicolons.
 """.strip()
 
 TURN_MODEL = f"""
@@ -200,6 +201,11 @@ def adapt_stateless_system_prompt(
         head = re.sub(
             r"(?<!tools\.mcp__rpent__)\bpython\(code\b",
             "tools.mcp__rpent__python(code",
+            head,
+        )
+        head = re.sub(
+            r"(?<!`)`python`(?!`)",
+            "`tools.mcp__rpent__python`",
             head,
         )
         if CODEX_ASYNC_TOOL_PROTOCOL not in head:

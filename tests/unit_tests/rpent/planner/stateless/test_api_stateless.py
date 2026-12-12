@@ -3009,3 +3009,588 @@ def test_stateless_repair_exhausted_preserves_full_turn_artifact(
     )
     assert turn_data["cells_in_turn"] == 0
     assert isinstance(turn_data["elapsed_s"], (int, float))
+
+
+def test_stateless_wall_budget_enforced_during_observation_and_tool_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-01: wall_timeout_s bounds both ObservationCollector.collect() and CallToolsNode."""
+    import time as time_mod
+
+    # Case 1: Slow observation collection hits wall_timeout_s.
+    policy_obs, _, fake_obs, _ = _make_stateless_toolkit(
+        tmp_path / "obs_timeout", include_image=False
+    )
+    cancel_obs_calls = 0
+
+    def _cancel_obs() -> bool:
+        nonlocal cancel_obs_calls
+        cancel_obs_calls += 1
+        return True
+
+    monkeypatch.setattr(policy_obs, "cancel_active_and_wait", _cancel_obs)
+
+    def _slow_collect(self: ObservationCollector) -> ObservationSnapshot:
+        del self
+        time_mod.sleep(0.4)
+        return ObservationSnapshot(state={}, text="{}")
+
+    async def _unreachable(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ObservationCollector, "collect", _slow_collect)
+        res_obs = ApiAgentLoop(
+            model=FunctionModel(stream_function=_unreachable),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+            no_images=True,
+            timeout_s=0.12,
+        ).solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_obs,
+            max_turns=3,
+        )
+    assert res_obs.stop_reason == "wall_budget_exhausted"
+    assert res_obs.stop_info is not None
+    assert res_obs.stop_info["category"] == "timeout"
+    assert cancel_obs_calls >= 1
+    assert fake_obs.executed_code == []
+    turn1_obs = json.loads(
+        (tmp_path / "obs_timeout" / "stateless" / "turn_0001.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert turn1_obs["stop_reason"] == "wall_budget_exhausted"
+
+    # Case 2: Slow tool execution (CallToolsNode) hits wall_timeout_s and cancels active tool.
+    policy_tool, _, fake_tool, _ = _make_stateless_toolkit(
+        tmp_path / "tool_timeout", include_image=False
+    )
+    cancel_tool_calls = 0
+
+    def _cancel_tool() -> bool:
+        nonlocal cancel_tool_calls
+        cancel_tool_calls += 1
+        return True
+
+    monkeypatch.setattr(policy_tool, "cancel_active_and_wait", _cancel_tool)
+
+    def _slow_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
+        del code, timeout_s
+        time_mod.sleep(0.4)
+        return {
+            "cell": 1,
+            "namespace_epoch": 0,
+            "stdout": "",
+            "stderr": "",
+            "exception": None,
+            "interrupted": False,
+            "timed_out": False,
+            "namespace_reset": False,
+        }
+
+    fake_tool.execute = _slow_execute  # type: ignore[method-assign]
+
+    async def _run_slow_cell(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("x = 1")
+
+    res_tool = ApiAgentLoop(
+        model=FunctionModel(stream_function=_run_slow_cell),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        timeout_s=0.15,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tool,
+        max_turns=3,
+    )
+    assert res_tool.stop_reason == "wall_budget_exhausted"
+    assert res_tool.stop_info is not None
+    assert res_tool.stop_info["category"] == "timeout"
+    assert cancel_tool_calls >= 1
+
+
+def test_stateless_after_node_run_handles_malformed_tool_call_json_and_repairs(
+    tmp_path: Path,
+) -> None:
+    """R2-04: malformed JSON tool args fall back to {'_raw_args': ...} in transcript and allow repair."""
+    from pydantic_ai import CallToolsNode, ModelRequestNode, RunUsage
+
+    # Direct _Session.after_node_run test: ToolCallPart with raw broken JSON raises ValueError in args_as_dict().
+    fake_toolkit = SimpleNamespace(
+        messages=[],
+        capture=None,
+        finish_result=None,
+        tool_calls=0,
+        dashboard_events=NullDashboardEventSink(),
+    )
+    session = api_loop_module._Session(
+        fake_toolkit,  # type: ignore[arg-type]
+        "conv-1",
+        interactive=False,
+        stateless=True,
+    )
+    req_node = ModelRequestNode(
+        request=ModelRequest(parts=[UserPromptPart(content="go")])
+    )
+
+    class _RaisingToolCallPart(ToolCallPart):
+        def args_as_dict(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            raise ValueError("EOF while parsing JSON")
+
+    bad_part = _RaisingToolCallPart(
+        tool_name="python", args='{"code": ', tool_call_id="bad_1"
+    )
+    call_node = CallToolsNode(model_response=ModelResponse(parts=[bad_part]))
+    fake_ctx = SimpleNamespace(usage=RunUsage())
+    asyncio.run(
+        session.after_node_run(
+            fake_ctx,  # type: ignore[arg-type]
+            node=req_node,
+            result=call_node,
+        )
+    )
+    assert fake_toolkit.messages == [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "bad_1",
+                    "name": "python",
+                    "input": {"_raw_args": '{"code": '},
+                }
+            ],
+        }
+    ]
+
+    # End-to-end repair after malformed tool arguments.
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {0: DeltaToolCall(name="python", json_args='{"code": ')}
+        else:
+            yield _python_delta(
+                "robo.finish(status='success', summary='repaired json')"
+            )
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=4,
+    )
+
+    assert calls == 2
+    assert result.stop_reason == "finish"
+    assert result.finish_result is not None
+    assert result.finish_result["status"] == "success"
+
+
+def test_stateless_call_tools_host_error_and_tool_cancelled_stop_immediately(
+    tmp_path: Path,
+) -> None:
+    """P1-01 & P1-03: host error and tool_cancelled stop immediately; turn artifact includes code & execution."""
+    from pydantic_ai import CallToolsNode, ModelRequestNode
+    from pydantic_ai.messages import ToolReturnPart
+    from pydantic_graph import End
+
+    # Case 1: Host exception inside execute() produces stop_reason='host_error' + enriched turn artifact.
+    policy_err, _, fake_err, _ = _make_stateless_toolkit(
+        tmp_path / "host_err", include_image=False
+    )
+
+    def _boom_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
+        del code, timeout_s
+        raise RuntimeError("worker ipc crashed")
+
+    fake_err.execute = _boom_execute  # type: ignore[method-assign]
+    model_calls = 0
+
+    async def respond_err(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        yield _python_delta("robo.read_pose()")
+
+    res_err = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond_err),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_err,
+        max_turns=4,
+    )
+    assert model_calls == 1
+    assert res_err.stop_reason == "host_error"
+    assert res_err.finish_result is None
+    assert res_err.error is not None and "worker ipc crashed" in res_err.error
+    assert res_err.stop_info is not None
+    assert res_err.stop_info["category"] == "error"
+    assert res_err.stop_info["error_preceded_cancel"] is True
+    assert res_err.stop_info["allow_new_session"] is False
+
+    turn1 = json.loads(
+        (tmp_path / "host_err" / "stateless" / "turn_0001.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert turn1["stop_reason"] == "host_error"
+    assert "worker ipc crashed" in str(turn1["error"])
+    assert turn1["code"] == "robo.read_pose()"
+    assert turn1["execution"]["stop_reason"] == "error"
+    assert turn1["execution"]["calls_count"] == 0
+    assert turn1["execution"]["finished"] is False
+    assert isinstance(turn1["execution"]["cell_id"], int)
+    assert isinstance(turn1["execution"]["elapsed_s"], (int, float))
+
+    # Case 2: ToolReturnPart with code='tool_cancelled' (without cell_interrupted) stops as cancelled.
+    policy_cancel, _, _, _ = _make_stateless_toolkit(
+        tmp_path / "tool_cancel", include_image=False
+    )
+    collector = ObservationCollector(
+        policy_cancel, no_images=True, policy_tools=policy_cancel
+    )
+    compaction = StatelessCompaction(
+        policy_tools=policy_cancel,
+        observation_collector=collector,
+        task_prompt=TASK_PROMPT,
+        system_prompt=SYSTEM_PROMPT,
+        output_dir=tmp_path / "tool_cancel",
+    )
+    compaction._turn = 1
+    call_node = CallToolsNode(
+        model_response=ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="python", args='{"code": "x = 1"}', tool_call_id="c1"
+                )
+            ]
+        )
+    )
+    cancelled_return = ModelRequestNode(
+        request=ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name="python",
+                    content={"code": "tool_cancelled", "error": "cancelled by host"},
+                    tool_call_id="c1",
+                )
+            ]
+        )
+    )
+
+    async def _handler(_node: Any) -> Any:
+        return cancelled_return
+
+    out = asyncio.run(
+        compaction.wrap_node_run(
+            SimpleNamespace(),  # type: ignore[arg-type]
+            node=call_node,
+            handler=_handler,
+        )
+    )
+    assert isinstance(out, End)
+    assert compaction.terminal_stop_reason == "cancelled"
+    assert compaction.terminal_stop_info is not None
+    assert compaction.terminal_stop_info["category"] == "cancelled"
+    assert compaction.terminal_stop_info["process_interrupted"] is True
+    compaction.close()
+
+
+def test_stateless_invalid_tool_call_exhaustion_stops_with_error_not_model_output(
+    tmp_path: Path,
+) -> None:
+    """P1-02: repeated invalid tool calls terminate as model_returned_without_code with error."""
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    calls = 0
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal calls
+        calls += 1
+        yield {
+            0: DeltaToolCall(name="python", json_args=json.dumps({"code": "x = 1"})),
+            1: DeltaToolCall(name="python", json_args=json.dumps({"code": "y = 2"})),
+        }
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=8,
+    )
+
+    assert calls == 4
+    assert fake_session.executed_code == []
+    assert result.finish_result is None
+    assert result.stop_reason == "model_returned_without_code"
+    assert result.stop_info is not None
+    assert result.stop_info["category"] == "error"
+    assert result.error is not None
+    assert "Expected exactly one 'python' tool call per turn" in result.error
+
+
+def test_stateless_tool_choice_auto_truncated_plain_text_stops_as_response_truncated(
+    tmp_path: Path,
+) -> None:
+    """R2-16: tool_choice='auto' plain-text truncation (finish_reason='length') is caught and not labeled model_output."""
+    from contextlib import asynccontextmanager
+
+    policy_tools, _, fake_session, _ = _make_stateless_toolkit(
+        tmp_path, include_image=False
+    )
+    calls = 0
+
+    async def respond_truncated(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        del messages, info
+        nonlocal calls
+        calls += 1
+        yield "partial response cut off by max tokens"
+
+    class _TruncatedFunctionModel(FunctionModel):
+        @asynccontextmanager
+        async def request_stream(self, *args: Any, **kwargs: Any):
+            async with super().request_stream(*args, **kwargs) as stream:
+                orig_get = stream.get
+
+                def _get_truncated() -> ModelResponse:
+                    resp = orig_get()
+                    resp.finish_reason = "length"
+                    return resp
+
+                stream.get = _get_truncated  # type: ignore[method-assign]
+                yield stream
+
+    result = ApiAgentLoop(
+        model=_TruncatedFunctionModel(stream_function=respond_truncated),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        model_overrides=ModelRequestOverrides(tool_choice="auto"),
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=6,
+    )
+
+    assert calls == 4
+    assert fake_session.executed_code == []
+    assert result.stop_reason == "response_truncated"
+    assert result.stop_info is not None
+    assert result.stop_info["category"] == "budget"
+
+
+def test_stateless_repair_tail_retains_all_turn_attempts_without_leaking_prior_turn(
+    tmp_path: Path,
+) -> None:
+    """P2-06: repair tail preserves every (ModelResponse, RetryPromptPart) pair in the current turn only."""
+    from pydantic_ai.messages import ToolReturnPart
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    collector = ObservationCollector(
+        policy_tools, no_images=True, policy_tools=policy_tools
+    )
+    compaction = StatelessCompaction(
+        policy_tools=policy_tools,
+        observation_collector=collector,
+        task_prompt=TASK_PROMPT,
+        system_prompt=SYSTEM_PROMPT,
+    )
+    dummy_model = FunctionModel(lambda _m, _i: ModelResponse(parts=[]))
+
+    # Turn 1 base request.
+    turn1_base = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart(content=SYSTEM_PROMPT),
+                UserPromptPart(content="turn 1"),
+            ]
+        )
+    ]
+    turn1_bad = ModelResponse(
+        parts=[
+            ToolCallPart(
+                tool_name="python", args='{"code": "def bad(:"}', tool_call_id="t1_1"
+            )
+        ]
+    )
+    turn1_retry = ModelRequest(
+        parts=[
+            RetryPromptPart(
+                content="SyntaxError t1", tool_name="python", tool_call_id="t1_1"
+            )
+        ]
+    )
+    turn1_ok = ModelResponse(
+        parts=[
+            ToolCallPart(
+                tool_name="python", args='{"code": "x = 1"}', tool_call_id="t1_2"
+            )
+        ]
+    )
+    turn1_return = ModelRequest(
+        parts=[
+            ToolReturnPart(
+                tool_name="python", content={"ok": True}, tool_call_id="t1_2"
+            )
+        ]
+    )
+
+    # Turn 2 base + two consecutive repair attempts.
+    turn2_base = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart(content=SYSTEM_PROMPT),
+                UserPromptPart(content="turn 2"),
+            ]
+        )
+    ]
+    turn2_bad1 = ModelResponse(
+        parts=[
+            ToolCallPart(
+                tool_name="python", args='{"code": "def a(:"}', tool_call_id="t2_1"
+            )
+        ]
+    )
+    turn2_retry1 = ModelRequest(
+        parts=[
+            RetryPromptPart(
+                content="SyntaxError 1", tool_name="python", tool_call_id="t2_1"
+            )
+        ]
+    )
+    turn2_bad2 = ModelResponse(
+        parts=[
+            ToolCallPart(
+                tool_name="python", args='{"code": "def b(:"}', tool_call_id="t2_2"
+            )
+        ]
+    )
+    turn2_retry2 = ModelRequest(
+        parts=[
+            RetryPromptPart(
+                content="SyntaxError 2", tool_name="python", tool_call_id="t2_2"
+            )
+        ]
+    )
+
+    compaction._turn = 2
+    compaction._in_repair = True
+    compaction._turn_base_messages = list(turn2_base)
+    req_ctx = ModelRequestContext(
+        model=dummy_model,
+        messages=[
+            *turn1_base,
+            turn1_bad,
+            turn1_retry,
+            turn1_ok,
+            turn1_return,
+            turn2_bad1,
+            turn2_retry1,
+            turn2_bad2,
+            turn2_retry2,
+        ],
+        model_settings={},
+        model_request_parameters=ModelRequestParameters(),
+    )
+
+    updated = asyncio.run(
+        compaction.before_model_request(SimpleNamespace(), req_ctx)  # type: ignore[arg-type]
+    )
+    assert updated.messages == [
+        *turn2_base,
+        turn2_bad1,
+        turn2_retry1,
+        turn2_bad2,
+        turn2_retry2,
+    ]
+    compaction.close()
+
+
+def test_stateless_api_loop_preserves_model_returned_without_code_over_planner_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-06: UnexpectedModelBehavior raised after terminal_stop_reason='model_returned_without_code' preserves it."""
+    from pydantic_ai.exceptions import UnexpectedModelBehavior
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    async def _fail_with_repair_exhausted(
+        self: StatelessCompaction,
+        ctx: Any,
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        del ctx, request_context
+        msg = "model did not submit valid source after 3 repair attempt(s): bad json"
+        self._terminate_repair_exhausted(msg)
+        raise UnexpectedModelBehavior(msg)
+
+    monkeypatch.setattr(
+        StatelessCompaction,
+        "before_model_request",
+        _fail_with_repair_exhausted,
+    )
+
+    async def _unused(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='unused')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_unused),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "model_returned_without_code"
+    assert result.stop_info is not None
+    assert result.stop_info["category"] == "error"
+    assert result.error is not None and "3 repair attempt(s)" in result.error

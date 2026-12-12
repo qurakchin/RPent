@@ -105,14 +105,16 @@ endpoint has a different limit.
 If the model supports only text, add ``--no-images``. The planner must then rely
 on textual state, which may reduce task performance.
 
-Request-Parameter Overrides (``--model-settings``)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+.. _planner-api-model-settings:
+
+Override Request Parameters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When connecting to custom endpoints or models that require specific sampling
 parameters, ``tool_choice``, or provider-specific fields, pass
 ``--model-settings`` with ``--planner api`` as an inline JSON object or
-``@path/to/file.json``. Other planners reject this flag, and unknown keys fail
-closed.
+``@path/to/file.json``. Other planners reject this flag, and unknown keys are
+rejected with an error.
 
 Inline JSON example (enabling ``tool_choice: "auto"`` in stateless mode and
 omitting top-level reasoning effort while disabling thinking via
@@ -142,11 +144,11 @@ Or load the same settings from a JSON file:
    - ``tool_choice``: only allowed with ``--policy-mode stateless`` and only
      accepts ``"auto"`` (must not be set inside ``extra_body``).
    - ``extra_body``: JSON object merged into provider-specific request fields.
-     ``extra_body.reasoning_effort`` is allowed when it matches the effective
-     ``--reasoning-effort`` value. It is rejected if ``omit_reasoning_effort``
-     is ``true``, ``extra_body.chat_template_kwargs.enable_thinking`` is
-     ``false``, reasoning effort is otherwise omitted, or its value differs
-     from ``--reasoning-effort``.
+     If ``extra_body.reasoning_effort`` is set, it must match the effective
+     ``--reasoning-effort`` value; it is also rejected when
+     ``omit_reasoning_effort`` is ``true``,
+     ``extra_body.chat_template_kwargs.enable_thinking`` is ``false``, or
+     reasoning effort is otherwise omitted.
 
 .. _planner-claude-code:
 
@@ -461,11 +463,11 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - ``--max-turns``
      - RPent tool-call budget for the whole task, default ``100`` (``120`` with ``--policy-mode stateless``). Follow-up messages and interrupts do not reset it.
    * - ``--planner-timeout-s``
-     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``.
+     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. With ``--policy-mode stateless``, omitting this flag sets no episode wall-clock limit; instead, ``CELL_TIMEOUT_S`` (default ``600`` s for ``api``) and ``CODEX_TIMEOUT_S`` (default ``1800`` s for ``codex``; does not read ``CELL_TIMEOUT_S``) control the per-turn timeout. Passing ``--planner-timeout-s`` explicitly still enforces an episode wall-clock limit.
    * - ``--max-tokens``
      - ``api`` only: token limit per response, default ``8192``.
    * - ``--context-window``
-     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable). In ``stateless`` mode (estimated as ``UTF-8 bytes // 3`` plus ``1200`` tokens per attached image), ``api`` uses the model's context length (fallback ``300000``) and ``codex`` defaults to ``300000`` (see :ref:`pyrua-stateless`).
+     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable). In ``stateless`` mode, ``api`` defaults to the model's context length (fallback ``300000``) and ``codex`` defaults to ``300000`` (see :ref:`pyrua-stateless`).
    * - ``--reasoning-effort``
      - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. Defaults to ``high`` for ``api``, ``high`` for ``--policy-mode stateless`` (``api`` and ``codex``), and ``none`` for other CLI/SDK planners.
 

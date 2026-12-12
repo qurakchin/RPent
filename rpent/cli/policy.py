@@ -35,6 +35,13 @@ if TYPE_CHECKING:
 
 STATELESS_PLANNERS: tuple[str, ...] = ("api", "codex")
 
+#: CLI defaults for non-stateless (``tools`` / ``code``) policy modes.
+STANDARD_MODE_DEFAULTS: dict[str, object] = {
+    "max_turns": 100,
+    "code_timeout_s": 120.0,
+    "code_max_calls": 100,
+}
+
 #: CLI defaults that ``--policy-mode stateless`` applies before parsing.
 STATELESS_MODE_DEFAULTS: dict[str, object] = {
     "max_turns": 120,
@@ -42,6 +49,13 @@ STATELESS_MODE_DEFAULTS: dict[str, object] = {
     "code_max_calls": 32,
     "reasoning_effort": "high",
 }
+
+
+def resolve_codex_sandbox(explicit_value: str | None, *, policy_mode: str) -> str:
+    """Resolve effective Codex sandbox without mutating CLI ``args`` in-place."""
+    if explicit_value is not None:
+        return explicit_value
+    return "read-only" if policy_mode == "stateless" else "full-access"
 
 
 def validate_model_settings(args: Namespace) -> ModelRequestOverrides | None:

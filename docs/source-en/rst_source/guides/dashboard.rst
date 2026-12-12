@@ -76,14 +76,7 @@ The Dashboard supports the ``api``, ``claude_code``, ``codex``, ``gemini_cli``, 
 Configure ``--planner`` and ``--model`` on the command line as for a normal
 run; see :doc:`configure_planner`.
 
-``--dashboard`` can also be combined with ``--policy-mode stateless`` when
-using the ``api`` or ``codex`` planner (for example,
-``rpent --robot libero --dashboard --planner codex --policy-mode stateless`` or
-``rpent --robot libero --dashboard --planner api --model anthropic:claude-opus-4-8 --policy-mode stateless``).
-With ``--policy-mode stateless``, the Dashboard only supports running the
-initial task and interrupting it; in-run follow-up messages and post-run
-multi-turn follow-ups are not supported. See :ref:`pyrua-stateless` for
-stateless mode defaults and requirements.
+With ``api`` or ``codex``, ``--dashboard`` also supports ``--policy-mode stateless`` for running and interrupting the initial task, without in-run or post-run follow-up messages (see :ref:`pyrua-stateless`).
 
 Start a Session and Submit a Task
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -755,3 +755,45 @@ def test_clamped_wall_detects_wrapped_sdk_timeout_errors() -> None:
         assert stats.attempts[-1].get("clamped_wall") is True
 
     asyncio.run(_run())
+
+
+def test_extract_error_signals_tracks_context_suppress_and_cycles() -> None:
+    # Implicit __context__ (not suppressed) is inspected for error classification.
+    try:
+        try:
+            raise _StatusError("rate limited", status_code=429)
+        except _StatusError:
+            raise RuntimeError("wrapper without explicit cause")
+    except RuntimeError as exc:
+        assert exc.__cause__ is None
+        assert exc.__context__ is not None
+        assert classify_error(exc) == "transient"
+        assert is_transient_exception(exc) is True
+
+    # Non-retryable __context__ takes precedence over transient outer message.
+    try:
+        try:
+            raise _StatusError("invalid key", status_code=401)
+        except _StatusError:
+            raise RuntimeError("stream disconnected")
+    except RuntimeError as exc:
+        assert classify_error(exc) == "non_retryable"
+        assert is_transient_exception(exc) is False
+
+    # Suppressed __context__ (`raise ... from None`) is NOT inspected.
+    try:
+        try:
+            raise _StatusError("upstream 503", status_code=503)
+        except _StatusError:
+            raise ValueError("local validation error") from None
+    except ValueError as exc:
+        assert exc.__suppress_context__ is True
+        assert classify_error(exc) == "unknown"
+        assert is_transient_exception(exc) is False
+
+    # Cyclic __cause__ / __context__ references terminate safely without recursion error.
+    a = RuntimeError("outer")
+    b = RuntimeError("inner")
+    a.__cause__ = b
+    b.__context__ = a
+    assert classify_error(a) == "unknown"

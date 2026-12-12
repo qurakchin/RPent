@@ -122,14 +122,25 @@ T = TypeVar("T")
 
 
 def _extract_error_signals(
-    value: Any, *, http_statuses: set[int], texts: list[str], depth: int = 0
+    value: Any,
+    *,
+    http_statuses: set[int],
+    texts: list[str],
+    depth: int = 0,
+    seen: set[int] | None = None,
 ) -> None:
     if value is None or depth > 6:
         return
     if isinstance(value, str):
         texts.append(value)
         return
+    if seen is None:
+        seen = set()
     if isinstance(value, BaseException):
+        obj_id = id(value)
+        if obj_id in seen:
+            return
+        seen.add(obj_id)
         texts.append(str(value))
         for key in ("status_code", "http_status_code", "httpStatusCode"):
             if type(raw := getattr(value, key, None)) is int:
@@ -140,23 +151,49 @@ def _extract_error_signals(
         body = getattr(value, "body", None)
         if body is not None:
             _extract_error_signals(
-                body, http_statuses=http_statuses, texts=texts, depth=depth + 1
+                body,
+                http_statuses=http_statuses,
+                texts=texts,
+                depth=depth + 1,
+                seen=seen,
             )
         cause = getattr(value, "__cause__", None)
         if cause is not None and cause is not value:
             _extract_error_signals(
-                cause, http_statuses=http_statuses, texts=texts, depth=depth + 1
+                cause,
+                http_statuses=http_statuses,
+                texts=texts,
+                depth=depth + 1,
+                seen=seen,
             )
+        if not getattr(value, "__suppress_context__", False):
+            context = getattr(value, "__context__", None)
+            if context is not None and context is not value and context is not cause:
+                _extract_error_signals(
+                    context,
+                    http_statuses=http_statuses,
+                    texts=texts,
+                    depth=depth + 1,
+                    seen=seen,
+                )
         return
     if not isinstance(value, Mapping):
         return
+    obj_id = id(value)
+    if obj_id in seen:
+        return
+    seen.add(obj_id)
     for key in _STATUS_FIELD_KEYS:
         if type(raw := value.get(key)) is int:
             http_statuses.add(raw)
     for key in _TEXT_FIELD_KEYS:
         if (nested := value.get(key)) is not None:
             _extract_error_signals(
-                nested, http_statuses=http_statuses, texts=texts, depth=depth + 1
+                nested,
+                http_statuses=http_statuses,
+                texts=texts,
+                depth=depth + 1,
+                seen=seen,
             )
 
 

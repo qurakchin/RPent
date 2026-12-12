@@ -561,9 +561,17 @@ class ApiAgentLoop(Planner):
                     session.diagnostics.append(str(stop_info["detail"]))
             elif (
                 stop_reason
-                not in {"planner_error", "response_truncated", "timeout", "cancelled"}
-                and prior_terminal_reason is not None
-            ):
+                not in {
+                    "planner_error",
+                    "response_truncated",
+                    "timeout",
+                    "cancelled",
+                }
+                or (
+                    stop_reason == "planner_error"
+                    and prior_terminal_reason == "model_returned_without_code"
+                )
+            ) and prior_terminal_reason is not None:
                 stop_reason = prior_terminal_reason
                 stop_info = prior_terminal_info or build_stop_info(
                     reason=stop_reason,
@@ -1419,12 +1427,16 @@ class _Session(AbstractCapability):
                 elif isinstance(part, ThinkingPart) and part.content:
                     content.append({"type": "thinking", "thinking": part.content})
                 elif isinstance(part, ToolCallPart):
+                    try:
+                        tool_input = part.args_as_dict()
+                    except (ValueError, TypeError, AssertionError):
+                        tool_input = {"_raw_args": part.args}
                     content.append(
                         {
                             "type": "tool_use",
                             "id": part.tool_call_id,
                             "name": part.tool_name,
-                            "input": part.args_as_dict(),
+                            "input": tool_input,
                         }
                     )
             self.toolkit.messages.append({"role": "assistant", "content": content})

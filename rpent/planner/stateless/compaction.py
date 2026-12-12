@@ -50,6 +50,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     RetryPromptPart,
     SystemPromptPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
@@ -57,6 +58,7 @@ from pydantic_ai.result import FinalResult
 from pydantic_ai.tools import ToolDefinition
 from pydantic_graph import End
 
+from rpent.planner.base import cancel_and_wait
 from rpent.planner.model_settings import (
     ModelRequestOverrides,
     apply_model_request_overrides,
@@ -116,6 +118,25 @@ def _extract_plain_text(node: AgentNode[Any], result: End[FinalResult[Any]]) -> 
     if isinstance(node, CallToolsNode):
         return _extract_response_text(node.model_response.parts)
     return ""
+
+
+def _extract_tool_cancelled_detail(result: NodeResult[Any]) -> str | None:
+    """Return cancellation detail if ``result`` contains a ``tool_cancelled`` ToolReturnPart."""
+    if not isinstance(result, ModelRequestNode):
+        return None
+    for part in result.request.parts:
+        if not isinstance(part, ToolReturnPart):
+            continue
+        payload: Any = part.content
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                continue
+        if isinstance(payload, dict) and payload.get("code") == "tool_cancelled":
+            detail = payload.get("error") or payload.get("message")
+            return str(detail) if detail else "tool execution cancelled"
+    return None
 
 
 def _has_trailing_retry_pair(
@@ -302,6 +323,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._terminal_stop_reason: str | None = None
         self._terminal_stop_info: dict[str, Any] | None = None
         self._native_finish_result: dict[str, Any] | None = None
+        self._last_model_response: ModelResponse | None = None
         self._in_node_retry = False
         self._policy_tools.set_cell_callback(self._on_cell_record)
 
@@ -535,6 +557,48 @@ class StatelessCompaction(AbstractCapability[Any]):
             },
         )
 
+    async def _terminate_wall_budget_timeout(
+        self,
+        *,
+        phase: str,
+        cancel_active: bool = False,
+    ) -> End[FinalResult[Any]]:
+        cleanup_complete = True
+        if cancel_active:
+            cancel_fn = getattr(self._policy_tools, "cancel_active_and_wait", None)
+            if callable(cancel_fn):
+                try:
+                    drained = await cancel_and_wait(cancel_fn)
+                    if drained is False:
+                        cleanup_complete = False
+                except Exception as exc:
+                    cleanup_complete = False
+                    logger.warning(
+                        "policy_tools.cancel_active_and_wait() failed during wall timeout: %s",
+                        exc,
+                    )
+        wall_s = (
+            self._retry_budget.wall_timeout_s
+            if self._retry_budget is not None
+            else None
+        )
+        budget_label = f" {wall_s:g}s" if wall_s is not None else ""
+        detail = (
+            f"episode wall budget{budget_label} exhausted during turn {self._turn} "
+            f"{phase}"
+        )
+        self._set_terminal_stop(
+            "wall_budget_exhausted",
+            category="timeout",
+            detail=detail,
+            cleanup_complete=cleanup_complete,
+        )
+        self._save_early_stop_turn(
+            stop_reason="wall_budget_exhausted",
+            error=detail,
+        )
+        return End(FinalResult(output=detail))
+
     def _tool_limit_reached(self) -> bool:
         if self._max_turns is None:
             return False
@@ -639,20 +703,25 @@ class StatelessCompaction(AbstractCapability[Any]):
 
         if self._in_repair and self._turn_base_messages is not None:
             tail_start: int | None = None
-            for idx in range(len(request_context.messages) - 1, -1, -1):
+            idx = len(request_context.messages) - 1
+            while idx >= 1:
                 msg = request_context.messages[idx]
-                if isinstance(msg, ModelRequest) and any(
-                    isinstance(part, RetryPromptPart) for part in msg.parts
+                prev = request_context.messages[idx - 1]
+                if (
+                    isinstance(msg, ModelRequest)
+                    and any(isinstance(part, RetryPromptPart) for part in msg.parts)
+                    and isinstance(prev, ModelResponse)
                 ):
-                    if idx > 0 and isinstance(
-                        request_context.messages[idx - 1], ModelResponse
-                    ):
-                        tail_start = idx - 1
-                        break
+                    tail_start = idx - 1
+                    idx -= 2
+                    continue
+                if tail_start is not None:
+                    break
+                idx -= 1
             if tail_start is None:
-                for idx in range(len(request_context.messages) - 1, -1, -1):
-                    if isinstance(request_context.messages[idx], ModelResponse):
-                        tail_start = idx
+                for i in range(len(request_context.messages) - 1, -1, -1):
+                    if isinstance(request_context.messages[i], ModelResponse):
+                        tail_start = i
                         break
             if tail_start is not None:
                 repair_tail = list(request_context.messages[tail_start:])
@@ -699,6 +768,18 @@ class StatelessCompaction(AbstractCapability[Any]):
         request_context.messages = list(messages)
         self._apply_model_overrides(request_context)
         return request_context
+
+    async def after_model_request(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        """Record the latest model response for finish_reason checks on End results."""
+        del ctx, request_context
+        self._last_model_response = response
+        return response
 
     async def wrap_model_request(
         self,
@@ -820,72 +901,100 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._artifacts.save_turn(self._turn, payload)
 
     def _retry_or_end_no_code(
-        self, *, hint: str, fallback_output: str
+        self,
+        *,
+        hint: str,
+        fallback_output: str,
+        protocol_violation: bool = False,
     ) -> NodeResult[Any]:
         self._in_repair = False
         self._repair_attempts = 0
         if self._no_code_retries < self._max_no_code_retries:
             self._no_code_retries += 1
             self._pending_instruction = hint
-            self._save_no_code_retry_turn(retry_reason="no_code", hint=hint)
+            self._save_no_code_retry_turn(
+                retry_reason="invalid_tool_call" if protocol_violation else "no_code",
+                hint=hint,
+            )
             return ModelRequestNode(
                 request=ModelRequest(parts=[UserPromptPart(content=hint)])
             )
+        if protocol_violation:
+            self._set_terminal_stop(
+                "model_returned_without_code",
+                category="error",
+                detail=fallback_output,
+                result_delivery_complete=False,
+                allow_new_session=False,
+            )
+            self._save_early_stop_turn(
+                stop_reason="model_returned_without_code",
+                error=fallback_output,
+            )
+            return End(FinalResult(output=fallback_output))
         self._set_terminal_stop("model_output", detail=fallback_output)
         self._save_early_stop_turn(stop_reason="model_output", error=None)
         return End(FinalResult(output=fallback_output))
+
+    def _handle_abnormal_finish_reason(
+        self, response: ModelResponse
+    ) -> NodeResult[Any] | None:
+        finish_reason = getattr(response, "finish_reason", None)
+        if finish_reason in _ALLOWED_FINISH_REASONS:
+            return None
+        reason_str = str(finish_reason)
+        self._abnormal_finish_reasons.append((self._turn, reason_str))
+        is_truncated = finish_reason == "length"
+        err_msg = (
+            "model response truncated (finish_reason=length)"
+            if is_truncated
+            else f"unexpected model finish_reason={finish_reason!r}"
+        )
+        logger.warning("Stateless turn %d: %s", self._turn, err_msg)
+        text = _extract_response_text(response.parts)
+        if text:
+            self._history.append_note(self._turn, text)
+        if self._no_code_retries < self._max_no_code_retries:
+            self._no_code_retries += 1
+            self._in_repair = False
+            self._repair_attempts = 0
+            hint = (
+                f"Previous response ended abnormally ({err_msg}). "
+                "No tool call was executed. Call the python tool with a "
+                "complete, concise Python cell."
+            )
+            self._pending_instruction = hint
+            self._save_no_code_retry_turn(
+                retry_reason="abnormal_finish_reason",
+                hint=hint,
+                finish_reason=reason_str,
+            )
+            return ModelRequestNode(
+                request=ModelRequest(parts=[UserPromptPart(content=hint)])
+            )
+        if is_truncated:
+            trunc_msg = (
+                "Model exceeded token limit before any response was generated "
+                "(finish_reason=length)"
+            )
+            self._save_early_stop_turn(
+                stop_reason="response_truncated",
+                error=trunc_msg,
+            )
+            raise UnexpectedModelBehavior(trunc_msg)
+        self._save_early_stop_turn(
+            stop_reason="planner_error",
+            error=err_msg,
+        )
+        raise UnexpectedModelBehavior(err_msg)
 
     def _validate_model_response_node(
         self, result: CallToolsNode[Any, Any]
     ) -> NodeResult[Any]:
         response = result.model_response
-        finish_reason = getattr(response, "finish_reason", None)
-        if finish_reason not in _ALLOWED_FINISH_REASONS:
-            reason_str = str(finish_reason)
-            self._abnormal_finish_reasons.append((self._turn, reason_str))
-            is_truncated = finish_reason == "length"
-            err_msg = (
-                "model response truncated (finish_reason=length)"
-                if is_truncated
-                else f"unexpected model finish_reason={finish_reason!r}"
-            )
-            logger.warning("Stateless turn %d: %s", self._turn, err_msg)
-            text = _extract_response_text(response.parts)
-            if text:
-                self._history.append_note(self._turn, text)
-            if self._no_code_retries < self._max_no_code_retries:
-                self._no_code_retries += 1
-                self._in_repair = False
-                self._repair_attempts = 0
-                hint = (
-                    f"Previous response ended abnormally ({err_msg}). "
-                    "No tool call was executed. Call the python tool with a "
-                    "complete, concise Python cell."
-                )
-                self._pending_instruction = hint
-                self._save_no_code_retry_turn(
-                    retry_reason="abnormal_finish_reason",
-                    hint=hint,
-                    finish_reason=reason_str,
-                )
-                return ModelRequestNode(
-                    request=ModelRequest(parts=[UserPromptPart(content=hint)])
-                )
-            if is_truncated:
-                trunc_msg = (
-                    "Model exceeded token limit before any response was generated "
-                    "(finish_reason=length)"
-                )
-                self._save_early_stop_turn(
-                    stop_reason="response_truncated",
-                    error=trunc_msg,
-                )
-                raise UnexpectedModelBehavior(trunc_msg)
-            self._save_early_stop_turn(
-                stop_reason="planner_error",
-                error=err_msg,
-            )
-            raise UnexpectedModelBehavior(err_msg)
+        abnormal = self._handle_abnormal_finish_reason(response)
+        if abnormal is not None:
+            return abnormal
 
         tool_calls = [part for part in response.parts if isinstance(part, ToolCallPart)]
         if len(tool_calls) != 1 or tool_calls[0].tool_name != PYTHON_TOOL_NAME:
@@ -893,15 +1002,22 @@ class StatelessCompaction(AbstractCapability[Any]):
             if text:
                 self._history.append_note(self._turn, text)
             if not tool_calls:
-                hint = _NO_CODE_RETRY_PROMPT
-            else:
-                names = [call.tool_name for call in tool_calls]
-                hint = (
-                    f"Expected exactly one '{PYTHON_TOOL_NAME}' tool call per turn, "
-                    f"got {names}. No action was executed. Call the python tool "
-                    "exactly once."
+                return self._retry_or_end_no_code(
+                    hint=_NO_CODE_RETRY_PROMPT,
+                    fallback_output=text or _NO_CODE_RETRY_PROMPT,
+                    protocol_violation=False,
                 )
-            return self._retry_or_end_no_code(hint=hint, fallback_output=text or hint)
+            names = [call.tool_name for call in tool_calls]
+            err_msg = (
+                f"Expected exactly one '{PYTHON_TOOL_NAME}' tool call per turn, "
+                f"got {names}. No action was executed. Call the python tool "
+                "exactly once."
+            )
+            return self._retry_or_end_no_code(
+                hint=err_msg,
+                fallback_output=err_msg,
+                protocol_violation=True,
+            )
 
         # Single `python` tool call: hand off to CallToolsNode so wrap_tool_execute
         # performs zero-side-effect validation and in-turn ModelRetry repair.
@@ -952,7 +1068,6 @@ class StatelessCompaction(AbstractCapability[Any]):
         handler: WrapNodeRunHandler[Any],
     ) -> NodeResult[Any]:
         """Enforce deterministic turn gating, response checks, artifacts, and stops."""
-        del ctx
         if isinstance(node, ModelRequestNode) and not self._in_repair:
             if self._retry_budget is not None:
                 _, wall_detail = self._retry_budget.compute_attempt_timeout_s(
@@ -986,7 +1101,26 @@ class StatelessCompaction(AbstractCapability[Any]):
             self._turn_request_text = ""
             self._turn_image_paths = []
             self._policy_tools.begin_turn(self._turn)
-            snapshot = await asyncio.to_thread(self._observation_collector.collect)
+            if (
+                self._retry_budget is not None
+                and self._retry_budget.wall_timeout_s is not None
+            ):
+                remaining_wall = self._retry_budget.remaining_wall_s()
+                if remaining_wall is not None and remaining_wall <= 0.0:
+                    return await self._terminate_wall_budget_timeout(
+                        phase="observation", cancel_active=False
+                    )
+                try:
+                    snapshot = await asyncio.wait_for(
+                        asyncio.to_thread(self._observation_collector.collect),
+                        timeout=remaining_wall,
+                    )
+                except (asyncio.TimeoutError, TimeoutError):
+                    return await self._terminate_wall_budget_timeout(
+                        phase="observation", cancel_active=True
+                    )
+            else:
+                snapshot = await asyncio.to_thread(self._observation_collector.collect)
             self._last_snapshot = snapshot
             self._last_observation_summary = snapshot.summary
             if getattr(snapshot, "cancelled", False):
@@ -1077,10 +1211,31 @@ class StatelessCompaction(AbstractCapability[Any]):
 
         try:
             if isinstance(node, ModelRequestNode):
+                self._last_model_response = None
                 result = await self._run_model_request_node(node, handler)
+            elif isinstance(node, CallToolsNode):
+                self._tool_execute_handled_retry = False
+                if (
+                    self._retry_budget is not None
+                    and self._retry_budget.wall_timeout_s is not None
+                ):
+                    remaining_wall = self._retry_budget.remaining_wall_s()
+                    if remaining_wall is not None and remaining_wall <= 0.0:
+                        return await self._terminate_wall_budget_timeout(
+                            phase="tool execution", cancel_active=False
+                        )
+                    try:
+                        result = await asyncio.wait_for(
+                            handler(node),
+                            timeout=remaining_wall,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):
+                        return await self._terminate_wall_budget_timeout(
+                            phase="tool execution", cancel_active=True
+                        )
+                else:
+                    result = await handler(node)
             else:
-                if isinstance(node, CallToolsNode):
-                    self._tool_execute_handled_retry = False
                 result = await handler(node)
         except WallBudgetExhaustedError as exc:
             reason = exc.stop_reason
@@ -1137,6 +1292,14 @@ class StatelessCompaction(AbstractCapability[Any]):
                 last_record is not None
                 and last_record.stop_reason == "interrupted"
                 and last_record.stop_source != "internal"
+            )
+            tool_cancelled_detail = (
+                None if cell_interrupted else _extract_tool_cancelled_detail(result)
+            )
+            host_error = (
+                self._policy_tools.finish_result is None
+                and last_record is not None
+                and last_record.stop_reason == "error"
             )
             if self._repair_exhausted_msg is not None:
                 exhausted_msg = self._repair_exhausted_msg
@@ -1202,16 +1365,48 @@ class StatelessCompaction(AbstractCapability[Any]):
                 "cells_in_turn": self._policy_tools.cells_in_turn,
                 "elapsed_s": elapsed_s,
             }
-            if cell_interrupted:
+            if last_record is not None:
+                turn_payload["code"] = last_record.code
+                turn_payload["execution"] = {
+                    "cell_id": last_record.cell_id,
+                    "stop_reason": last_record.stop_reason,
+                    "calls_count": len(last_record.calls),
+                    "elapsed_s": last_record.elapsed_s,
+                    "error": last_record.error,
+                    "finished": last_record.finished,
+                }
+            if host_error:
+                assert last_record is not None
+                turn_payload["stop_reason"] = "host_error"
+                turn_payload["error"] = last_record.error
+            elif cell_interrupted or tool_cancelled_detail is not None:
                 turn_payload["stop_reason"] = "cancelled"
             self._artifacts.save_turn(self._turn, turn_payload)
             if self._policy_tools.cells_in_turn > 0:
                 self._no_code_retries = 0
                 self._repair_attempts = 0
                 self._in_repair = False
-            if cell_interrupted:
+            if host_error:
                 assert last_record is not None
-                cancel_detail = last_record.error or "cell execution interrupted"
+                detail = last_record.error or "python tool execution failed"
+                self._set_terminal_stop(
+                    "host_error",
+                    detail=detail,
+                    execution_certain=not self._is_execution_uncertain(),
+                    error_preceded_cancel=True,
+                    allow_new_session=False,
+                )
+                return End(FinalResult(output=detail))
+            if cell_interrupted or tool_cancelled_detail is not None:
+                cancel_detail = (
+                    (
+                        last_record.error
+                        if last_record is not None and last_record.error
+                        else None
+                    )
+                    if cell_interrupted
+                    else tool_cancelled_detail
+                ) or "cell execution interrupted"
                 self._native_finish_result = None
                 self._set_terminal_stop(
                     "cancelled",
@@ -1237,6 +1432,19 @@ class StatelessCompaction(AbstractCapability[Any]):
                 return End(FinalResult(output=self._policy_tools.finish_result))
             if self._terminal_stop_reason is not None:
                 return result
+            if isinstance(node, ModelRequestNode):
+                response = self._last_model_response
+                if response is None:
+                    state = getattr(ctx, "state", None)
+                    history_msgs = getattr(state, "message_history", None) or ()
+                    for msg in reversed(history_msgs):
+                        if isinstance(msg, ModelResponse):
+                            response = msg
+                            break
+                if response is not None:
+                    abnormal = self._handle_abnormal_finish_reason(response)
+                    if abnormal is not None:
+                        return abnormal
             text = _extract_plain_text(node, result)
             if text:
                 self._history.append_note(self._turn, text)

@@ -366,7 +366,6 @@ def test_build_stateless_codex_config_overrides(tmp_path: Path) -> None:
         base_url="https://example.invalid/v1",
         api_key="secret-key",
         cwd=str(tmp_path),
-        code_timeout_s=30.0,
         model="gpt-5.4",
         output_dir=tmp_path / "out_proxy",
     )
@@ -402,12 +401,11 @@ def test_build_stateless_codex_config_overrides(tmp_path: Path) -> None:
         base_url=None,
         api_key=None,
         cwd=str(tmp_path),
-        code_timeout_s=240.0,
         model="gpt-5.4",
         output_dir=out_direct,
     )
     overrides_direct = set(cfg_direct.config_overrides)
-    # Decoupled from code_timeout_s=240.0; submission MCP stays at 30s default.
+    # Submission MCP stays at 30s default.
     assert "mcp_servers.rpent.tool_timeout_sec=30" in overrides_direct
     assert f"model_providers.{PROVIDER_ID}.stream_max_retries=0" not in overrides_direct
     assert (
@@ -2964,20 +2962,42 @@ async def test_codex_stateless_clears_finish_result_on_cancelled_and_host_error(
     """finish_result is forced to None on cancelled and host_error even if policy_tools recorded one."""
     from rpent.tools.base import ToolResult
 
-    # 1. host_error clears finish_result and sets error_preceded_cancel=True.
+    # 1. host_error (e.g. during observation collection) clears stale finish_result
+    # and sets error_preceded_cancel=True.
     policy_err, _ = _make_stateless_toolkit(tmp_path / "host_err", include_image=False)
+    policy_err._terminal_finish_result = {
+        "_finish": True,
+        "status": "success",
+        "summary": "stale",
+    }
 
-    def _err_with_finish(name: str, args: dict[str, Any]) -> ToolResult:
-        del name, args
-        policy_err._terminal_finish_result = {
-            "_finish": True,
-            "status": "success",
-            "summary": "stale",
-        }
-        return ToolResult(data={"error": "driver fault"})
+    def _err_collect(self: Any) -> Any:
+        return SimpleNamespace(
+            images=(),
+            is_error=True,
+            error="driver fault",
+            native_finish=None,
+        )
 
-    monkeypatch.setattr(policy_err, "execute_tool", _err_with_finish)
+    with monkeypatch.context() as mp:
+        mp.setattr(codex_driver.ObservationCollector, "collect", _err_collect)
+        res_err = await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_err,
+            max_turns=2,
+            output_dir=tmp_path / "host_err",
+            dashboard_events=NullDashboardEventSink(),
+            thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            no_images=True,
+        )
+    assert res_err.stop_reason == "host_error"
+    assert res_err.finish_result is None
+    assert res_err.stop_info is not None
+    assert res_err.stop_info["error_preceded_cancel"] is True
 
+    # 2. cancelled clears finish_result.
     def handle_ok(
         turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
     ) -> _ScriptedTurn:
@@ -2992,23 +3012,6 @@ async def test_codex_stateless_clears_finish_result_on_cancelled_and_host_error(
         return _ScriptedTurn(stream)
 
     _ScriptedCodex.turn_handler = staticmethod(handle_ok)
-    res_err = await run_stateless_codex(
-        system_prompt=SYSTEM_PROMPT,
-        user_message=TASK_PROMPT,
-        toolkit=policy_err,
-        max_turns=2,
-        output_dir=tmp_path / "host_err",
-        dashboard_events=NullDashboardEventSink(),
-        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
-        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
-        no_images=True,
-    )
-    assert res_err.stop_reason == "host_error"
-    assert res_err.finish_result is None
-    assert res_err.stop_info is not None
-    assert res_err.stop_info["error_preceded_cancel"] is True
-
-    # 2. cancelled clears finish_result.
     policy_cancel, _ = _make_stateless_toolkit(
         tmp_path / "cancel_fin", include_image=False
     )
@@ -3412,10 +3415,10 @@ def test_locked_mcp_server_concurrent_stop_during_blocking_start() -> None:
     assert start_entered.wait(timeout=2.0)
 
     t0 = time.monotonic()
-    stop_ok = locked.stop()
+    stop_ok = locked.stop(timeout_s=0.1)
     stop_elapsed = time.monotonic() - t0
 
-    assert stop_ok is True
+    assert stop_ok is False
     assert stop_elapsed < 1.0
 
     release_start.set()
@@ -3453,6 +3456,7 @@ async def test_codex_stateless_initial_ensure_runtime_respects_cancel_and_wall_b
             self.stopped = True
             return True
 
+    monkeypatch.setattr(codex_driver, "_CLEANUP_TIMEOUT_S", 0.15)
     monkeypatch.setattr(codex_driver, "HttpMcpServer", _SlowStartMcpServer)
     policy_tools, _ = _make_stateless_toolkit(tmp_path / "cancel", include_image=False)
     cancellation = PlannerCancellation()
@@ -3481,7 +3485,7 @@ async def test_codex_stateless_initial_ensure_runtime_respects_cancel_and_wall_b
     assert result.stop_reason == "cancelled"
     assert elapsed < 1.5
     assert result.stop_info is not None
-    assert result.stop_info["cleanup_complete"] is True
+    assert result.stop_info["cleanup_complete"] is False
 
     # 2. Pre-exhausted wall budget short-circuits before starting MCP server.
     _FakeMcpServer.instances.clear()
@@ -3947,3 +3951,490 @@ async def test_codex_stateless_cwd_backfill_and_no_duplicate_approval_override(
     assert result.stop_reason == "finish"
     assert _ScriptedCodex.thread_starts[0]["cwd"] == str(tmp_path)
     assert seen_turn_opts[0]["cwd"] == str(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_wall_budget_enforced_during_collect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-01: wall-clock budget interrupts slow observation collection and cancels policy tools."""
+    import threading
+    import time
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    collect_unblock = threading.Event()
+    cancel_called = threading.Event()
+
+    def _slow_collect(self: Any) -> Any:
+        collect_unblock.wait(timeout=5.0)
+        return SimpleNamespace(images=(), is_error=False, native_finish=None)
+
+    def _cancel_active() -> bool:
+        cancel_called.set()
+        collect_unblock.set()
+        return True
+
+    monkeypatch.setattr(codex_driver.ObservationCollector, "collect", _slow_collect)
+    monkeypatch.setattr(policy_tools, "cancel_active_and_wait", _cancel_active)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=RetryBudget(
+            turn_timeout_s=5.0,
+            wall_timeout_s=0.15,
+            started=time.monotonic(),
+            backoffs_s=(0.0,),
+            jitter=False,
+        ),
+    )
+
+    assert result.stop_reason == "wall_budget_exhausted"
+    assert result.error is None
+    assert result.stop_info is not None
+    assert "observation collection" in str(result.stop_info.get("detail", ""))
+    assert cancel_called.is_set()
+    turn_data = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn_data["stop_reason"] == "wall_budget_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_wall_budget_enforced_during_cell_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-01: wall-clock budget interrupts slow cell execution and cancels policy tools."""
+    import threading
+    import time
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    cell_unblock = threading.Event()
+    cancel_called = threading.Event()
+
+    def _slow_execute(name: str, input_dict: dict[str, Any]) -> ToolResult:
+        del name, input_dict
+        cell_unblock.wait(timeout=5.0)
+        return ToolResult(data={"stdout": "late"})
+
+    def _cancel_active() -> bool:
+        cancel_called.set()
+        cell_unblock.set()
+        return True
+
+    monkeypatch.setattr(policy_tools, "execute_tool", _slow_execute)
+    monkeypatch.setattr(policy_tools, "cancel_active_and_wait", _cancel_active)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.move_arm()"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=RetryBudget(
+            turn_timeout_s=5.0,
+            wall_timeout_s=0.25,
+            started=time.monotonic(),
+            backoffs_s=(0.0,),
+            jitter=False,
+        ),
+    )
+
+    assert result.stop_reason == "wall_budget_exhausted"
+    assert result.error is None
+    assert result.stop_info is not None
+    assert "cell execution" in str(result.stop_info.get("detail", ""))
+    assert cancel_called.is_set()
+    turn_data = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn_data["stop_reason"] == "wall_budget_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_finish_verdict_with_error_takes_precedence_over_cell_is_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-02: finish verdict with error/is_error preserves finish_result and stop_reason='finish'."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def _finish_with_error(name: str, input_dict: dict[str, Any]) -> ToolResult:
+        del name, input_dict
+        verdict = {
+            "_finish": True,
+            "status": "failed",
+            "summary": "object unreachable",
+            "error": "grasp failed",
+        }
+        policy_tools._terminal_finish_result = verdict
+        policy_tools._cells_in_turn = 1
+        return ToolResult(data=verdict)
+
+    monkeypatch.setattr(policy_tools, "execute_tool", _finish_with_error)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='failed', summary='object unreachable')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "finish"
+    assert result.error is None
+    assert result.finish_result is not None
+    assert result.finish_result["status"] == "failed"
+    assert result.finish_result["error"] == "grasp failed"
+
+
+def test_is_codex_capacity_respects_non_retryable() -> None:
+    """R2-03: _is_codex_capacity returns False when _CodexTurnError.non_retryable is True."""
+    non_retryable_cap = codex_driver._CodexTurnError(
+        "Model is at capacity",
+        is_capacity=True,
+        non_retryable=True,
+    )
+    assert codex_driver._is_codex_capacity(non_retryable_cap) is False
+
+    retryable_cap = codex_driver._CodexTurnError(
+        "Model is at capacity",
+        is_capacity=True,
+        non_retryable=False,
+    )
+    assert codex_driver._is_codex_capacity(retryable_cap) is True
+
+
+@pytest.mark.asyncio
+async def test_locked_mcp_server_stop_timeout_returns_false_while_starting() -> None:
+    """R2-05 / P2-01: _LockedMcpServer.stop(timeout_s=...) waits timeout_s and returns False if still starting."""
+    import threading
+
+    entered_start = threading.Event()
+    release_start = threading.Event()
+
+    class _SlowStartServer:
+        def __init__(self) -> None:
+            self.stop_calls = 0
+
+        def start(self) -> str:
+            entered_start.set()
+            release_start.wait(timeout=5.0)
+            return "http://127.0.0.1:0/mcp/"
+
+        def stop(self) -> bool:
+            self.stop_calls += 1
+            return True
+
+    inner = _SlowStartServer()
+    locked = _LockedMcpServer(inner)
+
+    start_errors: list[BaseException] = []
+
+    def _bg_start() -> None:
+        try:
+            locked.start()
+        except BaseException as exc:
+            start_errors.append(exc)
+
+    t = threading.Thread(target=_bg_start, daemon=True)
+    t.start()
+    assert entered_start.wait(timeout=2.0)
+
+    try:
+        # While start() is still blocked, stop() must wait timeout_s and return False.
+        ok = await codex_driver._stop_mcp_server(locked, timeout_s=0.05)
+        assert ok is False
+    finally:
+        release_start.set()
+        t.join(timeout=2.0)
+
+    assert inner.stop_calls == 1
+    assert len(start_errors) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_stateless_codex_cleans_up_resources_on_setup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-06: setup failure before main loop still cleans up policy_tools, temp_dir, and threads."""
+    closed_policy_tools: list[bool] = []
+    fake_state = _FakeEnvState(include_image=False)
+    raw_toolkit = _FakeRobotToolkit(state=fake_state)
+
+    orig_init = StatelessCodePolicyTools.__init__
+
+    def _tracking_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        orig_close = self.close
+
+        def _tracked_close() -> None:
+            closed_policy_tools.append(True)
+            orig_close()
+
+        self.close = _tracked_close
+
+    monkeypatch.setattr(StatelessCodePolicyTools, "__init__", _tracking_init)
+
+    def _boom_callback(self: Any, cb: Any) -> None:
+        del cb
+        raise RuntimeError("setup callback failure")
+
+    monkeypatch.setattr(StatelessCodePolicyTools, "set_cell_callback", _boom_callback)
+
+    in_q: queue.Queue[str | None] = queue.Queue()
+    with pytest.raises(RuntimeError, match="setup callback failure"):
+        await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=raw_toolkit,
+            max_turns=2,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            cwd=None,
+            input_queue=in_q,
+            thread_options={"model": "fake-codex"},
+            turn_options={"model": "fake-codex"},
+            no_images=True,
+            retry_budget=_fast_retry_budget(),
+        )
+
+    assert closed_policy_tools == [True]
+
+
+@pytest.mark.asyncio
+async def test_execute_ephemeral_turn_closes_stream_iter_and_shields_cleanup(
+    tmp_path: Path,
+) -> None:
+    """R2-06: _execute_ephemeral_turn closes stream_iter.aclose() even on cancellation."""
+    aclose_called = False
+    interrupt_called = False
+    started = asyncio.Event()
+
+    class _TrackedAsyncStream:
+        def __aiter__(self) -> _TrackedAsyncStream:
+            return self
+
+        async def __anext__(self) -> dict[str, Any]:
+            started.set()
+            await asyncio.sleep(10.0)
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal aclose_called
+            aclose_called = True
+
+    class _TrackedTurnHandle:
+        id = "turn_aclose"
+
+        def stream(self) -> _TrackedAsyncStream:
+            return _TrackedAsyncStream()
+
+        async def interrupt(self) -> None:
+            nonlocal interrupt_called
+            interrupt_called = True
+
+    class _TrackedThread:
+        id = "thread_aclose"
+
+        async def turn(self, inputs: Any, **opts: Any) -> _TrackedTurnHandle:
+            del inputs, opts
+            return _TrackedTurnHandle()
+
+    class _TrackedCodex:
+        async def thread_start(self, **opts: Any) -> _TrackedThread:
+            del opts
+            return _TrackedThread()
+
+    gate = _TurnSubmissionGate()
+    recorder = codex_driver._StatelessRecorder(
+        dashboard_events=NullDashboardEventSink()
+    )
+    out_path = tmp_path / "out.txt"
+    raw_path = tmp_path / "raw.jsonl"
+    with out_path.open("w") as out_f, raw_path.open("w") as raw_f:
+        task = asyncio.create_task(
+            codex_driver._execute_ephemeral_turn(
+                codex=_TrackedCodex(),
+                turn=1,
+                next_cell_index=1,
+                gate=gate,
+                system_prompt=SYSTEM_PROMPT,
+                turn_inputs=[],
+                thread_options={},
+                turn_options={},
+                recorder=recorder,
+                attempt_timeout_s=5.0,
+                output_file=out_f,
+                raw_file=raw_f,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert aclose_called is True
+    assert interrupt_called is True
+
+
+@pytest.mark.asyncio
+async def test_watch_input_queue_warns_and_emits_on_non_none_message(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R2-07: non-None input_queue message logs warning and emits dashboard event; None still cancels."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    emitted: list[Any] = []
+
+    class _CapturingSink:
+        enabled = True
+
+        def emit(self, event: Any) -> None:
+            emitted.append(event)
+
+    in_q: queue.Queue[str | None] = queue.Queue()
+    in_q.put("follow up user message")
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            # Wait briefly so the input_queue watcher processes the non-None message,
+            # then send None to trigger cancellation.
+            for _ in range(40):
+                if emitted:
+                    break
+                await asyncio.sleep(0.02)
+            in_q.put(None)
+            await asyncio.sleep(5.0)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    with caplog.at_level("WARNING"):
+        result = await run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+            output_dir=tmp_path,
+            dashboard_events=_CapturingSink(),
+            cwd=str(tmp_path),
+            input_queue=in_q,
+            thread_options={"model": "fake-codex"},
+            turn_options={"model": "fake-codex"},
+            no_images=True,
+            retry_budget=_fast_retry_budget(),
+        )
+
+    assert result.stop_reason == "cancelled"
+    assert any(
+        "does not support follow-up input" in rec.getMessage() for rec in caplog.records
+    )
+    assert any(
+        isinstance(evt, TranscriptEvent)
+        and "does not support follow-up input" in str(evt.payload.get("text", ""))
+        for evt in emitted
+    )
+
+
+def test_build_stateless_codex_config_removed_code_timeout_s_and_turn_timeout_constant(
+    tmp_path: Path,
+) -> None:
+    """R2-09 & R2-18: dead code_timeout_s removed; DEFAULT_CODEX_TURN_TIMEOUT_S alias preserved."""
+    assert codex_driver.DEFAULT_CODEX_TURN_TIMEOUT_S == 1800.0
+    assert (
+        codex_driver.DEFAULT_TURN_TIMEOUT_S == codex_driver.DEFAULT_CODEX_TURN_TIMEOUT_S
+    )
+    with pytest.raises(TypeError):
+        build_stateless_codex_config(  # type: ignore[call-arg]
+            mcp_url="http://127.0.0.1:9999/mcp/",
+            base_url=None,
+            api_key=None,
+            cwd=str(tmp_path),
+            code_timeout_s=120.0,
+        )
+
+
+def test_is_completed_rpent_python_call_accepts_pydantic_model_arguments() -> None:
+    """P2-02: _is_completed_rpent_python_call normalizes non-str/non-Mapping arguments via jsonable()."""
+
+    class _FakePydanticArgs:
+        def __init__(self, code: str) -> None:
+            self._code = code
+
+        def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            return {"code": self._code}
+
+    item = {
+        "type": "mcpToolCall",
+        "server": "rpent",
+        "tool": "python",
+        "status": "completed",
+        "arguments": _FakePydanticArgs("x = 1"),
+    }
+    assert (
+        codex_driver._is_completed_rpent_python_call(
+            item, expected_args={"code": "x = 1"}
+        )
+        is True
+    )
+    assert (
+        codex_driver._is_completed_rpent_python_call(
+            item, expected_args={"code": "x = 2"}
+        )
+        is False
+    )

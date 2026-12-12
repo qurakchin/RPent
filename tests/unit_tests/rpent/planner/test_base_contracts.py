@@ -237,3 +237,53 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
         reasoning_effort=None,
     )
     assert built_codex._turn_options["effort"].name == "high"
+
+
+def test_build_planner_stateless_api_reasoning_effort_and_invalid_cell_timeout(
+    tmp_path, monkeypatch
+) -> None:
+    from rpent.dashboard.events import NullDashboardEventSink
+    from rpent.planner.base import build_planner
+    from rpent.planner.stateless.retry import DEFAULT_TURN_TIMEOUT_S
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
+    monkeypatch.delenv("CELL_TIMEOUT_S", raising=False)
+
+    # Stateless API defaults reasoning_effort to 'high' when omitted; non-stateless defaults to 'none'.
+    api_stateless = build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="tag",
+        robot_name="demo",
+        model="openai:gpt-5.4",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        reasoning_effort=None,
+    )
+    assert api_stateless.reasoning_effort == "high"
+
+    api_stateful = build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="tag",
+        robot_name="demo",
+        model="openai:gpt-5.4",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=False,
+        reasoning_effort=None,
+    )
+    assert api_stateful.reasoning_effort == "none"
+
+    # Invalid CELL_TIMEOUT_S values safely fall back to DEFAULT_TURN_TIMEOUT_S.
+    for bad_env in ("not-a-number", "0", "-10", "nan", "inf", "-inf"):
+        monkeypatch.setenv("CELL_TIMEOUT_S", bad_env)
+        api_bad = build_planner(
+            "api",
+            output_dir=tmp_path,
+            recipe_tag="tag",
+            robot_name="demo",
+            model="openai:gpt-5.4",
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+        )
+        assert api_bad.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S

@@ -53,6 +53,7 @@ from rpent.cli.policy import (
     configure_policy,
     is_code_policy,
     planner_policy,
+    resolve_codex_sandbox,
     validate_policy_options,
 )
 from rpent.dashboard.events import (
@@ -244,7 +245,8 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Context window override in tokens (api or stateless codex planner). "
         "Use when the model registry is missing or inaccurate for your endpoint. "
         "With --policy-mode stateless, history budget is estimated via "
-        "UTF-8 bytes // 3 and defaults to 300000.",
+        "UTF-8 bytes // 3; api uses the model's context length when known "
+        "(falling back to 300000) and codex defaults to 300000.",
     )
     ap.add_argument(
         "--reasoning-effort",
@@ -281,7 +283,10 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Wall-clock cap for online planner runs. "
         "Terminal interactive API/Claude sessions are exempt. "
         "Defaults to CODEX_TIMEOUT_S (codex only), GEMINI_CLI_TIMEOUT_S "
-        "(gemini_cli only), CELL_TIMEOUT_S, or 1200.",
+        "(gemini_cli only), CELL_TIMEOUT_S, or 1200. "
+        "With --policy-mode stateless, there is no episode-level wall-clock cap "
+        "unless explicitly passed; CELL_TIMEOUT_S (api, default 600s) and "
+        "CODEX_TIMEOUT_S (codex, default 1800s) control per-turn timeouts.",
     )
     ap.add_argument(
         "--codex-sandbox",
@@ -465,7 +470,9 @@ def _start_continuation_session(
         context_window=args.context_window,
         planner_timeout_s=args.planner_timeout_s,
         reasoning_effort=args.reasoning_effort,
-        codex_sandbox=args.codex_sandbox,
+        codex_sandbox=resolve_codex_sandbox(
+            args.codex_sandbox, policy_mode=args.policy_mode
+        ),
         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
         dashboard_events=dashboard_events,
         no_images=args.no_images,
@@ -558,11 +565,6 @@ def main() -> int:
     )
     args = parser.parse_args()
     args.robot_name = early.robot_name
-    codex_sandbox_explicit = args.codex_sandbox is not None
-    if args.codex_sandbox is None:
-        args.codex_sandbox = (
-            "read-only" if args.policy_mode == "stateless" else "full-access"
-        )
     try:
         model_overrides = validate_policy_options(args, robot_spec)
     except ValueError as exc:
@@ -702,12 +704,7 @@ def main() -> int:
     if args.dashboard:
         from rpent.cli.dashboard import run_dashboard_session
 
-        return run_dashboard_session(
-            args,
-            robot_spec,
-            parser=parser,
-            codex_sandbox_explicit=codex_sandbox_explicit,
-        )
+        return run_dashboard_session(args, robot_spec, parser=parser)
 
     from rpent.session.planner_capture import (
         end_planner_task,
@@ -753,7 +750,9 @@ def main() -> int:
         context_window=args.context_window,
         planner_timeout_s=args.planner_timeout_s,
         reasoning_effort=args.reasoning_effort,
-        codex_sandbox=args.codex_sandbox,
+        codex_sandbox=resolve_codex_sandbox(
+            args.codex_sandbox, policy_mode=args.policy_mode
+        ),
         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
         dashboard_events=dashboard_events,
         no_images=args.no_images,

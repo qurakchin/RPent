@@ -140,7 +140,12 @@ def _collect_codex_info(
 
 
 def _walk_codex_error(
-    val: Any, codes: set[str], statuses: set[int], texts: list[str], depth: int = 0
+    val: Any,
+    codes: set[str],
+    statuses: set[int],
+    texts: list[str],
+    depth: int = 0,
+    seen: set[int] | None = None,
 ) -> None:
     if val is None or depth > 6:
         return
@@ -149,6 +154,12 @@ def _walk_codex_error(
     if isinstance(val, str):
         texts.append(val)
         return
+    if seen is None:
+        seen = set()
+    obj_id = id(val)
+    if obj_id in seen:
+        return
+    seen.add(obj_id)
     if isinstance(val, BaseException):
         texts.append(str(val))
         for key in ("codex_error_info", "codexErrorInfo"):
@@ -164,10 +175,14 @@ def _walk_codex_error(
                     statuses.add(raw)
         cause = getattr(val, "__cause__", None)
         if cause is not None and cause is not val:
-            _walk_codex_error(cause, codes, statuses, texts, depth + 1)
+            _walk_codex_error(cause, codes, statuses, texts, depth + 1, seen)
+        if not getattr(val, "__suppress_context__", False):
+            context = getattr(val, "__context__", None)
+            if context is not None and context is not val and context is not cause:
+                _walk_codex_error(context, codes, statuses, texts, depth + 1, seen)
         return
     if not isinstance(val, Mapping) and (unwrapped := unwrap(val)) is not val:
-        _walk_codex_error(unwrapped, codes, statuses, texts, depth + 1)
+        _walk_codex_error(unwrapped, codes, statuses, texts, depth + 1, seen)
         return
     read = val.get if isinstance(val, Mapping) else lambda k: get_field(val, k)
     for key in ("codex_error_info", "codexErrorInfo"):
@@ -178,7 +193,7 @@ def _walk_codex_error(
             statuses.add(raw)
     for key in _TEXT_KEYS:
         if (nested := read(key)) is not None:
-            _walk_codex_error(nested, codes, statuses, texts, depth + 1)
+            _walk_codex_error(nested, codes, statuses, texts, depth + 1, seen)
 
 
 def _classify_base_error(items: tuple[Any, ...], texts: list[str]) -> ErrorKind:

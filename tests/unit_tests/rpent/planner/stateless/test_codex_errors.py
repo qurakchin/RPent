@@ -345,3 +345,50 @@ def test_non_retryable_text_tokens(text: str) -> None:
 def test_delegated_retry_transient_text_tokens(text: str) -> None:
     """Transient tokens from retry.classify_error are inherited by codex_errors."""
     assert classify_codex_error(text) == ("transient", False)
+
+
+def test_walk_codex_error_follows_context_respects_suppress_and_guards_cycles() -> None:
+    """R2-17: _walk_codex_error walks __context__ unless suppressed and avoids cycles."""
+    # Implicit exception chaining (__context__) carries transient signal.
+    try:
+        try:
+            inner = RuntimeError("upstream unavailable")
+            inner.http_status_code = 503  # type: ignore[attr-defined]
+            raise inner
+        except RuntimeError:
+            raise RuntimeError("outer wrapper without explicit from")
+    except RuntimeError as outer:
+        assert outer.__cause__ is None
+        assert outer.__context__ is not None
+        assert classify_codex_error(outer) == ("transient", False)
+
+    # Implicit chaining with non_retryable inner code propagates non_retryable.
+    try:
+        try:
+            inner_nr = RuntimeError("quota hit")
+            inner_nr.codex_error_info = "usage_limit_exceeded"  # type: ignore[attr-defined]
+            raise inner_nr
+        except RuntimeError:
+            raise RuntimeError("wrapped failure")
+    except RuntimeError as outer_nr:
+        assert classify_codex_error(outer_nr) == ("non_retryable", False)
+
+    # `raise ... from None` sets __suppress_context__ = True; inner context is ignored.
+    try:
+        try:
+            inner_suppressed = RuntimeError("server at capacity")
+            inner_suppressed.http_status_code = 503  # type: ignore[attr-defined]
+            raise inner_suppressed
+        except RuntimeError:
+            raise RuntimeError("opaque suppressed error") from None
+    except RuntimeError as suppressed:
+        assert suppressed.__suppress_context__ is True
+        assert classify_codex_error(suppressed) == ("unknown", False)
+
+    # Cyclic __context__ / __cause__ references terminate cleanly without RecursionError.
+    cyc_a = RuntimeError("cycle a")
+    cyc_b = RuntimeError("cycle b")
+    cyc_a.__context__ = cyc_b
+    cyc_b.__context__ = cyc_a
+    cyc_a.__cause__ = cyc_b
+    assert classify_codex_error(cyc_a) == ("unknown", False)

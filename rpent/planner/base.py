@@ -442,8 +442,17 @@ def build_planner(
             api_timeout_s = int(os.environ.get("CELL_TIMEOUT_S", "1200"))
         api_turn_timeout_s = DEFAULT_TURN_TIMEOUT_S
         if stateless and (raw_cell_timeout := os.environ.get("CELL_TIMEOUT_S")):
-            api_turn_timeout_s = float(raw_cell_timeout)
-        api_reasoning_effort = "none" if reasoning_effort is None else reasoning_effort
+            try:
+                parsed_timeout = float(raw_cell_timeout)
+            except ValueError:
+                parsed_timeout = DEFAULT_TURN_TIMEOUT_S
+            if math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                api_turn_timeout_s = parsed_timeout
+        api_reasoning_effort = (
+            ("high" if stateless else "none")
+            if reasoning_effort is None
+            else reasoning_effort
+        )
         return ApiAgentLoop(
             model=api_model,
             max_tokens=max_tokens,

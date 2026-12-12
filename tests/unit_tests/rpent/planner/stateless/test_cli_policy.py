@@ -1178,3 +1178,77 @@ def test_dashboard_stateless_switch_propagates_task_args_and_defaults(
         "code_max_calls": 32,
         "no_images": True,
     }
+
+
+def test_resolve_codex_sandbox_and_standard_mode_defaults() -> None:
+    assert cli_policy.STANDARD_MODE_DEFAULTS == {
+        "max_turns": 100,
+        "code_timeout_s": 120.0,
+        "code_max_calls": 100,
+    }
+    assert (
+        cli_policy.resolve_codex_sandbox(None, policy_mode="stateless") == "read-only"
+    )
+    assert cli_policy.resolve_codex_sandbox(None, policy_mode="tools") == "full-access"
+    assert cli_policy.resolve_codex_sandbox(None, policy_mode="code") == "full-access"
+    assert (
+        cli_policy.resolve_codex_sandbox("workspace-write", policy_mode="stateless")
+        == "workspace-write"
+    )
+    assert (
+        cli_policy.resolve_codex_sandbox("full-access", policy_mode="stateless")
+        == "full-access"
+    )
+
+
+def test_adapt_stateless_system_prompt_codex_replaces_bare_python_and_guidance_includes_compound_rule() -> (
+    None
+):
+    raw = (
+        "Call `python` or `python(code)` once per turn. "
+        "Already prefixed `tools.mcp__rpent__python` stays intact.\n"
+        "```python\nx = 1\n```\n"
+        "════════════════════════════════════════\n"
+        "API reference\n"
+        "════════════════════════════════════════\n"
+        "Keep `python` untouched in protected API reference.\n"
+    )
+    adapted = stateless_code_prompt.adapt_stateless_system_prompt(
+        raw, transport="codex", python_tool_format=True
+    )
+    head, tail = adapted.split("API reference", 1)
+    assert "Call `tools.mcp__rpent__python` or `tools.mcp__rpent__python(code)`" in head
+    assert "tools.mcp__rpent__tools.mcp__rpent__" not in adapted
+    assert "```python\nx = 1\n```" in head
+    assert "Keep `python` untouched in protected API reference." in tail
+    assert (
+        "Compound statements such as if/for/def must start on their own lines; "
+        "do not put them after semicolons."
+        in stateless_code_prompt.PYTHON_TOOL_FORMAT_GUIDANCE
+    )
+    assert (
+        "Compound statements such as if/for/def must start on their own lines"
+        in adapted
+    )
+
+
+def test_cli_help_documents_stateless_context_window_and_planner_timeout_details() -> (
+    None
+):
+    parser = cli_main._build_argparser()
+    help_by_opt = {
+        opt: action.help or ""
+        for action in parser._actions
+        for opt in action.option_strings
+    }
+    ctx_help = help_by_opt["--context-window"]
+    assert "model's context length" in ctx_help
+    assert "300000" in ctx_help
+    assert "codex defaults to 300000" in ctx_help
+
+    timeout_help = help_by_opt["--planner-timeout-s"]
+    assert "no episode-level wall-clock cap" in timeout_help
+    assert "CELL_TIMEOUT_S" in timeout_help
+    assert "600s" in timeout_help
+    assert "CODEX_TIMEOUT_S" in timeout_help
+    assert "1800s" in timeout_help

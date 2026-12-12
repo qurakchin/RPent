@@ -63,10 +63,10 @@ These options control the planner, memory, output directory, and Dashboard.
        success rate but can also increase task duration.
    * - ``--model-settings``
      - ``—``
-     - ``api`` only: override request parameters via a JSON object or ``@path/to/file.json`` (e.g., ``temperature``, ``seed``, ``extra_body``, or ``tool_choice`` in stateless mode). Unknown keys are rejected; see :ref:`planner-api` for supported fields and validation rules.
+     - ``api`` only: override request parameters via a JSON object or ``@path/to/file.json`` (e.g., ``temperature``, ``seed``, ``extra_body``, or ``tool_choice`` in stateless mode). Unknown keys are rejected; see :ref:`planner-api-model-settings` for supported fields and validation rules.
    * - ``--planner-timeout-s``
      - ``—``
-     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``.
+     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. With ``--policy-mode stateless``, omitting this flag sets no episode wall-clock limit; instead, ``CELL_TIMEOUT_S`` (default ``600`` s for ``api``) and ``CODEX_TIMEOUT_S`` (default ``1800`` s for ``codex``; does not read ``CELL_TIMEOUT_S``) control the per-turn timeout. Passing ``--planner-timeout-s`` explicitly still enforces an episode wall-clock limit.
    * - ``--codex-sandbox``
      - ``full-access`` (``read-only`` with ``--policy-mode stateless``)
      - Codex shell sandbox: ``read-only``, ``workspace-write``, or ``full-access``. Other planners ignore this flag.

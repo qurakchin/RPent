@@ -36,16 +36,16 @@
      - 整个任务的 RPent 工具调用上限，追加消息和中断均不重置额度。见 :ref:`planner-limits`。
    * - ``--policy-mode``
      - ``tools``
-     - 可选 ``tools``\ （直接调用工具）、``code``\ （在有状态对话中执行持久化 Python 代码单元）或 ``stateless``\ （无状态 PyRUA 模式：每轮执行一段 Python 代码并跨轮保留变量，每轮按历史优先重建上下文，仅支持 ``api`` 和 ``codex``）。``code`` 和 ``stateless`` 均不支持与 ``--explore`` 或 ``--planner flash`` 同用，详见 :doc:`pyrua`\ 。
+     - 可选 ``tools``\ （直接调用工具）、``code``\ （在有状态对话中执行持久化 Python 代码单元）或 ``stateless``\ （无状态 PyRUA 模式：每轮执行一个 Python 代码单元并跨轮保留变量，每轮按结构化历史重建上下文，仅支持 ``api`` 和 ``codex``）。``code`` 和 ``stateless`` 均不支持与 ``--explore`` 或 ``--planner flash`` 同用，详见 :doc:`pyrua`\ 。
    * - ``--no-am``
      - ``false``
      - 本次运行跳过动作模型，只提供无需动作模型的工具。须同时指定 ``--policy-mode code`` 或 ``--policy-mode stateless``\ （单独传入会报错）。支持的机器人和仿真环境见 :doc:`pyrua`\ 。
    * - ``--code-timeout-s``
      - ``120``\ （``--policy-mode stateless`` 下为 ``600``）
-     - 适用于 ``--policy-mode code`` 或 ``stateless``\ 。每段 Python 代码的墙钟时间上限，单位为秒，包含工具调用耗时。
+     - 适用于 ``--policy-mode code`` 或 ``stateless``\ 。每个 Python 代码单元的墙钟时间上限，单位为秒，包含工具调用耗时。
    * - ``--code-max-calls``
      - ``100``\ （``--policy-mode stateless`` 下为 ``32``）
-     - 适用于 ``--policy-mode code`` 或 ``stateless``\ 。每段 Python 代码最多可调用机器人工具的次数。
+     - 适用于 ``--policy-mode code`` 或 ``stateless``\ 。每个 Python 代码单元最多可调用机器人工具的次数。
    * - ``--max-tokens``
      - ``8192``
      - 仅 ``api``：每次模型回复的 token 上限。
@@ -57,10 +57,10 @@
      - 在线规划器的推理强度：``none``、``low``、``medium``、``high`` 或 ``xhigh``，实际支持取决于后端和模型（Gemini CLI 最高支持 ``high``；对 Gemini CLI 和 OpenCode，``none`` 表示沿用 CLI 配置）。在我们的 LIBERO Pro Long 评测中，关闭 reasoning 将平均运行时间从约 13.2 分钟缩短至 7.9 分钟（约 40%）。较高强度可能提升任务成功率，但也有可能增大任务完成时间。
    * - ``--model-settings``
      - ``—``
-     - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖请求参数（如 ``temperature``\ 、``seed``\ 、``extra_body``\ ，以及无状态模式下的 ``tool_choice``）。未知键会被拒绝，完整字段与校验规则见 :ref:`planner-api`\ 。
+     - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖请求参数（如 ``temperature``\ 、``seed``\ 、``extra_body``\ ，以及无状态模式下的 ``tool_choice``）。未知键会被拒绝，完整字段与校验规则见 :ref:`planner-api-model-settings`\ 。
    * - ``--planner-timeout-s``
      - ``—``
-     - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。默认按优先级取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``。
+     - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。常规模式下按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ 。在 ``--policy-mode stateless`` 下，未显式传入此参数时默认无整回合墙钟上限，改为由 ``CELL_TIMEOUT_S``\ （``api`` 默认 ``600`` 秒）和 ``CODEX_TIMEOUT_S``\ （``codex`` 默认 ``1800`` 秒，不读取 ``CELL_TIMEOUT_S``）控制单轮超时；显式传入 ``--planner-timeout-s`` 时仍作为整回合墙钟上限生效。
    * - ``--codex-sandbox``
      - ``full-access``\ （``--policy-mode stateless`` 下为 ``read-only``）
      - Codex Shell 沙箱，可选 ``read-only``、``workspace-write`` 或 ``full-access``。其他规划器会忽略此参数。

@@ -34,10 +34,12 @@ from rpent.cli.main import (
     _with_shared_mcp_servers,
 )
 from rpent.cli.policy import (
+    STANDARD_MODE_DEFAULTS,
     STATELESS_MODE_DEFAULTS,
     configure_policy,
     is_code_policy,
     planner_policy,
+    resolve_codex_sandbox,
     validate_policy_options,
 )
 from rpent.dashboard.events import RunStartedEvent
@@ -228,17 +230,31 @@ def _run_dashboard_task(
         for key, default_value in STATELESS_MODE_DEFAULTS.items():
             if key not in claimed.request:
                 setattr(task_args, key, default_value)
-    if task_args.policy_mode == "stateless" and "codex_sandbox" not in claimed.request:
+    elif task_args.policy_mode != "stateless" and args.policy_mode == "stateless":
+        for key, default_value in STANDARD_MODE_DEFAULTS.items():
+            if key not in claimed.request and getattr(
+                task_args, key, None
+            ) == STATELESS_MODE_DEFAULTS.get(key):
+                setattr(task_args, key, default_value)
+        if (
+            "reasoning_effort" not in claimed.request
+            and getattr(task_args, "reasoning_effort", None)
+            == STATELESS_MODE_DEFAULTS["reasoning_effort"]
+        ):
+            task_args.reasoning_effort = (
+                "high" if task_args.planner == "api" else "none"
+            )
+    if "codex_sandbox" not in claimed.request:
         explicit = (
             codex_sandbox_explicit
             if codex_sandbox_explicit is not None
             else getattr(args, "codex_sandbox_explicit", None)
         )
-        if explicit is False or (
-            explicit is None
-            and getattr(task_args, "codex_sandbox", None) in (None, "full-access")
-        ):
-            task_args.codex_sandbox = "read-only"
+        raw_sandbox = getattr(task_args, "codex_sandbox", None)
+        explicit_sandbox = None if explicit is False else raw_sandbox
+        task_args.codex_sandbox = resolve_codex_sandbox(
+            explicit_sandbox, policy_mode=task_args.policy_mode
+        )
     if task_args.explore and not robot_spec.supports_exploration:
         raise ValueError(f"--explore is not supported for robot {robot_spec.name!r}")
     if task_args.explore and is_code_policy(task_args.policy_mode):
