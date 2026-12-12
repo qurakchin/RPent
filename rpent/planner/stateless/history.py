@@ -90,7 +90,20 @@ def _sanitize_json_value(value: Any) -> Any:
         return [_sanitize_json_value(item) for item in value]
     if isinstance(value, tuple):
         return [_sanitize_json_value(item) for item in value]
-    return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes len={len(value)}>"
+    if hasattr(value, "shape") and hasattr(value, "dtype"):
+        size = _array_size(value)
+        if size is None or size > _MAX_INLINE_ARRAY_SIZE:
+            return _format_array_placeholder(value)
+        tolist = getattr(value, "tolist", None)
+        if callable(tolist):
+            try:
+                return _sanitize_json_value(tolist())
+            except Exception:
+                return _format_array_placeholder(value)
+        return _format_array_placeholder(value)
+    return deepcopy(value)
 
 
 _MAX_INLINE_ARRAY_SIZE = 64
@@ -157,7 +170,7 @@ def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(arguments, Mapping):
         for key, value in arguments.items():
             if key != "primitive":
-                act[key] = _sanitize_json_value(deepcopy(value))
+                act[key] = _sanitize_json_value(value)
 
     if "result" in call:
         raw = call["result"]

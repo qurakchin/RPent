@@ -30,9 +30,10 @@ Neither ``code`` nor ``stateless`` supports task memory, action sequence
 export, ``--explore``, or ``--planner flash``; use the default ``tools`` mode
 when you need those features.
 
-Tool images are returned in cell replies by default; pass ``--no-images`` to
-omit them (and in ``stateless`` mode, also skip attaching per-turn observation
-images). See the :doc:`CLI reference <cli>` for all options.
+In ``code`` mode, tool images are returned in cell replies by default and
+``--no-images`` omits them; in ``stateless`` mode (where history already
+excludes tool images), ``--no-images`` skips attaching per-turn observation
+images. See the :doc:`CLI reference <cli>` for all options.
 
 .. _pyrua-sandbox:
 

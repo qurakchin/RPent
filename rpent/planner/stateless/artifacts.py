@@ -22,6 +22,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from rpent.planner.stop import STOP_REASON_CATEGORIES
+
 _MEDIA_EXT: dict[str, str] = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -55,31 +57,7 @@ def build_stop_info(
 ) -> dict[str, Any]:
     """Build a uniform ``stop_info`` dictionary shared by API and Codex stateless runs."""
     if category is None:
-        if reason in {"finish", "finish_requested", "native_task_success"}:
-            category = "finish"
-        elif reason in {"completed", "model_output"}:
-            category = "completed"
-        elif reason in {
-            "tool_limit",
-            "max_turns",
-            "token_window_exceeded",
-            "act_call_limit",
-            "budget",
-            "request_limit",
-            "response_truncated",
-            "environment_terminal",
-            "step_budget",
-            "cell_budget",
-        }:
-            category = "budget"
-        elif reason in {"timeout", "wall_budget_exhausted"}:
-            category = "timeout"
-        elif reason in {"cancelled", "interrupted"}:
-            category = "cancelled"
-        elif reason == "retry_wall_budget_exhausted":
-            category = "error"
-        else:
-            category = "error"
+        category = STOP_REASON_CATEGORIES.get(reason, "error")
 
     effective_process_interrupted = bool(process_interrupted)
     if effective_process_interrupted:

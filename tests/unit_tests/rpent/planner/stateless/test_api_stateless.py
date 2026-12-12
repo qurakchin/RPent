@@ -4900,3 +4900,166 @@ def test_stateless_api_cleanup_exception_still_closes_compaction(
     assert close_called is True
     assert result.stop_reason == "planner_error"
     assert "cleanup boom" in (result.error or "")
+
+
+def test_stateless_timeout_model_request_stream_prefers_cancelled_when_stopped() -> (
+    None
+):
+    """R14-01: _StatelessTimeoutModel.request_stream re-raises CancelledError on Py3.10 stop+timeout race."""
+    import threading
+    from contextlib import asynccontextmanager
+
+    from pydantic_ai.models import Model, ModelRequestParameters
+
+    from rpent.planner.api_loop import _StatelessTimeoutModel
+    from rpent.planner.stateless.retry import RetryBudget
+
+    stop_ev = threading.Event()
+
+    class _SlowStreamModel(Model):
+        @property
+        def model_name(self) -> str:
+            return "slow-stream"
+
+        @property
+        def system(self) -> str:
+            return "test"
+
+        async def request(self, messages, model_settings, model_request_parameters):
+            raise NotImplementedError
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages,
+            model_settings,
+            model_request_parameters,
+            run_context=None,
+        ):
+            del messages, model_settings, model_request_parameters, run_context
+            stop_ev.set()
+            await asyncio.sleep(1.0)
+            yield None  # pragma: no cover
+
+    async def _run() -> None:
+        model = _StatelessTimeoutModel(
+            _SlowStreamModel(),
+            budget=RetryBudget(
+                turn_timeout_s=0.03,
+                wall_timeout_s=None,
+                stop_event=stop_ev,
+            ),
+        )
+        with pytest.raises(asyncio.CancelledError):
+            async with model.request_stream([], None, ModelRequestParameters()):
+                pass
+
+    asyncio.run(_run())
+
+
+def test_call_tools_wall_timeout_vs_external_cancel_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R14-01: CallToolsNode wall timeout stays wall_budget_exhausted despite adapter.stopping, while external cancel yields cancelled."""
+    import threading
+    import time
+
+    from rpent.planner.base import PlannerCancellation
+    from rpent.planner.stateless import compaction as compaction_mod
+
+    # Case 1: Pure wall-budget timeout during CallToolsNode (no external cancel).
+    # _HarnessToolkit.execute() sets adapter.stopping on CancelledError, which MUST NOT
+    # misclassify a wall-budget timeout as cancelled.
+    policy_wall, _, fake_session_wall, _ = _make_stateless_toolkit(
+        tmp_path / "wall_timeout", include_image=False
+    )
+    release_wall = threading.Event()
+
+    def _slow_exec(code: str, *, timeout_s: float) -> dict[str, Any]:
+        del code, timeout_s
+        release_wall.wait(timeout=2.0)
+        return {
+            "cell": 1,
+            "namespace_epoch": 0,
+            "stdout": "",
+            "stderr": "",
+            "exception": None,
+            "interrupted": True,
+            "timed_out": False,
+            "namespace_reset": False,
+        }
+
+    fake_session_wall.execute = _slow_exec  # type: ignore[method-assign]
+    policy_wall.cancel_active_and_wait = lambda: (release_wall.set() or True)  # type: ignore[method-assign]
+
+    async def _respond_one_cell(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.noop()")
+
+    try:
+        res_wall = ApiAgentLoop(
+            model=FunctionModel(stream_function=_respond_one_cell),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+            no_images=True,
+            timeout_s=0.12,
+        ).solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_wall,
+            max_turns=2,
+        )
+    finally:
+        release_wall.set()
+
+    assert res_wall.stop_reason == "wall_budget_exhausted"
+    assert res_wall.stop_info is not None
+    assert res_wall.stop_info["category"] == "timeout"
+
+    # Case 2: External cancellation races with CallToolsNode wall timeout (Py3.10 race).
+    policy_cancel, _, fake_session_cancel, _ = _make_stateless_toolkit(
+        tmp_path / "cancel_race", include_image=False
+    )
+    cancellation = PlannerCancellation()
+
+    class _RacyAsyncTimeout:
+        def __init__(self, delay: float | None) -> None:
+            self._delay = delay
+
+        def expired(self) -> bool:
+            return True
+
+        async def __aenter__(self) -> _RacyAsyncTimeout:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+            del exc_type, exc_val, exc_tb
+            return False
+
+    def _cancel_and_timeout(code: str, *, timeout_s: float) -> dict[str, Any]:
+        del code, timeout_s
+        cancellation.cancel()
+        time.sleep(0.02)
+        raise asyncio.TimeoutError
+
+    fake_session_cancel.execute = _cancel_and_timeout  # type: ignore[method-assign]
+    monkeypatch.setattr(compaction_mod, "AsyncTimeout", _RacyAsyncTimeout)
+
+    res_cancel = ApiAgentLoop(
+        model=FunctionModel(stream_function=_respond_one_cell),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        timeout_s=30.0,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_cancel,
+        max_turns=2,
+        cancellation=cancellation,
+    )
+    assert res_cancel.stop_reason == "cancelled"
+    assert res_cancel.stop_info is not None
+    assert res_cancel.stop_info["category"] == "cancelled"

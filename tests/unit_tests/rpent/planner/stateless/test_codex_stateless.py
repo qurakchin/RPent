@@ -6297,3 +6297,172 @@ async def test_codex_stateless_wall_timeout_race_with_external_stop_prefers_canc
         timeout_s=30.0,
     )
     assert result.stop_reason == "cancelled"
+
+
+def test_stateless_recorder_consumes_default_reasoning_delta_without_duplicate() -> (
+    None
+):
+    """R14-10: reasoning deltas buffered under _default are popped when item/completed lacks id."""
+    events: list[dict[str, Any]] = []
+
+    class _Sink(NullDashboardEventSink):
+        def emit(self, event: Any) -> None:
+            payload = getattr(event, "payload", None)
+            if isinstance(payload, dict):
+                events.append(payload)
+
+    recorder = codex_driver._StatelessRecorder(_Sink())
+    recorder.observe(
+        {
+            "method": "item/reasoning/textDelta",
+            "payload": {"delta": "thinking step"},
+        }
+    )
+    rendered = recorder.observe(
+        {
+            "method": "item/completed",
+            "payload": {"item": {"type": "reasoning", "summary": ["final thought"]}},
+        }
+    )
+    assert "final thought" in rendered
+    assert recorder.flush_reasoning() == ""
+    thinking_events = [e for e in events if e.get("type") == "thinking"]
+    assert len(thinking_events) == 1
+    assert thinking_events[0]["text"] == "final thought"
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_dashboard_watcher_reaped_cleanly_on_exit(
+    tmp_path: Path,
+) -> None:
+    """R14-09: dashboard watcher sleeping in wait_for_interaction_change(0.25s) exits cleanly on cleanup."""
+    import threading
+    import time
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    wait_entered = threading.Event()
+    wait_finished = False
+
+    class _SlowWaitInteraction:
+        interaction_version = 0
+        planner_activity = "running"
+
+        def wait_for_interaction_change(
+            self, version: int, timeout: float | None = None
+        ) -> int:
+            nonlocal wait_finished
+            wait_entered.set()
+            time.sleep(min(timeout or 0.25, 0.25))
+            wait_finished = True
+            return version
+
+        def seal_interaction(self) -> None:
+            self.planner_activity = "ended"
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='done')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            for _ in range(50):
+                if wait_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        dashboard_interaction=_SlowWaitInteraction(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+    assert result.stop_reason == "finish"
+    assert wait_entered.is_set()
+    assert wait_finished is True
+
+
+def test_codex_stateless_report_includes_codex_trace_and_finalizes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R14-08: CodexPlanner(stateless=True) finalizes trace before report.json and does not double-finalize."""
+    from rpent.planner import codex as codex_mod
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    trace_dir = tmp_path / "traj"
+    trace_dir.mkdir()
+
+    class _FakeState:
+        trajectory_dir = trace_dir
+
+        def get_task(self) -> dict[str, str]:
+            return {"task": "demo"}
+
+    policy_tools._state = _FakeState()  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        type(policy_tools),
+        "state",
+        property(lambda self: self._state),
+    )
+
+    finalize_calls: list[Path] = []
+
+    def _fake_finalize(state: Any, trace_root: Path) -> dict[str, Any]:
+        del state
+        finalize_calls.append(trace_root)
+        return {"rollouts": 1, "trace_dir": str(trace_root)}
+
+    monkeypatch.setattr(codex_mod, "finalize_codex_capture", _fake_finalize)
+    monkeypatch.setattr(codex_driver, "finalize_codex_capture", _fake_finalize)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='traced')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("completed")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    planner = codex_mod.CodexPlanner(
+        model="fake-codex",
+        output_dir=str(tmp_path),
+        dashboard_events=NullDashboardEventSink(),
+        repo_root=tmp_path,
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+    assert result.stop_reason == "finish"
+    assert len(finalize_calls) == 1
+    assert "codex_trace" in result.stats
+    report = json.loads(
+        (tmp_path / "stateless" / "report.json").read_text(encoding="utf-8")
+    )
+    assert report["stats"]["codex_trace"] == result.stats["codex_trace"]

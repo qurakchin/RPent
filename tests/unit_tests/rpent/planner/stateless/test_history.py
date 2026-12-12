@@ -578,3 +578,50 @@ def test_strip_bulky_fields_replaces_raw_bytes_and_large_arrays() -> None:
     assert res["raw_bytes"] == "<bytes len=5>"
     assert res["depth_map"] == "<ndarray shape=(480, 640) dtype=float32>"
     assert res["small_vec"] == [1.0, 2.0, 3.0]
+
+
+def test_history_sanitizes_bulky_bytes_and_ndarrays_in_call_arguments() -> None:
+    """R14-02: call arguments replace bytes/large ndarrays with placeholders without dropping keys."""
+
+    class _FakeArray:
+        def __init__(self, shape: tuple[int, ...], dtype: str = "uint8") -> None:
+            self.shape = shape
+            self.dtype = dtype
+
+        def tolist(self) -> list[Any]:
+            return [1, 2, 3]
+
+    store = HistoryStore()
+    store.append_cell(
+        CellRecord(
+            cell_id=1,
+            turn=1,
+            code="robo.apply_mask(mask=arr, payload=buf, image='front_cam', vec=small)",
+            calls=(
+                {
+                    "tool": "apply_mask",
+                    "arguments": {
+                        "mask": _FakeArray((480, 640)),
+                        "payload": b"\x01\x02\x03\x04\x05\x06",
+                        "image": "front_cam",
+                        "vec": _FakeArray((3,), dtype="int32"),
+                    },
+                    "result": {"ok": True},
+                },
+            ),
+        )
+    )
+    obs = ObservationSnapshot(state={"ok": True}, text="obs")
+    rendered = render_history_first_prompt(
+        task_prompt="Apply mask.",
+        history=store,
+        observation=obs,
+        turn=1,
+        max_turns=5,
+    )
+    _, entries, _, _ = _parse_rendered_prompt(rendered)
+    act = entries[0]["act_feedback"][0]["act"]
+    assert act["mask"] == "<ndarray shape=(480, 640) dtype=uint8>"
+    assert act["payload"] == "<bytes len=6>"
+    assert act["image"] == "front_cam"
+    assert act["vec"] == [1, 2, 3]

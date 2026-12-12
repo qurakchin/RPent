@@ -855,11 +855,8 @@ class _StatelessRecorder(_Recorder):
             return super()._render_item(item)
         if item_type == "reasoning":
             item_id = get_field(unwrapped, "id")
-            delta_text = "".join(
-                self._reasoning_deltas.pop(str(item_id), ())
-                if item_id is not None
-                else ()
-            ).strip()
+            delta_key = str(item_id) if item_id is not None else "_default"
+            delta_text = "".join(self._reasoning_deltas.pop(delta_key, ())).strip()
             text = (
                 _extract_text(get_field(unwrapped, "summary"))
                 or _extract_text(get_field(unwrapped, "content"))
@@ -2083,6 +2080,7 @@ async def run_stateless_codex(
     owns_policy_tools = not isinstance(toolkit, StatelessCodePolicyTools)
     policy_tools: StatelessCodePolicyTools | None = None
     gate: _TurnSubmissionGate | None = None
+    merged_stop_event: asyncio.Event | None = None
     watcher_tasks: list[asyncio.Task[Any]] = []
     cancel_stack = contextlib.ExitStack()
     input_queue_stop = threading.Event()
@@ -3124,12 +3122,24 @@ async def run_stateless_codex(
         cancel_stack.close()
         if gate is not None:
             gate.close()
+        if merged_stop_event is not None:
+            merged_stop_event.set()
         try:
+            watcher_grace_s = max(_STREAM_CLEANUP_GRACE_S, 0.35)
             for watcher in watcher_tasks:
                 with contextlib.suppress(Exception):
-                    await _shielded_cleanup(
-                        _cancel_and_reap(watcher, _STREAM_CLEANUP_GRACE_S)
-                    )
+                    if not watcher.done():
+                        try:
+                            await _shielded_cleanup(
+                                asyncio.wait_for(
+                                    asyncio.shield(watcher),
+                                    timeout=watcher_grace_s,
+                                )
+                            )
+                        except (asyncio.TimeoutError, TimeoutError):
+                            await _shielded_cleanup(
+                                _cancel_and_reap(watcher, _STREAM_CLEANUP_GRACE_S)
+                            )
         finally:
             try:
                 if policy_tools is not None:

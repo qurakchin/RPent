@@ -278,6 +278,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         retry_stats: RetryStats | None = None,
         artifacts: StatelessArtifacts | None = None,
         fail_closed: bool = False,
+        external_stop_event: Any = None,
     ) -> None:
         if max_turns is not None and max_turns < 1:
             raise ValueError("max_turns must be positive")
@@ -304,6 +305,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         self._retry_budget = retry_budget
         self._retry_stats = retry_stats
         self._fail_closed = fail_closed
+        self._external_stop_event = external_stop_event
 
         self._turn = 0
         self._turn_started: float | None = None
@@ -1334,6 +1336,11 @@ class StatelessCompaction(AbstractCapability[Any]):
                     except (asyncio.TimeoutError, TimeoutError):
                         if not tool_wall_cm.expired():
                             raise
+                        if (
+                            self._external_stop_event is not None
+                            and self._external_stop_event.is_set()
+                        ):
+                            raise asyncio.CancelledError from None
                         return await self._terminate_wall_budget_timeout(
                             phase="tool execution", cancel_active=True
                         )

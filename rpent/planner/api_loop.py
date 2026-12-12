@@ -350,6 +350,7 @@ class ApiAgentLoop(Planner):
                 retry_budget=retry_budget,
                 retry_stats=retry_stats,
                 artifacts=stateless_artifacts,
+                external_stop_event=adapter.external_stopping,
             )
             retrying_model.set_turn_deadline_getter(
                 lambda: stateless_compaction.turn_deadline
@@ -436,6 +437,7 @@ class ApiAgentLoop(Planner):
         loop = asyncio.get_running_loop()
 
         def _cancel_run_task() -> None:
+            adapter.external_stopping.set()
             adapter.stopping.set()
             if run_task is not None:
                 with suppress(RuntimeError):
@@ -881,18 +883,26 @@ class _StatelessTimeoutModel(WrapperModel):
         if attempt_timeout_s is not None:
             settings["timeout"] = attempt_timeout_s
         self.requests += 1
-        async with _async_timeout(attempt_timeout_s):
-            async with self.wrapped.request_stream(
-                messages,
-                settings,
-                model_request_parameters,
-                run_context,
-            ) as stream:
-                try:
-                    yield stream
-                finally:
-                    with suppress(Exception):
-                        self._record_response_usage(stream.get())
+        from rpent.planner.stateless.retry import AsyncTimeout
+
+        stream_timeout = AsyncTimeout(attempt_timeout_s)
+        try:
+            async with stream_timeout:
+                async with self.wrapped.request_stream(
+                    messages,
+                    settings,
+                    model_request_parameters,
+                    run_context,
+                ) as stream:
+                    try:
+                        yield stream
+                    finally:
+                        with suppress(Exception):
+                            self._record_response_usage(stream.get())
+        except (asyncio.TimeoutError, TimeoutError):
+            if stream_timeout.expired() and self._budget.is_stopped():
+                raise asyncio.CancelledError from None
+            raise
 
 
 def _build_summary_model_settings(model: Model, max_tokens: int) -> ModelSettings:
@@ -1118,6 +1128,7 @@ class _HarnessToolkit(FunctionToolset):
         self.tool_calls = 0
         self.messages: list[dict[str, Any]] = []
         self.stopping = threading.Event()
+        self.external_stopping = threading.Event()
         self.validators: dict[str, Draft202012Validator] = {}
         self.output_types: list[Any] = [str]
         if include_read_image:
@@ -1293,6 +1304,7 @@ class _HarnessToolkit(FunctionToolset):
 
     def cancel_active_and_wait(self) -> bool:
         """Stop admitting tools before requesting physical cancellation."""
+        self.external_stopping.set()
         self.stopping.set()
         drained = self.toolkit.cancel_active_and_wait()
         return True if drained is None else bool(drained)

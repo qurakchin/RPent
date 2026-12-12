@@ -229,7 +229,11 @@ class CodexPlanner(Planner):
                 toolkit.set_tool_budget(None)
             except RuntimeError:
                 pass
-            if trace_root is not None:
+            if trace_root is not None and (
+                not self._stateless
+                or result is None
+                or "codex_trace" not in result.stats
+            ):
                 capture_stats = finalize_codex_capture(capture_state, trace_root)
                 if result is not None:
                     result.stats["codex_trace"] = {
@@ -270,7 +274,7 @@ class CodexPlanner(Planner):
             no_images=self._no_images,
             output_path=self._output_path,
             trace_root=trace_root,
-            finalize_trace=False,
+            finalize_trace=True,
             dashboard_interaction=dashboard_interaction,
             input_queue=input_queue,
             cancellation=cancellation,
