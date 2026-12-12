@@ -688,3 +688,31 @@ def test_extract_observation_preserves_metadata_when_env_state_has_no_record() -
     assert len(turn_images) == 1
     assert turn_images[0].label == "Custom Front Label"
     assert turn_images[0].meta["camera"] == "front_cam"
+
+
+def test_early_return_fallback_preserves_execution_uncertain() -> None:
+    # 1) env_state is None with policy_tools.execution_uncertain=True.
+    policy_no_state = _HostPolicyStub(
+        state=None,
+        has_observe=False,
+        has_view=False,
+        execution_uncertain=True,
+    )
+    snap_no_state = ObservationCollector(
+        policy_no_state,  # type: ignore[arg-type]
+    ).collect()
+    assert snap_no_state.state is None
+    assert snap_no_state.execution_uncertain is True
+
+    # 2) env_state has no recorded steps yet with policy_tools.execution_uncertain=True.
+    policy_empty_state = _HostPolicyStub(
+        state=_FakeState(None),
+        has_observe=False,
+        has_view=False,
+        execution_uncertain=True,
+    )
+    snap_empty_state = ObservationCollector(
+        policy_empty_state,  # type: ignore[arg-type]
+    ).collect()
+    assert snap_empty_state.state is None
+    assert snap_empty_state.execution_uncertain is True

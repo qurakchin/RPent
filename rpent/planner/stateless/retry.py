@@ -32,6 +32,7 @@ logger = get_logger("stateless")
 
 DEFAULT_TURN_TIMEOUT_S = 600.0
 DEFAULT_TURN_RETRIES = 3
+DEFAULT_UNBOUNDED_CAPACITY_RETRIES = 6
 DEFAULT_RETRY_BACKOFFS_S: tuple[float, ...] = (30.0, 60.0, 120.0, 240.0)
 DEFAULT_TURN_RETRY_BACKOFF_S = 30.0
 DEFAULT_TURN_RETRY_MAX_BACKOFF_S = 240.0
@@ -190,6 +191,27 @@ def classify_error(*payloads_or_texts: Any) -> ErrorKind:
     return "unknown"
 
 
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` or its cause/context chain represents a timeout."""
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, (TimeoutError, asyncio.TimeoutError)):
+            return True
+        if "timeout" in type(cur).__name__.lower():
+            return True
+        msg = str(cur).lower()
+        if "timed out" in msg or "timeout" in msg:
+            return True
+        stack.append(getattr(cur, "__cause__", None))
+        stack.append(getattr(cur, "__context__", None))
+    return False
+
+
 def is_transient_exception(exc: BaseException) -> bool:
     """Return True when ``exc`` is a transient error safe to retry."""
     if isinstance(
@@ -278,6 +300,14 @@ class RetryBudget:
 
     def is_stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
+
+    def effective_max_capacity_retries(self) -> int | None:
+        """Return the effective capacity retry cap, preventing unbounded loops."""
+        if self.max_capacity_retries is not None:
+            return self.max_capacity_retries
+        if self.wall_timeout_s is not None:
+            return None
+        return DEFAULT_UNBOUNDED_CAPACITY_RETRIES
 
     def compute_backoff_s(self, retry_index: int) -> float:
         return retry_backoff_seconds(
@@ -464,7 +494,7 @@ async def run_with_transient_retries(
                 stats.attempts.append(record)
             if not retryable:
                 raise
-            if clamped_wall and isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            if clamped_wall and _is_timeout_error(exc):
                 remaining_after = budget.remaining_wall_s()
                 if (
                     remaining_after is not None
@@ -488,10 +518,8 @@ async def run_with_transient_retries(
                         clamped_detail, retry_blocked=retry_blocked
                     ) from exc
             if capacity_err:
-                if (
-                    budget.max_capacity_retries is not None
-                    and capacity_retries >= budget.max_capacity_retries
-                ):
+                cap_limit = budget.effective_max_capacity_retries()
+                if cap_limit is not None and capacity_retries >= cap_limit:
                     record["exhausted"] = True
                     raise
                 backoff_s = budget.compute_capacity_backoff_s(capacity_retries)

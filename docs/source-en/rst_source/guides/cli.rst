@@ -51,7 +51,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``api`` only: token limit per model response.
    * - ``--context-window``
      - ``—`` (``stateless``: model length / ``300000`` for ``api``, ``300000`` for ``codex``)
-     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). For stateful ``api``, triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable). With ``--policy-mode stateless``, history budget is estimated via ``UTF-8 bytes // 3``; ``api`` resolves the model's context window first and falls back to ``300000`` if unavailable, while ``codex`` defaults directly to ``300000``. See :ref:`planner-api` and :ref:`pyrua-stateless`.
+     - Context window limit in tokens for ``api``, or for ``codex`` under ``--policy-mode stateless`` (rejected by other planners). Controls compaction for stateful ``api`` and history budgeting for ``stateless`` mode. See :ref:`planner-api` and :ref:`pyrua-stateless`.
    * - ``--reasoning-effort``
      - ``api``: ``high``; ``--policy-mode stateless`` (``api`` / ``codex``): ``high``; other CLI/SDK planners: ``none``
      - Reasoning effort for online planners:
@@ -63,7 +63,7 @@ These options control the planner, memory, output directory, and Dashboard.
        success rate but can also increase task duration.
    * - ``--model-settings``
      - ``—``
-     - ``api`` only: request-parameter overrides as a JSON object or ``@path/to/file.json``. Supports ``parallel_tool_calls``, ``temperature``, ``top_p``, ``presence_penalty``, ``seed``, ``extra_body``, ``omit_reasoning_effort``, and ``tool_choice`` (``tool_choice`` is only allowed with ``--policy-mode stateless`` and only accepts ``"auto"``). Rejects unknown keys; ``extra_body.reasoning_effort`` is allowed when it matches ``--reasoning-effort`` and is rejected if ``omit_reasoning_effort`` is ``true``, ``extra_body.chat_template_kwargs.enable_thinking`` is ``false``, reasoning effort is otherwise omitted, or its value differs from ``--reasoning-effort``. See :ref:`planner-api`.
+     - ``api`` only: override request parameters via a JSON object or ``@path/to/file.json`` (e.g., ``temperature``, ``seed``, ``extra_body``, or ``tool_choice`` in stateless mode). Unknown keys are rejected; see :ref:`planner-api` for supported fields and validation rules.
    * - ``--planner-timeout-s``
      - ``—``
      - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``.

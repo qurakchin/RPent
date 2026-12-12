@@ -36,7 +36,7 @@
      - 整个任务的 RPent 工具调用上限，追加消息和中断均不重置额度。见 :ref:`planner-limits`。
    * - ``--policy-mode``
      - ``tools``
-     - 可选 ``tools``\ （直接调用工具）、``code``\ （在有状态 LLM 对话中执行持久化 Python 代码单元）或 ``stateless``\ （PyRUA 无状态模式：每轮执行一段 Python 代码、跨轮保留 Python 变量、每轮按历史优先格式重建 LLM 上下文，仅支持 ``api`` 和 ``codex``）。``code`` 和 ``stateless`` 均不支持与 ``--explore`` 或 ``--planner flash`` 同用。安装要求和支持的规划器见 :doc:`pyrua`。
+     - 可选 ``tools``\ （直接调用工具）、``code``\ （在有状态对话中执行持久化 Python 代码单元）或 ``stateless``\ （无状态 PyRUA 模式：每轮执行一段 Python 代码并跨轮保留变量，每轮按历史优先重建上下文，仅支持 ``api`` 和 ``codex``）。``code`` 和 ``stateless`` 均不支持与 ``--explore`` 或 ``--planner flash`` 同用，详见 :doc:`pyrua`\ 。
    * - ``--no-am``
      - ``false``
      - 本次运行跳过动作模型，只提供无需动作模型的工具。须同时指定 ``--policy-mode code`` 或 ``--policy-mode stateless``\ （单独传入会报错）。支持的机器人和仿真环境见 :doc:`pyrua`\ 。
@@ -51,13 +51,13 @@
      - 仅 ``api``：每次模型回复的 token 上限。
    * - ``--context-window``
      - ``—``\ （``stateless`` 下 ``api`` 为模型长度 / ``300000``，``codex`` 为 ``300000``）
-     - 适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝此参数）。有状态 ``api`` 下用于指定上下文窗口上限（整数 token 数，占用达 80% 时触发压缩，默认识别模型上下文长度或回退到 200K token）；``--policy-mode stateless`` 下用于设置按 ``UTF-8 字节数 // 3`` 估算的历史预算，其中 ``api`` 优先解析模型上下文窗口并在无法获取时回退到 ``300000``\ ，``codex`` 直接默认 ``300000``。见 :ref:`planner-api` 和 :ref:`pyrua-stateless`。
+     - 上下文窗口上限（整数 token 数），适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝）。用于控制有状态 ``api`` 的压缩阈值及无状态模式的历史预算，详见 :ref:`planner-api` 和 :ref:`pyrua-stateless`\ 。
    * - ``--reasoning-effort``
      - ``api``：``high``；``--policy-mode stateless``\ （``api`` / ``codex``）：``high``；其他 CLI/SDK 规划器：``none``
      - 在线规划器的推理强度：``none``、``low``、``medium``、``high`` 或 ``xhigh``，实际支持取决于后端和模型（Gemini CLI 最高支持 ``high``；对 Gemini CLI 和 OpenCode，``none`` 表示沿用 CLI 配置）。在我们的 LIBERO Pro Long 评测中，关闭 reasoning 将平均运行时间从约 13.2 分钟缩短至 7.9 分钟（约 40%）。较高强度可能提升任务成功率，但也有可能增大任务完成时间。
    * - ``--model-settings``
      - ``—``
-     - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖模型请求参数。支持 ``parallel_tool_calls``、``temperature``、``top_p``、``presence_penalty``、``seed``、``extra_body``、``omit_reasoning_effort`` 和 ``tool_choice``\ （``tool_choice`` 仅允许在 ``--policy-mode stateless`` 下使用，且仅接受 ``"auto"``）。拒绝未知键；``extra_body.reasoning_effort`` 仅在与生效的 ``--reasoning-effort`` 一致时允许使用，若 ``omit_reasoning_effort`` 为 ``true``\ 、``extra_body.chat_template_kwargs.enable_thinking`` 为 ``false``\ 、顶层推理强度已被其他方式省略，或取值与 ``--reasoning-effort`` 不一致则会报错拒绝。见 :ref:`planner-api`。
+     - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖请求参数（如 ``temperature``\ 、``seed``\ 、``extra_body``\ ，以及无状态模式下的 ``tool_choice``）。未知键会被拒绝，完整字段与校验规则见 :ref:`planner-api`\ 。
    * - ``--planner-timeout-s``
      - ``—``
      - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。默认按优先级取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``。

@@ -235,6 +235,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
             calls=calls,
             elapsed_s=float(result.get("elapsed_s", 0.0)),
             stop_reason=_derive_stop_reason(result, verdict),
+            stop_source=result.get("stop_source"),
             error=_format_exception(result.get("exception")),
             finished=bool(result.get("finished", verdict is not None)),
         )
@@ -318,23 +319,27 @@ class StatelessCodePolicyTools(CodePolicyTools):
             return bool(explicit)
         return not bool(declaration.readonly)
 
-    def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         declaration = self._declarations.get(name)
         is_readonly = bool(declaration.readonly) if declaration is not None else False
         if not is_readonly and name != "finish" and name not in OPERATOR_TOOLS:
             terminal_status = self._terminal_episode_status()
             if terminal_status is not None:
-                return {
-                    "error": (
-                        f"Episode already {terminal_status}; cannot call '{name}'."
-                    ),
-                    "terminated": terminal_status == "terminated",
-                    "truncated": terminal_status == "truncated",
-                    "hint": "Call robo.finish(...) to complete the task.",
-                }
-        return super()._dispatch(name, arguments)
-
-    def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+                hint = (
+                    "Call robo.finish(status='success', ...) to complete the task."
+                    if terminal_status == "terminated"
+                    else "Call robo.finish(status='failure', ...) to complete the task."
+                )
+                return ToolResult(
+                    data={
+                        "error": (
+                            f"Episode already {terminal_status}; cannot call '{name}'."
+                        ),
+                        "terminated": terminal_status == "terminated",
+                        "truncated": terminal_status == "truncated",
+                        "hint": hint,
+                    }
+                )
         uncertain_on_error = self._uncertain_on_error(name)
         try:
             result = super()._execute_robot_call(name, arguments)

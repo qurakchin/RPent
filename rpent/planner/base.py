@@ -37,6 +37,9 @@ from rpent.utils.config import (
     get_memory_dir,
     get_repo_root,
 )
+from rpent.utils.logging import get_logger
+
+logger = get_logger("planner")
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
@@ -233,7 +236,10 @@ class PlannerCancellation:
             self._requested = True
             callbacks = list(self._callbacks)
         for callback in callbacks:
-            callback()
+            try:
+                callback()
+            except Exception:
+                logger.warning("Planner cancellation callback failed", exc_info=True)
 
     @contextmanager
     def bind(self, callback: Callable[[], None]) -> Iterator[None]:
@@ -391,7 +397,7 @@ def build_planner(
     max_tokens: int = 8192,
     context_window: int | None = None,
     planner_timeout_s: int | float | None = None,
-    reasoning_effort: str = "none",
+    reasoning_effort: str | None = None,
     codex_sandbox: str | None = None,
     claude_code_max_budget_usd: float | None = None,
     dashboard_events: DashboardEventSink,
@@ -428,22 +434,28 @@ def build_planner(
     memory_dirs = [str(memory_dir or get_memory_dir(robot_name))] if use_memory else []
     if planner_type == "api":
         from rpent.planner.api_loop import ApiAgentLoop
+        from rpent.planner.stateless.retry import DEFAULT_TURN_TIMEOUT_S
 
         api_model = build_api_model(model, base_url)
         api_timeout_s = planner_timeout_s
         if api_timeout_s is None and not stateless:
             api_timeout_s = int(os.environ.get("CELL_TIMEOUT_S", "1200"))
+        api_turn_timeout_s = DEFAULT_TURN_TIMEOUT_S
+        if stateless and (raw_cell_timeout := os.environ.get("CELL_TIMEOUT_S")):
+            api_turn_timeout_s = float(raw_cell_timeout)
+        api_reasoning_effort = "none" if reasoning_effort is None else reasoning_effort
         return ApiAgentLoop(
             model=api_model,
             max_tokens=max_tokens,
             context_window=context_window,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=api_reasoning_effort,
             dashboard_events=dashboard_events,
             no_images=no_images,
             timeout_s=api_timeout_s,
             interactive=interactive,
             stateless=stateless,
             model_overrides=model_overrides,
+            turn_timeout_s=api_turn_timeout_s,
         )
     if planner_type == "claude_code":
         from rpent.planner.claude_code import ClaudeCodePlanner
@@ -454,6 +466,7 @@ def build_planner(
         cc_budget = claude_code_max_budget_usd
         if cc_budget is None:
             cc_budget = float(os.environ.get("MAX_BUDGET_USD", "10"))
+        cc_reasoning_effort = "none" if reasoning_effort is None else reasoning_effort
         return ClaudeCodePlanner(
             output_dir=output_dir,
             repo_root=get_repo_root(),
@@ -463,7 +476,7 @@ def build_planner(
             extra_dirs=memory_dirs,
             output_path=Path(output_dir) / f"claude_{recipe_tag}.txt",
             dashboard_events=dashboard_events,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=cc_reasoning_effort,
         )
     if planner_type == "codex":
         from rpent.planner.codex import CodexPlanner
@@ -484,6 +497,11 @@ def build_planner(
         effective_repo_root = (
             cwd if cwd is not None else (None if stateless else get_repo_root())
         )
+        cx_reasoning_effort = (
+            ("high" if stateless else "none")
+            if reasoning_effort is None
+            else reasoning_effort
+        )
         return CodexPlanner(
             output_dir=output_dir,
             repo_root=effective_repo_root,
@@ -493,7 +511,7 @@ def build_planner(
             extra_dirs=memory_dirs,
             output_path=Path(output_dir) / f"codex_{recipe_tag}.txt",
             dashboard_events=dashboard_events,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=cx_reasoning_effort,
             sandbox=effective_sandbox,
             stateless=stateless,
             context_window=context_window,
@@ -517,13 +535,14 @@ def build_planner(
             GeminiCliPlanner if planner_type == "gemini_cli" else OpenCodePlanner
         )
         prefix = "gemini" if planner_type == "gemini_cli" else "opencode"
+        acp_reasoning_effort = "none" if reasoning_effort is None else reasoning_effort
         return planner_class(
             output_dir=str(output_dir),
             model=model,
             timeout_s=timeout_s,
             output_path=Path(output_dir) / f"{prefix}_{recipe_tag}.txt",
             dashboard_events=dashboard_events,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=acp_reasoning_effort,
         )
     if planner_type == "flash":
         from rpent.planner.flash import FlashPlanner

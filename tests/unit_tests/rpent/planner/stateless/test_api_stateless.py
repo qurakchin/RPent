@@ -2736,3 +2736,276 @@ def test_stateless_include_pixel_source_capacity_retries_and_report_metadata(
     assert report["backend"] == "api"
     assert report["model"] == "function::respond"
     assert report["stats"]["capacity_fast_retries"] == 1
+
+
+def test_async_timeout_fallback_and_stateless_timeout_model_request_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _async_timeout 3.10 fallback and _StatelessTimeoutModel.request_stream timeouts."""
+    from contextlib import asynccontextmanager
+
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models import Model, ModelRequestParameters
+    from pydantic_ai.usage import RequestUsage
+
+    from rpent.planner.api_loop import _async_timeout, _StatelessTimeoutModel
+    from rpent.planner.stateless.retry import RetryBudget
+
+    class _FakeStream:
+        def __init__(self, reasoning_tokens: int = 7) -> None:
+            self._resp = ModelResponse(
+                parts=[TextPart(content="ok")],
+                usage=RequestUsage(
+                    input_tokens=10,
+                    output_tokens=5,
+                    details={"reasoning_tokens": reasoning_tokens},
+                ),
+            )
+
+        def get(self) -> ModelResponse:
+            return self._resp
+
+    class _DummyStreamModel(Model):
+        def __init__(self, sleep_s: float) -> None:
+            self._sleep_s = sleep_s
+
+        @property
+        def model_name(self) -> str:
+            return "dummy-stream"
+
+        @property
+        def system(self) -> str:
+            return "dummy"
+
+        async def request(self, messages, model_settings, model_request_parameters):
+            raise NotImplementedError
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages,
+            model_settings,
+            model_request_parameters,
+            run_context=None,
+        ):
+            del messages, model_settings, model_request_parameters, run_context
+            if self._sleep_s > 0:
+                await asyncio.sleep(self._sleep_s)
+            yield _FakeStream(reasoning_tokens=11)
+
+    async def _exercise_paths() -> None:
+        # 1) _async_timeout with None delay succeeds.
+        async with _async_timeout(None):
+            await asyncio.sleep(0.0)
+
+        # 2) _async_timeout normal completion.
+        async with _async_timeout(1.0):
+            await asyncio.sleep(0.0)
+
+        # 3) _async_timeout finite timeout raises asyncio.TimeoutError.
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+            async with _async_timeout(0.03):
+                await asyncio.sleep(1.0)
+
+        # 4) _StatelessTimeoutModel.request_stream normal completion records usage.
+        ok_model = _StatelessTimeoutModel(
+            _DummyStreamModel(sleep_s=0.0),
+            budget=RetryBudget(turn_timeout_s=1.0, wall_timeout_s=None),
+        )
+        async with ok_model.request_stream(
+            [], None, ModelRequestParameters()
+        ) as stream:
+            assert stream.get().parts[0].content == "ok"
+        assert ok_model.requests == 1
+        assert ok_model.reasoning_output_tokens == 11
+
+        # 5) _StatelessTimeoutModel.request_stream with None timeout completes.
+        none_model = _StatelessTimeoutModel(
+            _DummyStreamModel(sleep_s=0.0),
+            budget=RetryBudget(turn_timeout_s=None, wall_timeout_s=None),
+        )
+        async with none_model.request_stream(
+            [], None, ModelRequestParameters()
+        ) as stream:
+            assert stream.get().parts[0].content == "ok"
+        assert none_model.requests == 1
+
+        # 6) _StatelessTimeoutModel.request_stream finite timeout triggers TimeoutError.
+        slow_model = _StatelessTimeoutModel(
+            _DummyStreamModel(sleep_s=1.0),
+            budget=RetryBudget(turn_timeout_s=0.03, wall_timeout_s=None),
+        )
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+            async with slow_model.request_stream([], None, ModelRequestParameters()):
+                pass
+
+    # Exercise native path (Python 3.11+ asyncio.timeout).
+    asyncio.run(_exercise_paths())
+
+    # Exercise Python 3.10 fallback path by hiding asyncio.timeout.
+    monkeypatch.delattr(asyncio, "timeout", raising=False)
+    asyncio.run(_exercise_paths())
+
+
+def test_stateless_internal_worker_crash_continues_while_external_interrupt_cancels(
+    tmp_path: Path,
+) -> None:
+    """Internal worker crash (stop_source='internal') continues to next turn; external interrupt cancels."""
+    # Case 1: Internal worker crash continues to turn 2 and finishes.
+    policy_internal, _, fake_session_internal, _ = _make_stateless_toolkit(
+        tmp_path / "internal_crash", include_image=False
+    )
+    calls_internal = 0
+
+    def _exec_internal_crash(code: str, *, timeout_s: float) -> dict[str, Any]:
+        del timeout_s
+        nonlocal calls_internal
+        calls_internal += 1
+        fake_session_internal.cell += 1
+        fake_session_internal.executed_code.append(code)
+        if calls_internal == 1:
+            policy_internal._stop = "internal"
+            return {
+                "cell": fake_session_internal.cell,
+                "namespace_epoch": 1,
+                "stdout": "",
+                "stderr": "",
+                "exception": {"type": "RuntimeError", "message": "worker crashed"},
+                "interrupted": True,
+                "timed_out": False,
+                "namespace_reset": True,
+            }
+        policy_internal._stop = None
+        policy_internal._finish_result = {
+            "_finish": True,
+            "status": "success",
+            "summary": "recovered after crash",
+        }
+        return {
+            "cell": fake_session_internal.cell,
+            "namespace_epoch": 1,
+            "stdout": "",
+            "stderr": "",
+            "exception": None,
+            "interrupted": False,
+            "timed_out": False,
+            "namespace_reset": False,
+        }
+
+    fake_session_internal.execute = _exec_internal_crash  # type: ignore[method-assign]
+    turn_idx = 0
+
+    async def respond_internal(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal turn_idx
+        turn_idx += 1
+        if turn_idx == 1:
+            yield _python_delta("x = 1 / 0")
+        else:
+            yield _python_delta("robo.finish(status='success', summary='recovered')")
+
+    res_internal = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond_internal),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_internal,
+        max_turns=4,
+    )
+    assert res_internal.stop_reason == "finish"
+    assert res_internal.finish_result is not None
+    assert res_internal.finish_result["summary"] == "recovered after crash"
+    assert turn_idx == 2
+
+    # Case 2: External / robot interrupt terminates immediately as cancelled.
+    policy_external, _, fake_session_external, _ = _make_stateless_toolkit(
+        tmp_path / "external_interrupt", include_image=False
+    )
+
+    def _exec_external_interrupt(code: str, *, timeout_s: float) -> dict[str, Any]:
+        del timeout_s
+        fake_session_external.cell += 1
+        fake_session_external.executed_code.append(code)
+        policy_external._stop = "external"
+        return {
+            "cell": fake_session_external.cell,
+            "namespace_epoch": 1,
+            "stdout": "",
+            "stderr": "",
+            "exception": None,
+            "interrupted": True,
+            "timed_out": False,
+            "namespace_reset": True,
+        }
+
+    fake_session_external.execute = _exec_external_interrupt  # type: ignore[method-assign]
+    ext_turns = 0
+
+    async def respond_external(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        nonlocal ext_turns
+        ext_turns += 1
+        yield _python_delta("robo.move(dx=0.1)")
+
+    res_external = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond_external),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_external,
+        max_turns=4,
+    )
+    assert ext_turns == 1
+    assert res_external.stop_reason == "cancelled"
+    assert res_external.finish_result is None
+
+
+def test_stateless_repair_exhausted_preserves_full_turn_artifact(
+    tmp_path: Path,
+) -> None:
+    """Repair exhaustion writes a single complete turn_0001.json without clobbering request metadata."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=True)
+
+    async def always_bad_syntax(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("def broken(:")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=always_bad_syntax),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=False,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+
+    assert result.stop_reason == "model_returned_without_code"
+    turn_file = tmp_path / "stateless" / "turn_0001.json"
+    assert turn_file.is_file()
+    turn_data = json.loads(turn_file.read_text(encoding="utf-8"))
+    assert turn_data["turn"] == 1
+    assert turn_data["stop_reason"] == "model_returned_without_code"
+    assert turn_data["error"]
+    assert turn_data["request_text"]
+    assert isinstance(turn_data["images"], list) and len(turn_data["images"]) >= 1
+    assert (
+        isinstance(turn_data["submission_attempts"], list)
+        and len(turn_data["submission_attempts"]) >= 2
+    )
+    assert turn_data["cells_in_turn"] == 0
+    assert isinstance(turn_data["elapsed_s"], (int, float))

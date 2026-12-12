@@ -425,7 +425,10 @@ class ApiAgentLoop(Planner):
         )
         try:
             done, _ = await asyncio.wait(
-                (run_task,), timeout=None if self.interactive else self.timeout_s
+                (run_task,),
+                timeout=None
+                if (self.interactive or self.stateless)
+                else self.timeout_s,
             )
             if not done:
                 session.stop_reason = "timeout"
@@ -722,6 +725,37 @@ def _build_model_settings(
     )
 
 
+@asynccontextmanager
+async def _async_timeout(delay: float | None) -> AsyncIterator[None]:
+    """Python 3.10-compatible async timeout context manager."""
+    if delay is None:
+        yield
+        return
+    if hasattr(asyncio, "timeout"):
+        async with asyncio.timeout(delay):
+            yield
+        return
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        if task is not None and not task.done():
+            timed_out = True
+            task.cancel()
+
+    handle = loop.call_later(delay, _on_timeout)
+    try:
+        yield
+    except asyncio.CancelledError as exc:
+        if timed_out:
+            raise asyncio.TimeoutError from exc
+        raise
+    finally:
+        handle.cancel()
+
+
 class _StatelessTimeoutModel(WrapperModel):
     """Clamp per-turn timeouts against wall budget and track request/reasoning usage."""
 
@@ -807,12 +841,7 @@ class _StatelessTimeoutModel(WrapperModel):
         if attempt_timeout_s is not None:
             settings["timeout"] = attempt_timeout_s
         self.requests += 1
-        timeout_cm = (
-            asyncio.timeout(attempt_timeout_s)
-            if attempt_timeout_s is not None
-            else nullcontext()
-        )
-        async with timeout_cm:
+        async with _async_timeout(attempt_timeout_s):
             async with self.wrapped.request_stream(
                 messages,
                 settings,

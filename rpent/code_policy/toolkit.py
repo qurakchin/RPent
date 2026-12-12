@@ -191,6 +191,8 @@ class CodePolicyTools(Toolkit):
         self._finish_result = None
         started = time.perf_counter()
         result = self._session.execute(code, timeout_s=self._timeout_s)
+        with self._scheduler.condition:
+            stop_source = self._stop
         elapsed_s = float(result.get("elapsed_s", time.perf_counter() - started))
         verdict = None if result["interrupted"] else self._finish_result
         self._finish_result = verdict
@@ -199,6 +201,7 @@ class CodePolicyTools(Toolkit):
             elapsed_s=elapsed_s,
             last_tool_result=self._last_result,
             finished=verdict is not None,
+            stop_source=stop_source,
         )
         result_path = self._output_dir / f"cell_{result['cell']:06d}.json"
         result_path.write_text(

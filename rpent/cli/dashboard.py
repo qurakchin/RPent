@@ -34,6 +34,7 @@ from rpent.cli.main import (
     _with_shared_mcp_servers,
 )
 from rpent.cli.policy import (
+    STATELESS_MODE_DEFAULTS,
     configure_policy,
     is_code_policy,
     planner_policy,
@@ -72,6 +73,7 @@ def run_dashboard_session(
     robot_spec: RobotSpec,
     *,
     parser: argparse.ArgumentParser,
+    codex_sandbox_explicit: bool | None = None,
 ) -> int:
     """Run one long-lived Dashboard Session with sequential fresh TaskRuns."""
     if robot_spec.resolve_dashboard is None:
@@ -187,6 +189,7 @@ def run_dashboard_session(
             shared_runtime_kwargs=shared,
             unique_components=unique_components,
             session_root=session_root,
+            codex_sandbox_explicit=codex_sandbox_explicit,
         ),
     )
     try:
@@ -212,6 +215,7 @@ def _run_dashboard_task(
     shared_runtime_kwargs: dict[str, Any],
     unique_components: set[str],
     session_root: Path,
+    codex_sandbox_explicit: bool | None = None,
 ) -> str | None:
     """Execute one fresh Dashboard TaskRun against Session-owned services."""
     human_interactive_run = (
@@ -220,8 +224,16 @@ def _run_dashboard_task(
     task_args = copy.copy(args)
     for name, value in claimed.request.items():
         setattr(task_args, name, value)
+    if task_args.policy_mode == "stateless" and args.policy_mode != "stateless":
+        for key, default_value in STATELESS_MODE_DEFAULTS.items():
+            if key not in claimed.request:
+                setattr(task_args, key, default_value)
     if task_args.policy_mode == "stateless" and "codex_sandbox" not in claimed.request:
-        explicit = getattr(args, "codex_sandbox_explicit", None)
+        explicit = (
+            codex_sandbox_explicit
+            if codex_sandbox_explicit is not None
+            else getattr(args, "codex_sandbox_explicit", None)
+        )
         if explicit is False or (
             explicit is None
             and getattr(task_args, "codex_sandbox", None) in (None, "full-access")
@@ -399,14 +411,14 @@ def _run_dashboard_task(
                         model=task_args.model,
                         memory_dir=run_config.prompt_vars.get("memory_dir"),
                         use_memory=run_config.use_memory,
-                        max_tokens=args.max_tokens,
-                        context_window=args.context_window,
-                        planner_timeout_s=args.planner_timeout_s,
-                        reasoning_effort=args.reasoning_effort,
+                        max_tokens=task_args.max_tokens,
+                        context_window=task_args.context_window,
+                        planner_timeout_s=task_args.planner_timeout_s,
+                        reasoning_effort=task_args.reasoning_effort,
                         codex_sandbox=task_args.codex_sandbox,
                         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
                         dashboard_events=state,
-                        no_images=args.no_images,
+                        no_images=task_args.no_images,
                         stateless=task_args.policy_mode == "stateless",
                         model_overrides=model_overrides,
                     )
@@ -435,7 +447,7 @@ def _run_dashboard_task(
                             system_prompt=system_prompt,
                             user_message=session_message,
                             toolkit=planner_tools,
-                            max_turns=args.max_turns,
+                            max_turns=task_args.max_turns,
                             dashboard_interaction=state,
                         )
                     finish_result = result.finish_result

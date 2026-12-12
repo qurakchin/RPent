@@ -70,6 +70,7 @@ class CellRecord:
     act_range: tuple[int, int] | None = None
     elapsed_s: float = 0.0
     stop_reason: str = "completed"
+    stop_source: str | None = None
     error: str | None = None
     finished: bool = False
     assistant_note: str | None = None

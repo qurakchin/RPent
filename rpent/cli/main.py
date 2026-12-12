@@ -286,7 +286,7 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--codex-sandbox",
         choices=CODEX_SANDBOX_CHOICES,
-        default="full-access",
+        default=None,
         help="Shell sandbox for the Codex planner (default: full-access; "
         "read-only with --policy-mode stateless). Ignored by other planners.",
     )
@@ -527,7 +527,7 @@ def main() -> int:
     early, _ = parser.parse_known_args()
     parser.set_defaults(reasoning_effort="high" if early.planner == "api" else "none")
     if early.policy_mode == "stateless":
-        parser.set_defaults(**STATELESS_MODE_DEFAULTS, codex_sandbox="read-only")
+        parser.set_defaults(**STATELESS_MODE_DEFAULTS)
 
     # --env is a deprecated alias for --robot; resolve it before loading the spec.
     if early.env_name is not None:
@@ -558,10 +558,11 @@ def main() -> int:
     )
     args = parser.parse_args()
     args.robot_name = early.robot_name
-    args.codex_sandbox_explicit = any(
-        arg == "--codex-sandbox" or arg.startswith("--codex-sandbox=")
-        for arg in sys.argv[1:]
-    )
+    codex_sandbox_explicit = args.codex_sandbox is not None
+    if args.codex_sandbox is None:
+        args.codex_sandbox = (
+            "read-only" if args.policy_mode == "stateless" else "full-access"
+        )
     try:
         model_overrides = validate_policy_options(args, robot_spec)
     except ValueError as exc:
@@ -701,7 +702,12 @@ def main() -> int:
     if args.dashboard:
         from rpent.cli.dashboard import run_dashboard_session
 
-        return run_dashboard_session(args, robot_spec, parser=parser)
+        return run_dashboard_session(
+            args,
+            robot_spec,
+            parser=parser,
+            codex_sandbox_explicit=codex_sandbox_explicit,
+        )
 
     from rpent.session.planner_capture import (
         end_planner_task,

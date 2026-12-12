@@ -109,7 +109,7 @@ class CodexPlanner(Planner):
         model: str | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
-        reasoning_effort: str = "none",
+        reasoning_effort: str | None = None,
         sandbox: str | None = None,
         stateless: bool = False,
         context_window: int | None = None,
@@ -137,8 +137,15 @@ class CodexPlanner(Planner):
             if sandbox is None
             else sandbox
         )
-        if reasoning_effort not in REASONING_EFFORTS:
-            raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
+        effective_reasoning_effort = (
+            ("high" if stateless else "none")
+            if reasoning_effort is None
+            else reasoning_effort
+        )
+        if effective_reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError(
+                f"unsupported reasoning effort: {effective_reasoning_effort}"
+            )
         if effective_sandbox not in _SANDBOX_MODES:
             raise ValueError(f"unsupported sandbox: {effective_sandbox}")
         self._sandbox = effective_sandbox
@@ -152,7 +159,7 @@ class CodexPlanner(Planner):
             self._thread_options["service_tier"] = self._service_tier
         self._turn_options = {
             **self._thread_options,
-            "effort": getattr(ReasoningEffort, reasoning_effort),
+            "effort": getattr(ReasoningEffort, effective_reasoning_effort),
         }
 
     def solve(

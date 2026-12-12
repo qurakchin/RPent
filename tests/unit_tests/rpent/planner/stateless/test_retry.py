@@ -669,3 +669,89 @@ def test_clamped_wall_timeout_on_retry_attempt_sets_retry_blocked() -> None:
         assert stats.attempts[-1].get("clamped_wall") is True
 
     asyncio.run(_run())
+
+
+def test_unbounded_capacity_retries_capped_when_wall_timeout_is_none() -> None:
+    from rpent.planner.stateless.retry import DEFAULT_UNBOUNDED_CAPACITY_RETRIES
+
+    unbounded_budget = RetryBudget(
+        wall_timeout_s=None,
+        max_capacity_retries=None,
+        capacity_backoff_s=0.0,
+        jitter=False,
+    )
+    assert (
+        unbounded_budget.effective_max_capacity_retries()
+        == DEFAULT_UNBOUNDED_CAPACITY_RETRIES
+    )
+
+    wall_bounded_budget = RetryBudget(
+        wall_timeout_s=60.0,
+        max_capacity_retries=None,
+        capacity_backoff_s=0.0,
+    )
+    assert wall_bounded_budget.effective_max_capacity_retries() is None
+
+    async def _run() -> None:
+        calls = 0
+
+        async def _always_at_capacity(_: float | None) -> str:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("503 server at capacity")
+
+        stats = RetryStats()
+        with pytest.raises(RuntimeError, match="at capacity"):
+            await run_with_transient_retries(
+                _always_at_capacity,
+                budget=unbounded_budget,
+                stats=stats,
+                turn=1,
+                is_capacity_error=lambda exc: "at capacity" in str(exc),
+            )
+        assert calls == DEFAULT_UNBOUNDED_CAPACITY_RETRIES + 1
+        assert stats.capacity_fast_retries == DEFAULT_UNBOUNDED_CAPACITY_RETRIES
+        assert stats.attempts[-1].get("exhausted") is True
+
+    asyncio.run(_run())
+
+
+def test_clamped_wall_detects_wrapped_sdk_timeout_errors() -> None:
+    class _FakeReadTimeout(Exception):
+        pass
+
+    class _FakeModelAPIError(Exception):
+        pass
+
+    async def _run() -> None:
+        async def _wrapped_timeout(_: float | None) -> str:
+            await asyncio.sleep(0.11)
+            try:
+                raise _FakeReadTimeout("socket read failed")
+            except _FakeReadTimeout as cause:
+                raise _FakeModelAPIError("upstream error") from cause
+
+        budget = RetryBudget(
+            turn_timeout_s=10.0,
+            wall_timeout_s=0.12,
+            started=time.monotonic(),
+            max_retries=3,
+            backoffs_s=(0.0,),
+            jitter=False,
+        )
+        stats = RetryStats()
+        with pytest.raises(WallBudgetExhaustedError) as exc_info:
+            await run_with_transient_retries(
+                _wrapped_timeout,
+                budget=budget,
+                stats=stats,
+                turn=1,
+                enforce_outer_timeout=False,
+                is_retryable=lambda _exc: True,
+                has_executed_cells=lambda: True,
+            )
+        assert exc_info.value.retry_blocked is False
+        assert exc_info.value.stop_reason == "wall_budget_exhausted"
+        assert stats.attempts[-1].get("clamped_wall") is True
+
+    asyncio.run(_run())

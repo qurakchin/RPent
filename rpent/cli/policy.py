@@ -154,6 +154,8 @@ def planner_policy(
 
     from rpent.utils import logging as rpent_logging
 
+    # Toolkit.list_tools() substitutes {{output_dir}} via get_output_dir() when
+    # CodePolicyTools.__init__ inspects the underlying robot toolkit.
     had_output_dir = getattr(rpent_logging, "_output_dir", None) is not None
     if not had_output_dir:
         rpent_logging._output_dir = Path(output_dir)
@@ -165,20 +167,20 @@ def planner_policy(
             max_calls=args.code_max_calls,
             include_images=not args.no_images,
         )
-        try:
-            api_ref = code_policy_api_reference(
-                policy.robot_tools(),
-                variables=None if had_output_dir else {"output_dir": str(output_dir)},
-            )
-            yield (
-                policy,
-                {
-                    **prompt_vars,
-                    "code_policy_api": api_ref,
-                },
-            )
-        finally:
-            policy.close()
     finally:
         if not had_output_dir:
             rpent_logging._output_dir = None
+    try:
+        api_ref = code_policy_api_reference(
+            policy.robot_tools(),
+            variables={"output_dir": str(output_dir)},
+        )
+        yield (
+            policy,
+            {
+                **prompt_vars,
+                "code_policy_api": api_ref,
+            },
+        )
+    finally:
+        policy.close()

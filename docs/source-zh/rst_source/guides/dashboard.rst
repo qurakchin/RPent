@@ -41,6 +41,8 @@
    rpent --robot libero --suite libero_10_task --task 0 --seed 1 \
      --planner api --model anthropic:claude-opus-4-8 --tui
 
+在 ``--policy-mode stateless`` 下，``--tui`` 仅支持运行初始任务与中断，不支持运行中追加消息或任务结束后多轮追问（见 :ref:`pyrua-stateless`\ ）。
+
 模型认证配置见 :doc:`configure_planner`。``--tui`` 不能与 ``--dashboard`` 同时使用。真机配置及人工确认方式见 :doc:`../real_world_robots/franka` 和 :doc:`../real_world_robots/dual_franka`。
 
 .. _dashboard-usage:
@@ -50,7 +52,7 @@ Dashboard
 
 Dashboard 支持 ``api``、``claude_code``、``codex``、``gemini_cli`` 和 ``opencode`` 规划器。在命令行传递 ``--planner`` 与 ``--model``，配置方式和普通运行一致，详见 :doc:`configure_planner`。
 
-使用 ``api`` 或 ``codex`` 规划器时，``--dashboard`` 也可与 ``--policy-mode stateless`` 搭配使用（例如 ``rpent --robot libero --dashboard --planner codex --policy-mode stateless`` 或 ``rpent --robot libero --dashboard --planner api --model anthropic:claude-opus-4-8 --policy-mode stateless``）。无状态模式的默认参数与配置要求见 :ref:`pyrua-stateless`。
+使用 ``api`` 或 ``codex`` 规划器时，``--dashboard`` 也可与 ``--policy-mode stateless`` 搭配使用（例如 ``rpent --robot libero --dashboard --planner codex --policy-mode stateless`` 或 ``rpent --robot libero --dashboard --planner api --model anthropic:claude-opus-4-8 --policy-mode stateless``）。在 ``--policy-mode stateless`` 下，Dashboard 仅支持运行初始任务与中断，不支持运行中追加消息或任务结束后多轮追问。无状态模式的默认参数与配置要求见 :ref:`pyrua-stateless`\ 。
 
 启动并提交任务
 ~~~~~~~~~~~~~~~~~~~~~

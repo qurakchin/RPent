@@ -459,6 +459,7 @@ class ObservationCollector:
                 text="No environment state available.",
                 images=(),
                 step_index=None,
+                execution_uncertain=fallback_uncertain,
             )
 
         record = _latest_record(env_state)
@@ -468,6 +469,7 @@ class ObservationCollector:
                 text="No observation steps recorded yet.",
                 images=(),
                 step_index=None,
+                execution_uncertain=fallback_uncertain,
             )
 
         obs_state = _strip_image_fields(record.to_blob())

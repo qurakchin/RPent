@@ -1013,3 +1013,168 @@ def test_dashboard_task_switch_to_stateless_defaults_codex_sandbox_read_only(
         )
         == "workspace-write"
     )
+
+
+def test_dashboard_stateless_switch_propagates_task_args_and_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from rpent.cli import dashboard as cli_dashboard
+    from rpent.cli import main as cli_main
+    from rpent.robots.robot_spec import RunConfig
+    from rpent.session import EnvState
+    from rpent.tools import Toolkit, ToolResult, tool
+
+    # Argparse default for --codex-sandbox is None (resolved after parse_args).
+    parser = cli_main._build_argparser()
+    parsed = parser.parse_args([])
+    assert parsed.codex_sandbox is None
+
+    class _StubToolkit(Toolkit):
+        _capture_observations = False
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(
+                dashboard_events=NullDashboardEventSink(),
+                state=EnvState(root),
+                memory=None,
+            )
+            self.add_tool(self.noop)
+
+        @tool(readonly=True)
+        def noop(self) -> ToolResult:
+            return ToolResult(data={"ok": True})
+
+    captured_build: list[dict[str, Any]] = []
+    captured_solve: list[dict[str, Any]] = []
+    captured_policy_args: list[dict[str, Any]] = []
+
+    class _StubPlanner:
+        def solve(self, **kwargs: Any) -> Any:
+            captured_solve.append(dict(kwargs))
+            return SimpleNamespace(
+                finish_result={"_finish": True, "status": "success", "summary": "ok"},
+                messages=[],
+                stats={},
+                stop_info=None,
+                stop_reason="finish",
+                error=None,
+            )
+
+    def _fake_build_planner(planner_type: str, **kwargs: Any) -> _StubPlanner:
+        captured_build.append({"planner_type": planner_type, **kwargs})
+        return _StubPlanner()
+
+    real_planner_policy = cli_dashboard.planner_policy
+
+    @contextmanager
+    def _spy_planner_policy(toolkit: Any, args: Any, out_dir: Path, pvars: Any):
+        captured_policy_args.append(
+            {
+                "code_timeout_s": args.code_timeout_s,
+                "code_max_calls": args.code_max_calls,
+                "no_images": args.no_images,
+            }
+        )
+        with real_planner_policy(toolkit, args, out_dir, pvars) as yielded:
+            yield yielded
+
+    monkeypatch.setattr(cli_dashboard, "build_planner", _fake_build_planner)
+    monkeypatch.setattr(cli_dashboard, "planner_policy", _spy_planner_policy)
+    monkeypatch.setattr(
+        cli_dashboard,
+        "get_toolkit",
+        lambda *args, **kwargs: _StubToolkit(tmp_path / "env"),
+    )
+    monkeypatch.setattr(cli_dashboard, "init_output_dir", lambda path, **kwargs: path)
+    monkeypatch.setattr(cli_policy, "nono", lambda: None)
+
+    robot_spec = SimpleNamespace(
+        name="demo_robot",
+        is_real_robot=False,
+        supports_exploration=False,
+        supports_human_interactive_exploration=False,
+        supports_no_am=True,
+        finalize_run=None,
+        prepare_prompt_vars=None,
+        parse_config=lambda task_args: RunConfig(
+            recipe_tag="tag",
+            output_dir=Path(task_args.output_dir),
+            task_desc={"task": "demo"},
+            prompt_vars={},
+        ),
+        init_runtime=lambda task_args, out_dir, state, comps: ([], {}),
+        prompts=SimpleNamespace(render=lambda name, variables=None: f"prompt:{name}"),
+    )
+    state = SimpleNamespace(
+        task_replacement_requested=False,
+        task_finalization_cancelled=False,
+        session_state="running",
+        operator_verdict=None,
+        operator=None,
+        emit=lambda event: None,
+        bind_toolkit=lambda tk: None,
+        unbind_toolkit=lambda tk: None,
+    )
+    base_args = Namespace(
+        robot_name="demo_robot",
+        planner="codex",
+        policy_mode="tools",
+        explore=False,
+        no_am=False,
+        no_images=False,
+        code_timeout_s=60.0,
+        code_max_calls=8,
+        max_turns=10,
+        max_tokens=1024,
+        context_window=8000,
+        planner_timeout_s=300,
+        reasoning_effort="none",
+        codex_sandbox="full-access",
+        claude_code_max_budget_usd=None,
+        base_url=None,
+        model=None,
+        verbose=False,
+        record_trajectory=False,
+        shared_mcp_servers=(),
+    )
+    claimed = SimpleNamespace(
+        number=1,
+        request={
+            "policy_mode": "stateless",
+            "max_tokens": 4096,
+            "context_window": 128000,
+            "planner_timeout_s": 900,
+            "no_images": True,
+        },
+        output_dir=tmp_path / "stateless_switch",
+    )
+
+    cli_dashboard._run_dashboard_task(
+        args=base_args,
+        robot_spec=robot_spec,  # type: ignore[arg-type]
+        state=state,  # type: ignore[arg-type]
+        claimed=claimed,  # type: ignore[arg-type]
+        shared_runtime_kwargs={},
+        unique_components=set(),
+        session_root=tmp_path,
+        codex_sandbox_explicit=False,
+    )
+
+    assert len(captured_build) == 1
+    build_kw = captured_build[0]
+    assert build_kw["stateless"] is True
+    assert build_kw["max_tokens"] == 4096
+    assert build_kw["context_window"] == 128000
+    assert build_kw["planner_timeout_s"] == 900
+    assert build_kw["no_images"] is True
+    assert build_kw["reasoning_effort"] == "high"
+    assert build_kw["codex_sandbox"] == "read-only"
+
+    assert captured_solve[0]["max_turns"] == 120
+    assert captured_policy_args[0] == {
+        "code_timeout_s": 600.0,
+        "code_max_calls": 32,
+        "no_images": True,
+    }

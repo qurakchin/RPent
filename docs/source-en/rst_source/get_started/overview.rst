@@ -72,6 +72,6 @@ Choose a Platform
    * - :doc:`SO-101 <../real_world_robots/so101>`
      - Planned (not yet supported).
 
-Choose ``api``, ``claude_code``, ``codex``, ``gemini_cli``, or ``opencode`` for online planning. LIBERO also supports :doc:`Flash Mode <../guides/flash>` for executing stored plans. See :doc:`../guides/configure_planner` for model-service configuration.
+Choose ``api``, ``claude_code``, ``codex``, ``gemini_cli``, or ``opencode`` for online planning. You can also combine online planners with :doc:`PyRUA Mode <../guides/pyrua>` (``--policy-mode code``) to execute Python code, or Stateless PyRUA Mode (``--policy-mode stateless``, for ``api`` and ``codex``) to rebuild prompts from structured history on long-horizon tasks. LIBERO also supports :doc:`Flash Mode <../guides/flash>` for executing stored plans. See :doc:`../guides/configure_planner` for model-service configuration.
 
 Start with :doc:`quickstart`. See :doc:`../leaderboard/index` for reported results and resource costs, and :doc:`../resources/harnessvla` for the research background.

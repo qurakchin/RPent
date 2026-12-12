@@ -58,6 +58,10 @@ conversation history. Use ``/exit`` to close it. For example:
    rpent --robot libero --suite libero_10_task --task 0 --seed 1 \
      --planner api --model anthropic:claude-opus-4-8 --tui
 
+With ``--policy-mode stateless``, ``--tui`` only supports running the initial
+task and interrupting it; in-run follow-up messages and post-run multi-turn
+follow-ups are not supported (see :ref:`pyrua-stateless`).
+
 Configure credentials as described in :doc:`configure_planner`.
 ``--tui`` and ``--dashboard`` cannot be used together.
 For physical robot setup and human confirmation, see the
@@ -76,7 +80,10 @@ run; see :doc:`configure_planner`.
 using the ``api`` or ``codex`` planner (for example,
 ``rpent --robot libero --dashboard --planner codex --policy-mode stateless`` or
 ``rpent --robot libero --dashboard --planner api --model anthropic:claude-opus-4-8 --policy-mode stateless``).
-See :ref:`pyrua-stateless` for stateless mode defaults and requirements.
+With ``--policy-mode stateless``, the Dashboard only supports running the
+initial task and interrupting it; in-run follow-up messages and post-run
+multi-turn follow-ups are not supported. See :ref:`pyrua-stateless` for
+stateless mode defaults and requirements.
 
 Start a Session and Submit a Task
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

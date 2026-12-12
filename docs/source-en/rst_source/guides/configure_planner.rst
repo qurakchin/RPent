@@ -108,23 +108,11 @@ on textual state, which may reduce task performance.
 Request-Parameter Overrides (``--model-settings``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-With ``--planner api``, pass ``--model-settings`` as a JSON object or
-``@path/to/file.json`` to override request parameters (other planners reject
-this flag; unknown keys are rejected fail-closed):
-
-- ``temperature``, ``top_p`` (in ``(0, 1]``), ``presence_penalty``: finite numbers.
-- ``seed``: integer.
-- ``parallel_tool_calls``: boolean.
-- ``omit_reasoning_effort``: boolean; omits the top-level reasoning-effort /
-  thinking parameter from provider requests.
-- ``tool_choice``: only allowed with ``--policy-mode stateless`` and only
-  accepts ``"auto"`` (must not be set inside ``extra_body``).
-- ``extra_body``: JSON object merged into provider-specific request fields.
-  ``extra_body.reasoning_effort`` is allowed when it matches the effective
-  ``--reasoning-effort`` value, and is rejected if ``omit_reasoning_effort``
-  is ``true``, ``extra_body.chat_template_kwargs.enable_thinking`` is
-  ``false``, reasoning effort is otherwise omitted, or its value differs
-  from ``--reasoning-effort``.
+When connecting to custom endpoints or models that require specific sampling
+parameters, ``tool_choice``, or provider-specific fields, pass
+``--model-settings`` with ``--planner api`` as an inline JSON object or
+``@path/to/file.json``. Other planners reject this flag, and unknown keys fail
+closed.
 
 Inline JSON example (enabling ``tool_choice: "auto"`` in stateless mode and
 omitting top-level reasoning effort while disabling thinking via
@@ -143,6 +131,22 @@ Or load the same settings from a JSON file:
    rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
      --planner api --model openai-chat:glm-5.2 --policy-mode stateless \
      --model-settings @./model_settings.json
+
+.. dropdown:: Supported Fields and Validation Rules
+
+   - ``temperature``, ``top_p`` (in ``(0, 1]``), ``presence_penalty``: finite numbers.
+   - ``seed``: integer.
+   - ``parallel_tool_calls``: boolean.
+   - ``omit_reasoning_effort``: boolean; omits the top-level reasoning-effort /
+     thinking parameter from provider requests.
+   - ``tool_choice``: only allowed with ``--policy-mode stateless`` and only
+     accepts ``"auto"`` (must not be set inside ``extra_body``).
+   - ``extra_body``: JSON object merged into provider-specific request fields.
+     ``extra_body.reasoning_effort`` is allowed when it matches the effective
+     ``--reasoning-effort`` value. It is rejected if ``omit_reasoning_effort``
+     is ``true``, ``extra_body.chat_template_kwargs.enable_thinking`` is
+     ``false``, reasoning effort is otherwise omitted, or its value differs
+     from ``--reasoning-effort``.
 
 .. _planner-claude-code:
 
@@ -283,24 +287,27 @@ A separate configuration directory does not isolate the workspace or migrate old
 sessions; task memory is still selected with ``--memory-dir``. Also keep credentials
 and this directory out of version control.
 
-**Codex stateless mode isolation and host MCP checks:** When running
-``--planner codex --policy-mode stateless``, RPent runs each turn on an
-ephemeral Codex thread with client-side Codex features (shell, exec, browser,
-plugins, memories, web search, and host skills) disabled so only RPent's
-single-cell ``python`` MCP submission server (``mcp_servers.rpent``) is
-exposed. Before starting, RPent checks ``$CODEX_HOME/config.toml``,
-``.codex/config.toml`` in the working directory and parent directories,
-``/etc/codex/config.toml``, and ``/etc/codex/managed_config.toml``. It refuses
-to start if any of these files:
+.. dropdown:: Codex Stateless Mode Isolation and Host MCP Checks
 
-- declares ``[mcp_servers.rpent]`` (even with ``enabled = false``, because it
-  overrides RPent's submission server), or
-- configures any active extra ``mcp_servers`` (any entry without
-  ``enabled = false``).
+   When running ``--planner codex --policy-mode stateless``, RPent runs each
+   turn on an ephemeral Codex thread with client-side Codex features (shell,
+   exec, browser, plugins, memories, web search, and host skills) disabled so
+   only RPent's single-cell ``python`` MCP submission server
+   (``mcp_servers.rpent``) is exposed.
 
-To resolve this error, remove any ``[mcp_servers.rpent]`` entry and remove or
-disable extra ``mcp_servers``, or run RPent with a clean, separate
-``CODEX_HOME`` as shown above.
+   Before starting, RPent checks ``$CODEX_HOME/config.toml``,
+   ``.codex/config.toml`` in the working directory and parent directories,
+   ``/etc/codex/config.toml``, and ``/etc/codex/managed_config.toml``. It
+   refuses to start if any of these files:
+
+   - declares ``[mcp_servers.rpent]`` (even with ``enabled = false``, because
+     it overrides RPent's submission server).
+   - configures any active extra ``mcp_servers`` (any entry without
+     ``enabled = false``).
+
+   To resolve this error, remove any ``[mcp_servers.rpent]`` entry and remove
+   or disable extra ``mcp_servers``, or run RPent with a clean, separate
+   ``CODEX_HOME`` as shown above.
 
 .. _planner-gemini-cli:
 
@@ -458,7 +465,7 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - ``--max-tokens``
      - ``api`` only: token limit per response, default ``8192``.
    * - ``--context-window``
-     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable). In ``stateless`` mode (estimated via ``UTF-8 bytes // 3``), ``api`` resolves the model's context window first and falls back to ``300000`` if unavailable, while ``codex`` defaults directly to ``300000``.
+     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable). In ``stateless`` mode (estimated as ``UTF-8 bytes // 3`` plus ``1200`` tokens per attached image), ``api`` uses the model's context length (fallback ``300000``) and ``codex`` defaults to ``300000`` (see :ref:`pyrua-stateless`).
    * - ``--reasoning-effort``
      - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. Defaults to ``high`` for ``api``, ``high`` for ``--policy-mode stateless`` (``api`` and ``codex``), and ``none`` for other CLI/SDK planners.
 

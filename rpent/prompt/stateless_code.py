@@ -107,7 +107,8 @@ WORKSPACE_AND_LIMITS = """
 Python runs in an isolated worker process with the Python standard library and
 NumPy. The worker has no access to the host network or project workspace; use
 only relative paths for temporary scratch files inside the session's scratch
-directory, and interact with the robot exclusively through `robo`.
+directory, and interact with the robot exclusively through `robo`. Do not
+rediscover tools or use shell, network, or hidden simulator services.
 
 Each cell is bounded by both a wall-clock timeout and a per-cell primitive call
 budget (`timeout_s` and `max_act_calls`), which reset for every cell. The
@@ -117,6 +118,13 @@ NOT mean the task budget is exhausted—`max_act_calls` resets at the start of
 every new cell, whereas `task_cells_remaining` tracks the remaining task-level
 cell budget. Keep loops bounded and avoid busy-waiting or unbounded retries.
 """
+
+CODEX_ASYNC_TOOL_PROTOCOL = (
+    "`tools.mcp__rpent__python(code=...)` returns "
+    '`{"accepted": true, "cell_id": ...}` immediately while the host executes '
+    "the cell asynchronously and reports results in the next turn; do not "
+    "infer execution success or submit a second call in the same turn."
+)
 
 
 def _format_execution_limits(execution_limits: Mapping[str, Any] | None) -> str:
@@ -145,15 +153,24 @@ def _format_execution_limits(execution_limits: Mapping[str, Any] | None) -> str:
 
 def system_prompt(
     execution_limits: Mapping[str, Any] | None = None,
+    *,
+    python_tool_name: str = "python",
 ) -> dict[str, PromptNode]:
     """Return execution rules shared by every stateless code policy.
 
     Args:
         execution_limits: Optional mapping containing ``timeout_s``,
             ``max_act_calls``, and/or ``max_cells``.
+        python_tool_name: Tool name shown in the turn model instructions
+            (defaults to ``"python"``).
     """
+    turn_model = TURN_MODEL
+    if python_tool_name != "python":
+        turn_model = turn_model.replace(
+            "`python(code)`", f"`{python_tool_name}(code)`"
+        ).replace("`python`", f"`{python_tool_name}`")
     return {
-        "Stateless turn model": TURN_MODEL,
+        "Stateless turn model": turn_model,
         "Persistent namespace and robot API": NAMESPACE_AND_ROBOT_API,
         "Completion and verification": COMPLETION_AND_SCORING,
         "Workspace and execution limits": _format_execution_limits(execution_limits),
@@ -185,6 +202,11 @@ def adapt_stateless_system_prompt(
             "tools.mcp__rpent__python(code",
             head,
         )
+        if CODEX_ASYNC_TOOL_PROTOCOL not in head:
+            if tail:
+                head = head.rstrip() + "\n\n" + CODEX_ASYNC_TOOL_PROTOCOL + "\n\n"
+            else:
+                head = head.rstrip() + "\n\n" + CODEX_ASYNC_TOOL_PROTOCOL + "\n"
         adapted = head + tail
     if python_tool_format:
         guidance = PYTHON_TOOL_FORMAT_GUIDANCE

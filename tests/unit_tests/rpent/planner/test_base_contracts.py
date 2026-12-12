@@ -155,3 +155,85 @@ def test_cancel_and_wait_propagates_boolean_result() -> None:
         assert await cancel_and_wait(lambda: None) is True
 
     asyncio.run(_run())
+
+
+def test_planner_cancellation_isolates_callback_errors() -> None:
+    cancellation = PlannerCancellation()
+    called: list[str] = []
+
+    def _first() -> None:
+        called.append("first")
+
+    def _boom() -> None:
+        called.append("boom")
+        raise RuntimeError("callback failure")
+
+    def _third() -> None:
+        called.append("third")
+
+    with cancellation.bind(_first), cancellation.bind(_boom), cancellation.bind(_third):
+        cancellation.cancel()
+
+    assert called == ["first", "boom", "third"]
+    assert cancellation.requested is True
+
+
+def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
+    tmp_path, monkeypatch
+) -> None:
+    from rpent.dashboard.events import NullDashboardEventSink
+    from rpent.planner.base import build_planner
+    from rpent.planner.codex import CodexPlanner
+    from rpent.planner.stateless.retry import DEFAULT_TURN_TIMEOUT_S
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
+    monkeypatch.delenv("CELL_TIMEOUT_S", raising=False)
+
+    api_default = build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="tag",
+        robot_name="demo",
+        model="openai:gpt-5.4",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert api_default.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S
+
+    monkeypatch.setenv("CELL_TIMEOUT_S", "420")
+    api_env = build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="tag",
+        robot_name="demo",
+        model="openai:gpt-5.4",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert api_env.turn_timeout_s == 420.0
+
+    # CodexPlanner defaults reasoning_effort to 'high' in stateless mode and 'none' otherwise.
+    codex_stateless = CodexPlanner(
+        output_dir=str(tmp_path),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert codex_stateless._turn_options["effort"].name == "high"
+
+    codex_stateful = CodexPlanner(
+        output_dir=str(tmp_path),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=False,
+    )
+    assert codex_stateful._turn_options["effort"].name == "none"
+
+    built_codex = build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="tag",
+        robot_name="demo",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        reasoning_effort=None,
+    )
+    assert built_codex._turn_options["effort"].name == "high"

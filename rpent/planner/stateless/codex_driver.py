@@ -39,7 +39,6 @@ except ModuleNotFoundError:  # pragma: no cover
 
 import openai_codex
 
-import rpent.prompt.stateless_code as _stateless_code_prompt
 from rpent.code_policy.toolkit import CodePolicyTools
 from rpent.dashboard.events import TranscriptEvent, UsageEvent
 from rpent.planner._codex_shared import (
@@ -81,6 +80,7 @@ from rpent.planner.stateless.retry import (
 from rpent.planner.utils.agent_runtime import AgentArtifacts, write_jsonl
 from rpent.planner.utils.http_mcp_server import HttpMcpServer
 from rpent.planner.utils.sdk import get_field, jsonable, unwrap
+from rpent.prompt.stateless_code import adapt_stateless_system_prompt
 from rpent.session.codex_capture import finalize_codex_capture
 from rpent.tools.base import ToolResult
 from rpent.tools.toolkit import Toolkit
@@ -357,10 +357,14 @@ def build_stateless_codex_config(
         f"mcp_servers.rpent.tool_timeout_sec={effective_tool_timeout}",
         'mcp_servers.rpent.enabled_tools=["python"]',
         "mcp_servers.rpent.required=true",
-        'mcp_servers.rpent.default_tools_approval_mode="approve"',
         'mcp_servers.rpent.tools.python.approval_mode="approve"',
         "mcp_servers.rpent.tools.python.output_token_limit=30000",
     ]
+    if not any(
+        item.startswith("mcp_servers.rpent.default_tools_approval_mode=")
+        for item in existing
+    ):
+        extra.append('mcp_servers.rpent.default_tools_approval_mode="approve"')
     if skills_override is not None:
         extra.append(skills_override)
     if catalog is not None:
@@ -384,9 +388,15 @@ def _image_bytes(img: Any) -> bytes:
 class _TurnSubmissionGate:
     """Thread-safe single-cell submission gate decoupling MCP from robot execution."""
 
-    def __init__(self, artifacts: StatelessArtifacts | None = None) -> None:
+    def __init__(
+        self,
+        artifacts: StatelessArtifacts | None = None,
+        *,
+        max_invalid_attempts: int = 3,
+    ) -> None:
         self._lock = threading.Lock()
         self._artifacts = artifacts
+        self._max_invalid_attempts = max(1, int(max_invalid_attempts))
         self._open = False
         self._turn = 0
         self._next_cell_index = 0
@@ -395,7 +405,10 @@ class _TurnSubmissionGate:
         self._cell_id: str | None = None
         self._accepted_tool_call_id: str | None = None
         self._submission_attempts: list[dict[str, Any]] = []
+        self._invalid_attempts = 0
+        self._invalid_attempts_exhausted = False
         self._on_accepted: Callable[[], None] | None = None
+        self._on_invalid_exhausted: Callable[[], None] | None = None
 
     @property
     def accepted_code(self) -> str | None:
@@ -415,6 +428,11 @@ class _TurnSubmissionGate:
             return self._cell_id
 
     @property
+    def accepted_tool_call_id(self) -> str | None:
+        with self._lock:
+            return self._accepted_tool_call_id
+
+    @property
     def submission_attempts(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(item) for item in self._submission_attempts]
@@ -424,12 +442,57 @@ class _TurnSubmissionGate:
         with self._lock:
             return self._open
 
+    @property
+    def invalid_attempts_exhausted(self) -> bool:
+        with self._lock:
+            return self._invalid_attempts_exhausted
+
+    def set_accepted_tool_call_id(self, tool_call_id: str) -> None:
+        """Backfill ``accepted_tool_call_id`` from a completed MCP tool item."""
+        if not tool_call_id:
+            return
+        with self._lock:
+            if self._accepted_tool_call_id is not None:
+                return
+            self._accepted_tool_call_id = tool_call_id
+            for entry in reversed(self._submission_attempts):
+                if entry.get("accepted") is True and entry.get("tool_call_id") is None:
+                    entry["tool_call_id"] = tool_call_id
+                    break
+            turn = self._turn
+            code = self._accepted_code
+            args_copy = (
+                dict(self._accepted_args) if self._accepted_args is not None else None
+            )
+            cell_id = self._cell_id
+        if (
+            self._artifacts is not None
+            and code is not None
+            and args_copy is not None
+            and turn > 0
+        ):
+            self._artifacts.save_submission(
+                turn=turn,
+                code=code,
+                arguments=args_copy,
+                cell_id=cell_id,
+                tool_call_id=tool_call_id,
+                receipt={
+                    "accepted": True,
+                    "cell_id": cell_id,
+                    "planner_turn": turn,
+                    "tool_call_id": tool_call_id,
+                    "motion_attempted": False,
+                },
+            )
+
     def open(
         self,
         turn: int,
         *,
         next_cell_index: int | None = None,
         on_accepted: Callable[[], None] | None = None,
+        on_invalid_exhausted: Callable[[], None] | None = None,
     ) -> None:
         """Open the gate for a new turn attempt."""
         with self._lock:
@@ -443,19 +506,25 @@ class _TurnSubmissionGate:
             self._cell_id = None
             self._accepted_tool_call_id = None
             self._submission_attempts = []
+            self._invalid_attempts = 0
+            self._invalid_attempts_exhausted = False
             self._on_accepted = on_accepted
+            self._on_invalid_exhausted = on_invalid_exhausted
 
     def close(self) -> bool:
         """Atomically close the gate and return whether code was already accepted."""
         with self._lock:
             self._open = False
             self._on_accepted = None
+            self._on_invalid_exhausted = None
             return self._accepted_code is not None
 
     def submit(
         self, args: dict[str, Any], *, tool_call_id: str | None = None
     ) -> dict[str, Any]:
         """Validate and accept at most one ``python(code=...)`` submission per turn."""
+        on_invalid_exhausted: Callable[[], None] | None = None
+        invalid_receipt: dict[str, Any] | None = None
         with self._lock:
             if not self._open or self._accepted_code is not None:
                 receipt: dict[str, Any] = {
@@ -479,6 +548,14 @@ class _TurnSubmissionGate:
                 code = validate_program(args)
             except (ValueError, TypeError, SyntaxError) as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
+                self._invalid_attempts += 1
+                exhausted = self._invalid_attempts >= self._max_invalid_attempts
+                if exhausted:
+                    self._open = False
+                    self._invalid_attempts_exhausted = True
+                    self._on_accepted = None
+                    on_invalid_exhausted = self._on_invalid_exhausted
+                    self._on_invalid_exhausted = None
                 self._submission_attempts.append(
                     {
                         "attempt": len(self._submission_attempts) + 1,
@@ -488,36 +565,47 @@ class _TurnSubmissionGate:
                         "tool_call_id": tool_call_id,
                     }
                 )
-                return {
+                invalid_receipt = {
                     "accepted": False,
                     "code": "invalid_submission",
                     "error": err_msg,
                 }
-
-            turn = self._turn
-            cell_id = f"cell_{self._next_cell_index:06d}"
-            args_copy = dict(args)
-            receipt = {
-                "accepted": True,
-                "cell_id": cell_id,
-                "planner_turn": turn,
-                "motion_attempted": False,
-            }
-            self._accepted_code = code
-            self._accepted_args = args_copy
-            self._cell_id = cell_id
-            self._accepted_tool_call_id = tool_call_id
-            self._open = False
-            self._submission_attempts.append(
-                {
-                    "attempt": len(self._submission_attempts) + 1,
+                if exhausted:
+                    invalid_receipt["invalid_attempts_exhausted"] = True
+            else:
+                turn = self._turn
+                cell_id = f"cell_{self._next_cell_index:06d}"
+                args_copy = dict(args)
+                receipt = {
                     "accepted": True,
                     "cell_id": cell_id,
-                    "tool_call_id": tool_call_id,
+                    "planner_turn": turn,
+                    "motion_attempted": False,
                 }
-            )
-            on_accepted = self._on_accepted
-            self._on_accepted = None
+                self._accepted_code = code
+                self._accepted_args = args_copy
+                self._cell_id = cell_id
+                self._accepted_tool_call_id = tool_call_id
+                self._open = False
+                self._submission_attempts.append(
+                    {
+                        "attempt": len(self._submission_attempts) + 1,
+                        "accepted": True,
+                        "cell_id": cell_id,
+                        "tool_call_id": tool_call_id,
+                    }
+                )
+                on_accepted = self._on_accepted
+                self._on_accepted = None
+                self._on_invalid_exhausted = None
+
+        if invalid_receipt is not None:
+            if on_invalid_exhausted is not None:
+                try:
+                    on_invalid_exhausted()
+                except Exception as exc:
+                    logger.warning("on_invalid_exhausted callback failed: %s", exc)
+            return invalid_receipt
 
         if self._artifacts is not None:
             self._artifacts.save_submission(
@@ -855,11 +943,26 @@ async def _await_bounded(
         done, _ = await asyncio.wait((task,), timeout=max(0.01, timeout_s))
     except asyncio.CancelledError:
         task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.wait((task,), timeout=min(grace_s, max(0.01, timeout_s)))
+            if task.done():
+                task.result()
         raise
     if task in done:
         return task.result() is not False
     await _cancel_and_reap(task, min(grace_s, max(0.01, timeout_s)))
     return False
+
+
+async def _shielded_cleanup(coro: Any) -> Any:
+    """Run a bounded cleanup coroutine to completion even under re-entrant cancel."""
+    task: asyncio.Task[Any] = asyncio.create_task(coro)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
 
 
 async def _safe_interrupt(
@@ -894,30 +997,63 @@ async def _close_codex(
 
 
 class _LockedMcpServer:
-    """Serialize ``start()`` and ``stop()`` so mid-start cancellation never races."""
+    """Coordinate ``start()`` and ``stop()`` without holding a lock across blocking I/O."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._starting = False
         self._started = False
-        self._cancelled_before_start = False
+        self._stopped = False
 
     def start(self) -> str:
-        with self._lock:
-            if self._cancelled_before_start:
+        with self._cond:
+            if self._stopped:
                 raise RuntimeError("Codex MCP server stopped before start")
-            self._started = True
-            return self._inner.start()
+            self._starting = True
+        try:
+            url = self._inner.start()
+        except BaseException:
+            with self._cond:
+                self._starting = False
+                self._cond.notify_all()
+            raise
+        with self._cond:
+            if not self._stopped:
+                self._starting = False
+                self._started = True
+                self._cond.notify_all()
+                return url
+        try:
+            self._inner.stop()
+        except Exception as exc:
+            logger.warning(
+                "Codex MCP server stop() after interrupted start failed: %s", exc
+            )
+        finally:
+            with self._cond:
+                self._starting = False
+                self._cond.notify_all()
+        raise RuntimeError("Codex MCP server stopped during start")
 
     def stop(self) -> Any:
-        with self._lock:
+        with self._cond:
+            self._stopped = True
+            if self._starting:
+                self._cond.wait_for(
+                    lambda: not self._starting,
+                    timeout=_STREAM_CLEANUP_GRACE_S,
+                )
+                if self._starting:
+                    return True
             if not self._started:
-                self._cancelled_before_start = True
                 return True
-            result = self._inner.stop()
-            if result is not False:
-                self._started = False
-            return result
+            self._started = False
+        result = self._inner.stop()
+        if result is False:
+            with self._cond:
+                self._started = True
+        return result
 
 
 async def _stop_mcp_server(
@@ -1049,12 +1185,14 @@ def _build_codex_stop_info(
     stop_reason: str | None,
     error: str | None,
     cleanup_complete: bool,
+    category: str | None = None,
     execution_certain: bool = True,
     process_interrupted: bool = False,
     error_preceded_cancel: bool = False,
 ) -> dict[str, Any]:
     return build_stop_info(
         reason=stop_reason or "completed",
+        category=category,
         detail=error,
         execution_certain=execution_certain,
         cleanup_complete=cleanup_complete,
@@ -1216,12 +1354,22 @@ async def _execute_ephemeral_turn(
         )
 
     accept_event = asyncio.Event()
+    invalid_exhausted_event = asyncio.Event()
 
     def _on_accepted() -> None:
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(accept_event.set)
 
-    gate.open(turn, next_cell_index=next_cell_index, on_accepted=_on_accepted)
+    def _on_invalid_exhausted() -> None:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(invalid_exhausted_event.set)
+
+    gate.open(
+        turn,
+        next_cell_index=next_cell_index,
+        on_accepted=_on_accepted,
+        on_invalid_exhausted=_on_invalid_exhausted,
+    )
 
     thread_id: str | None = None
     turn_id: str | None = None
@@ -1231,6 +1379,7 @@ async def _execute_ephemeral_turn(
     accepted_confirmed = False
     interrupt_sent = False
     interrupted_after_accept = False
+    interrupted_after_invalid_exhausted = False
     turn_finished = False
     terminal_status: str | None = None
     turn_failed_msg: str | None = None
@@ -1248,6 +1397,7 @@ async def _execute_ephemeral_turn(
 
     pending_next: asyncio.Task[Any] | None = None
     accept_wait_task: asyncio.Task[Any] | None = None
+    invalid_exhausted_wait_task: asyncio.Task[Any] | None = None
     accept_confirm_deadline: float | None = None
     pending_int_deadline: float | None = None
     post_int_deadline: float | None = None
@@ -1272,6 +1422,15 @@ async def _execute_ephemeral_turn(
         _flush_reasoning()
         await _interrupt_once()
         interrupted_after_accept = True
+        post_int_deadline = min(deadline, loop.time() + _POST_INTERRUPT_TIMEOUT_S)
+
+    async def _interrupt_invalid_exhausted() -> None:
+        nonlocal post_int_deadline, interrupted_after_invalid_exhausted
+        if interrupted_after_invalid_exhausted:
+            return
+        _flush_reasoning()
+        await _interrupt_once()
+        interrupted_after_invalid_exhausted = True
         post_int_deadline = min(deadline, loop.time() + _POST_INTERRUPT_TIMEOUT_S)
 
     def _note_accept_seen() -> None:
@@ -1338,8 +1497,19 @@ async def _execute_ephemeral_turn(
                 and (accept_event.is_set() or gate.accepted_code is not None)
             ):
                 _note_accept_seen()
+            if (
+                not interrupted_after_invalid_exhausted
+                and not accepted_confirmed
+                and not accept_seen
+                and (
+                    invalid_exhausted_event.is_set() or gate.invalid_attempts_exhausted
+                )
+            ):
+                await _interrupt_invalid_exhausted()
 
-            if interrupted_after_accept and post_int_deadline is not None:
+            if (
+                interrupted_after_accept or interrupted_after_invalid_exhausted
+            ) and post_int_deadline is not None:
                 wait_deadline = post_int_deadline
             elif accepted_confirmed and pending_int_deadline is not None:
                 wait_deadline = pending_int_deadline
@@ -1362,11 +1532,20 @@ async def _execute_ephemeral_turn(
                     stream_iter.__anext__()
                 )
                 wait_tasks: list[asyncio.Task[Any]] = [pending_next]
-                if not accepted_confirmed and not accept_seen:
+                if (
+                    not accepted_confirmed
+                    and not accept_seen
+                    and not interrupted_after_invalid_exhausted
+                ):
                     accept_wait_task = accept_wait_task or asyncio.create_task(
                         accept_event.wait()
                     )
                     wait_tasks.append(accept_wait_task)
+                    invalid_exhausted_wait_task = (
+                        invalid_exhausted_wait_task
+                        or asyncio.create_task(invalid_exhausted_event.wait())
+                    )
+                    wait_tasks.append(invalid_exhausted_wait_task)
                 done, _ = await asyncio.wait(
                     wait_tasks,
                     timeout=rem,
@@ -1378,6 +1557,19 @@ async def _execute_ephemeral_turn(
                     accept_wait_task = None
                     if not accepted_confirmed and gate.accepted_code is not None:
                         _note_accept_seen()
+                if (
+                    invalid_exhausted_wait_task is not None
+                    and invalid_exhausted_wait_task in done
+                ):
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        invalid_exhausted_wait_task.result()
+                    invalid_exhausted_wait_task = None
+                    if (
+                        not accepted_confirmed
+                        and not accept_seen
+                        and gate.invalid_attempts_exhausted
+                    ):
+                        await _interrupt_invalid_exhausted()
                 if pending_next not in done:
                     if done:
                         continue
@@ -1418,6 +1610,14 @@ async def _execute_ephemeral_turn(
                         _POST_INTERRUPT_TIMEOUT_S,
                     )
                     break
+                if interrupted_after_invalid_exhausted:
+                    needs_reset = True
+                    cleanup_incomplete = True
+                    logger.warning(
+                        "Codex invalid-attempts interrupt timed out after %.1fs",
+                        _POST_INTERRUPT_TIMEOUT_S,
+                    )
+                    break
                 wall_timed_out = True
                 needs_reset = True
                 await _interrupt_once()
@@ -1448,14 +1648,18 @@ async def _execute_ephemeral_turn(
                 if accepted_confirmed and not interrupted_after_accept:
                     await _interrupt_post_accept()
             elif method == "item/completed":
+                completed_item = get_field(payload, "item")
                 if (
                     not accepted_confirmed
                     and gate.accepted_code is not None
                     and _is_completed_rpent_python_call(
-                        get_field(payload, "item"),
+                        completed_item,
                         expected_args=gate.accepted_args,
                     )
                 ):
+                    item_id = get_field(unwrap(completed_item), "id")
+                    if gate.accepted_tool_call_id is None and item_id not in (None, ""):
+                        gate.set_accepted_tool_call_id(str(item_id))
                     await _confirm_accepted()
             elif method in {"error", "fatal"}:
                 will_retry = bool(get_field(payload, "will_retry", False))
@@ -1560,6 +1764,8 @@ async def _execute_ephemeral_turn(
         _flush_reasoning()
         if accept_wait_task is not None:
             await _cancel_and_reap(accept_wait_task, _STREAM_CLEANUP_GRACE_S)
+        if invalid_exhausted_wait_task is not None:
+            await _cancel_and_reap(invalid_exhausted_wait_task, _STREAM_CLEANUP_GRACE_S)
         if pending_next is not None and not await _cancel_and_reap(
             pending_next, _STREAM_CLEANUP_GRACE_S
         ):
@@ -1632,6 +1838,13 @@ async def _execute_ephemeral_turn(
         )
 
     if not turn_finished:
+        if interrupted_after_invalid_exhausted or gate.invalid_attempts_exhausted:
+            return _TurnOutcome(
+                needs_reset=needs_reset,
+                cleanup_incomplete=cleanup_incomplete,
+                thread_id=thread_id,
+                turn_id=turn_id,
+            )
         if has_accepted:
             raise _CodexTurnError(
                 "Codex turn stream ended without turn/completed after cell acceptance "
@@ -1731,6 +1944,7 @@ async def run_stateless_codex(
             "Stateless Codex planner requires StatelessCodePolicyTools or a raw "
             "robot Toolkit, not CodePolicyTools"
         )
+    _reject_host_mcp_servers(cwd if cwd is not None else tempfile.gettempdir())
     owns_policy_tools = not isinstance(toolkit, StatelessCodePolicyTools)
     policy_tools: StatelessCodePolicyTools = (
         toolkit
@@ -1748,13 +1962,8 @@ async def run_stateless_codex(
         output_path,
         directory=output_dir_path if output_path is None else None,
     )
-    adapt_prompt_fn = getattr(
-        _stateless_code_prompt, "adapt_stateless_system_prompt", None
-    )
-    effective_system_prompt = (
-        adapt_prompt_fn(system_prompt, transport="codex")
-        if callable(adapt_prompt_fn)
-        else system_prompt
+    effective_system_prompt = adapt_stateless_system_prompt(
+        system_prompt, transport="codex"
     )
     stateless_artifacts = StatelessArtifacts(output_dir_path)
     stateless_artifacts.save_system_prompt(effective_system_prompt)
@@ -1763,13 +1972,12 @@ async def run_stateless_codex(
     submission_toolkit = _SubmissionMcpToolkit(gate)
     recorder = _StatelessRecorder(dashboard_events=dashboard_events)
     history = HistoryStore()
-    collector_kwargs: dict[str, Any] = {
-        "no_images": no_images,
-        "policy_tools": policy_tools,
-    }
-    if "include_pixel_source" in inspect.signature(ObservationCollector).parameters:
-        collector_kwargs["include_pixel_source"] = True
-    collector = ObservationCollector(toolkit, **collector_kwargs)
+    collector = ObservationCollector(
+        toolkit,
+        no_images=no_images,
+        policy_tools=policy_tools,
+        include_pixel_source=True,
+    )
 
     if retry_budget is not None:
         budget = retry_budget
@@ -1895,7 +2103,9 @@ async def run_stateless_codex(
     else:
         effective_cwd = cwd
         effective_thread_options = dict(thread_options)
+        effective_thread_options.setdefault("cwd", effective_cwd)
         effective_turn_options = dict(turn_options)
+        effective_turn_options.setdefault("cwd", effective_cwd)
 
     model = effective_thread_options.get("model") or effective_turn_options.get("model")
 
@@ -1908,6 +2118,7 @@ async def run_stateless_codex(
     extra_instruction: str | None = None
     error: str | None = None
     stop_reason: str | None = None
+    stop_category: str | None = None
     finish_result: dict[str, Any] | None = None
     execution_uncertain = False
     cleanup_incomplete = False
@@ -1978,331 +2189,286 @@ async def run_stateless_codex(
     turn_started = time.monotonic()
     current_prompt_text: str | None = None
 
+    def _save_turn(
+        turn_num: int,
+        *,
+        stop_reason: str,
+        request_text: str | None = None,
+        thread_id: str | None = None,
+        turn_id: str | None = None,
+        submission_attempts: list[dict[str, Any]] | None = None,
+        usage: dict[str, int] | None = None,
+        elapsed_s: float | None = None,
+        error: str | None = None,
+        include_error: bool = False,
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        nonlocal turn_saved
+        payload: dict[str, Any] = {
+            "turn": turn_num,
+            "request_text": request_text,
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "submission_attempts": (
+                list(submission_attempts) if submission_attempts is not None else []
+            ),
+            "usage": (
+                dict(usage)
+                if usage is not None
+                else {
+                    "input_tokens": 0,
+                    "cached_input_tokens": 0,
+                    "output_tokens": 0,
+                    "reasoning_output_tokens": 0,
+                }
+            ),
+            "elapsed_s": (
+                elapsed_s
+                if elapsed_s is not None
+                else round(time.monotonic() - turn_started, 4)
+            ),
+            "stop_reason": stop_reason,
+        }
+        if error is not None or include_error:
+            payload["error"] = error
+        if extra:
+            payload.update(extra)
+        stateless_artifacts.save_turn(turn_num, payload)
+        turn_saved = True
+
+    policy_cancel_ok = True
+    capture_stats: dict[str, Any] | None = None
     policy_tools.set_cell_callback(history.append_cell)
     try:
+        startup_wall_exhausted = False
         if not budget.is_stopped():
-            await _ensure_runtime()
+            startup_timeout_s, startup_wall_detail = budget.compute_attempt_timeout_s(
+                turn=1, attempt_index=1
+            )
+            if startup_wall_detail is not None:
+                stop_reason = "wall_budget_exhausted"
+                error = startup_wall_detail
+                _save_turn(
+                    1,
+                    stop_reason=stop_reason,
+                    elapsed_s=0.0,
+                    error=error,
+                    include_error=True,
+                )
+                startup_wall_exhausted = True
+            else:
+                await _run_cancellable(
+                    asyncio.wait_for(_ensure_runtime(), timeout=startup_timeout_s)
+                    if startup_timeout_s is not None
+                    else _ensure_runtime()
+                )
         with (
             artifacts.output_path.open("w") as output_file,
             artifacts.raw_stream_path.open("w") as raw_file,
         ):
-            while cells_executed < max_turns:
-                if budget.is_stopped() or (
-                    dashboard_interaction is not None
-                    and (
-                        getattr(
-                            dashboard_interaction,
-                            "task_replacement_requested",
-                            False,
-                        )
-                        is True
-                        or getattr(
-                            dashboard_interaction,
-                            "task_finalization_cancelled",
-                            False,
-                        )
-                        is True
-                    )
-                ):
-                    stop_reason = "cancelled"
-                    error = None
-                    break
-
-                _, pre_wall_detail = budget.compute_attempt_timeout_s(
-                    turn=turn + 1, attempt_index=1
-                )
-                if pre_wall_detail is not None:
-                    stop_reason = "wall_budget_exhausted"
-                    error = pre_wall_detail
-                    stateless_artifacts.save_turn(
-                        turn + 1,
-                        {
-                            "turn": turn + 1,
-                            "request_text": None,
-                            "thread_id": None,
-                            "turn_id": None,
-                            "submission_attempts": [],
-                            "usage": {
-                                "input_tokens": 0,
-                                "cached_input_tokens": 0,
-                                "output_tokens": 0,
-                                "reasoning_output_tokens": 0,
-                            },
-                            "elapsed_s": 0.0,
-                            "stop_reason": stop_reason,
-                            "error": error,
-                        },
-                    )
-                    break
-
-                turn += 1
-                turn_started = time.monotonic()
-                turn_saved = False
-                current_prompt_text = None
-                recorder.begin_turn()
-                snapshot = await _run_cancellable(
-                    asyncio.to_thread(collector.collect),
-                    on_cancel=_cancel_active_policy_tools,
-                )
-                if getattr(snapshot, "execution_uncertain", False) is True:
-                    execution_uncertain = True
-                if getattr(snapshot, "cancelled", False) is True:
-                    process_interrupted = True
-                    stop_reason = "cancelled"
-                    error = None
-                    stateless_artifacts.save_turn(
-                        turn,
-                        {
-                            "turn": turn,
-                            "request_text": None,
-                            "thread_id": None,
-                            "turn_id": None,
-                            "submission_attempts": [],
-                            "usage": {
-                                "input_tokens": 0,
-                                "cached_input_tokens": 0,
-                                "output_tokens": 0,
-                                "reasoning_output_tokens": 0,
-                            },
-                            "elapsed_s": round(time.monotonic() - turn_started, 4),
-                            "stop_reason": stop_reason,
-                        },
-                    )
-                    turn_saved = True
-                    break
-                native_finish = getattr(snapshot, "native_finish", None)
-                if native_finish is not None:
-                    raw_native_stop = getattr(snapshot, "native_stop_reason", None)
-                    stop_reason = (
-                        raw_native_stop
-                        if isinstance(raw_native_stop, str) and raw_native_stop
-                        else "native_task_success"
-                    )
-                    if stop_reason == "execution_state_unknown":
-                        error_preceded_cancel = True
-                        finish_result = None
-                        error = _execution_state_unknown_detail(native_finish)
-                    else:
-                        finish_result = native_finish
-                    native_turn_payload: dict[str, Any] = {
-                        "turn": turn,
-                        "request_text": None,
-                        "thread_id": None,
-                        "turn_id": None,
-                        "submission_attempts": [],
-                        "usage": {
-                            "input_tokens": 0,
-                            "cached_input_tokens": 0,
-                            "output_tokens": 0,
-                            "reasoning_output_tokens": 0,
-                        },
-                        "elapsed_s": round(time.monotonic() - turn_started, 4),
-                        "stop_reason": stop_reason,
-                        "finish_result": finish_result,
-                    }
-                    if error is not None:
-                        native_turn_payload["error"] = error
-                    stateless_artifacts.save_turn(turn, native_turn_payload)
-                    turn_saved = True
-                    break
-                if getattr(snapshot, "is_error", False) is True:
-                    error_preceded_cancel = True
-                    stop_reason = "host_error"
-                    error = getattr(snapshot, "error", None)
-                    stateless_artifacts.save_turn(
-                        turn,
-                        {
-                            "turn": turn,
-                            "request_text": None,
-                            "thread_id": None,
-                            "turn_id": None,
-                            "submission_attempts": [],
-                            "usage": {
-                                "input_tokens": 0,
-                                "cached_input_tokens": 0,
-                                "output_tokens": 0,
-                                "reasoning_output_tokens": 0,
-                            },
-                            "elapsed_s": round(time.monotonic() - turn_started, 4),
-                            "stop_reason": stop_reason,
-                            "error": error,
-                        },
-                    )
-                    turn_saved = True
-                    break
-                prompt_text: str | None = None
-                try:
-                    prompt_text = render_history_first_prompt(
-                        task_prompt=user_message,
-                        history=history,
-                        observation=snapshot,
-                        turn=turn,
-                        max_turns=max_turns,
-                        namespace_epoch=policy_tools.namespace_epoch,
-                        execution_limits={
-                            **policy_tools.execution_limits,
-                            "max_cells": max_turns,
-                        },
-                        context_window=context_window or DEFAULT_MAX_INPUT_TOKENS,
-                        system_prompt=effective_system_prompt,
-                        extra_instruction=extra_instruction,
-                        fail_closed=fail_closed,
-                    )
-                except ContextBudgetExceededError as exc:
-                    stop_reason = "token_window_exceeded"
-                    error = str(exc)
-                    stateless_artifacts.save_turn(
-                        turn,
-                        {
-                            "turn": turn,
-                            "request_text": None,
-                            "thread_id": None,
-                            "turn_id": None,
-                            "submission_attempts": [],
-                            "usage": {
-                                "input_tokens": 0,
-                                "cached_input_tokens": 0,
-                                "output_tokens": 0,
-                                "reasoning_output_tokens": 0,
-                            },
-                            "elapsed_s": round(time.monotonic() - turn_started, 4),
-                            "stop_reason": stop_reason,
-                            "error": error,
-                        },
-                    )
-                    break
-
-                turn_inputs: list[Any] = [openai_codex.TextInput(text=prompt_text)]
-                current_prompt_text = prompt_text
-                if snapshot.images and not no_images:
-                    stateless_artifacts.save_input_images(turn, snapshot.images)
-                    for img in snapshot.images:
-                        if img.label:
-                            turn_inputs.append(openai_codex.TextInput(text=img.label))
-                        b64 = base64.b64encode(_image_bytes(img)).decode("ascii")
-                        turn_inputs.append(
-                            openai_codex.ImageInput(
-                                url=f"data:{img.media_type};base64,{b64}"
+            if not startup_wall_exhausted:
+                while cells_executed < max_turns:
+                    if budget.is_stopped() or (
+                        dashboard_interaction is not None
+                        and (
+                            getattr(
+                                dashboard_interaction,
+                                "task_replacement_requested",
+                                False,
                             )
+                            is True
+                            or getattr(
+                                dashboard_interaction,
+                                "task_finalization_cancelled",
+                                False,
+                            )
+                            is True
                         )
+                    ):
+                        stop_reason = "cancelled"
+                        error = None
+                        break
 
-                async def _run_attempt(
-                    attempt_timeout_s: float | None,
-                ) -> _TurnOutcome:
-                    recorder.begin_attempt()
-                    active_codex = await _ensure_runtime()
-                    return await _execute_ephemeral_turn(
-                        codex=active_codex,
-                        turn=turn,
-                        next_cell_index=len(history.records) + 1,
-                        gate=gate,
-                        system_prompt=effective_system_prompt,
-                        turn_inputs=turn_inputs,
-                        thread_options=effective_thread_options,
-                        turn_options=effective_turn_options,
-                        recorder=recorder,
-                        attempt_timeout_s=attempt_timeout_s,
-                        output_file=output_file,
-                        raw_file=raw_file,
+                    _, pre_wall_detail = budget.compute_attempt_timeout_s(
+                        turn=turn + 1, attempt_index=1
                     )
+                    if pre_wall_detail is not None:
+                        stop_reason = "wall_budget_exhausted"
+                        error = pre_wall_detail
+                        _save_turn(
+                            turn + 1,
+                            stop_reason=stop_reason,
+                            elapsed_s=0.0,
+                            error=error,
+                            include_error=True,
+                        )
+                        break
 
-                async def _on_retry(
-                    exc: Exception, attempt: int, backoff_s: float
-                ) -> None:
-                    del exc, attempt, backoff_s
-                    await _reset_runtime()
-
-                outcome: _TurnOutcome | None = None
-                try:
-                    outcome = await _run_cancellable(
-                        run_with_transient_retries(
-                            _run_attempt,
-                            budget=budget,
-                            stats=retry_stats,
+                    turn += 1
+                    turn_started = time.monotonic()
+                    turn_saved = False
+                    current_prompt_text = None
+                    recorder.begin_turn()
+                    snapshot = await _run_cancellable(
+                        asyncio.to_thread(collector.collect),
+                        on_cancel=_cancel_active_policy_tools,
+                    )
+                    if getattr(snapshot, "execution_uncertain", False) is True:
+                        execution_uncertain = True
+                    if getattr(snapshot, "cancelled", False) is True:
+                        process_interrupted = True
+                        stop_reason = "cancelled"
+                        error = None
+                        _save_turn(turn, stop_reason=stop_reason)
+                        break
+                    native_finish = getattr(snapshot, "native_finish", None)
+                    if native_finish is not None:
+                        raw_native_stop = getattr(snapshot, "native_stop_reason", None)
+                        stop_reason = (
+                            raw_native_stop
+                            if isinstance(raw_native_stop, str) and raw_native_stop
+                            else "native_task_success"
+                        )
+                        if stop_reason == "execution_state_unknown":
+                            error_preceded_cancel = True
+                            finish_result = None
+                            error = _execution_state_unknown_detail(native_finish)
+                        else:
+                            finish_result = native_finish
+                        _save_turn(
+                            turn,
+                            stop_reason=stop_reason,
+                            error=error,
+                            extra={"finish_result": finish_result},
+                        )
+                        break
+                    if getattr(snapshot, "is_error", False) is True:
+                        error_preceded_cancel = True
+                        stop_reason = "host_error"
+                        error = getattr(snapshot, "error", None)
+                        _save_turn(
+                            turn,
+                            stop_reason=stop_reason,
+                            error=error,
+                            include_error=True,
+                        )
+                        break
+                    prompt_text: str | None = None
+                    try:
+                        prompt_text = render_history_first_prompt(
+                            task_prompt=user_message,
+                            history=history,
+                            observation=snapshot,
                             turn=turn,
-                            can_retry=lambda: gate.accepted_code is None,
-                            is_retryable=_is_codex_retryable,
-                            is_capacity_error=_is_codex_capacity,
-                            on_retry=_on_retry,
-                            enforce_outer_timeout=False,
-                            has_executed_cells=lambda: len(history.records) > 0,
+                            max_turns=max_turns,
+                            namespace_epoch=policy_tools.namespace_epoch,
+                            execution_limits={
+                                **policy_tools.execution_limits,
+                                "max_cells": max_turns,
+                            },
+                            context_window=context_window or DEFAULT_MAX_INPUT_TOKENS,
+                            system_prompt=effective_system_prompt,
+                            extra_instruction=extra_instruction,
+                            fail_closed=fail_closed,
                         )
-                    )
-                except WallBudgetExhaustedError as exc:
-                    stop_reason = exc.stop_reason
-                    if exc.retry_blocked:
-                        error_preceded_cancel = True
-                        cause = exc.__cause__
-                        if cause is not None:
-                            cause_text = (
-                                str(cause)
-                                if isinstance(cause, _CodexTurnError)
-                                else f"{type(cause).__name__}: {cause}"
+                    except ContextBudgetExceededError as exc:
+                        stop_reason = "token_window_exceeded"
+                        error = str(exc)
+                        _save_turn(
+                            turn,
+                            stop_reason=stop_reason,
+                            error=error,
+                            include_error=True,
+                        )
+                        break
+
+                    turn_inputs: list[Any] = [openai_codex.TextInput(text=prompt_text)]
+                    current_prompt_text = prompt_text
+                    if snapshot.images and not no_images:
+                        stateless_artifacts.save_input_images(turn, snapshot.images)
+                        for img in snapshot.images:
+                            if img.label:
+                                turn_inputs.append(
+                                    openai_codex.TextInput(text=img.label)
+                                )
+                            b64 = base64.b64encode(_image_bytes(img)).decode("ascii")
+                            turn_inputs.append(
+                                openai_codex.ImageInput(
+                                    url=f"data:{img.media_type};base64,{b64}"
+                                )
                             )
-                            error = f"{exc.detail} (last error: {cause_text})"
+
+                    async def _run_attempt(
+                        attempt_timeout_s: float | None,
+                    ) -> _TurnOutcome:
+                        recorder.begin_attempt()
+                        active_codex = await _ensure_runtime()
+                        return await _execute_ephemeral_turn(
+                            codex=active_codex,
+                            turn=turn,
+                            next_cell_index=len(history.records) + 1,
+                            gate=gate,
+                            system_prompt=effective_system_prompt,
+                            turn_inputs=turn_inputs,
+                            thread_options=effective_thread_options,
+                            turn_options=effective_turn_options,
+                            recorder=recorder,
+                            attempt_timeout_s=attempt_timeout_s,
+                            output_file=output_file,
+                            raw_file=raw_file,
+                        )
+
+                    async def _on_retry(
+                        exc: Exception, attempt: int, backoff_s: float
+                    ) -> None:
+                        del exc, attempt, backoff_s
+                        await _reset_runtime()
+
+                    outcome: _TurnOutcome | None = None
+                    try:
+                        outcome = await _run_cancellable(
+                            run_with_transient_retries(
+                                _run_attempt,
+                                budget=budget,
+                                stats=retry_stats,
+                                turn=turn,
+                                can_retry=lambda: gate.accepted_code is None,
+                                is_retryable=_is_codex_retryable,
+                                is_capacity_error=_is_codex_capacity,
+                                on_retry=_on_retry,
+                                enforce_outer_timeout=False,
+                                has_executed_cells=lambda: len(history.records) > 0,
+                            )
+                        )
+                    except WallBudgetExhaustedError as exc:
+                        stop_reason = exc.stop_reason
+                        if exc.retry_blocked:
+                            error_preceded_cancel = True
+                            cause = exc.__cause__
+                            if cause is not None:
+                                cause_text = (
+                                    str(cause)
+                                    if isinstance(cause, _CodexTurnError)
+                                    else f"{type(cause).__name__}: {cause}"
+                                )
+                                error = f"{exc.detail} (last error: {cause_text})"
+                            else:
+                                error = exc.detail
                         else:
                             error = exc.detail
-                    else:
-                        error = exc.detail
-                    stateless_artifacts.save_turn(
-                        turn,
-                        {
-                            "turn": turn,
-                            "request_text": prompt_text,
-                            "thread_id": None,
-                            "turn_id": None,
-                            "submission_attempts": gate.submission_attempts,
-                            "usage": recorder.turn_usage_dict,
-                            "elapsed_s": round(time.monotonic() - turn_started, 4),
-                            "stop_reason": stop_reason,
-                            "error": error,
-                        },
-                    )
-                    turn_saved = True
-                    break
-                except Exception as exc:
-                    if isinstance(exc, _CodexTurnError) and exc.cleanup_incomplete:
-                        cleanup_incomplete = True
-                    error_preceded_cancel = True
-                    stop_reason = "planner_error"
-                    error = (
-                        str(exc)
-                        if isinstance(exc, _CodexTurnError)
-                        else f"{type(exc).__name__}: {exc}"
-                    )
-                    stateless_artifacts.save_turn(
-                        turn,
-                        {
-                            "turn": turn,
-                            "request_text": prompt_text,
-                            "thread_id": (
-                                exc.thread_id
-                                if isinstance(exc, _CodexTurnError)
-                                else None
-                            ),
-                            "turn_id": (
-                                exc.turn_id
-                                if isinstance(exc, _CodexTurnError)
-                                else None
-                            ),
-                            "submission_attempts": gate.submission_attempts,
-                            "usage": recorder.turn_usage_dict,
-                            "elapsed_s": round(time.monotonic() - turn_started, 4),
-                            "stop_reason": stop_reason,
-                            "error": error,
-                        },
-                    )
-                    turn_saved = True
-                    break
-
-                assert outcome is not None
-                if outcome.cleanup_incomplete:
-                    cleanup_incomplete = True
-                if outcome.needs_reset:
-                    try:
-                        await _reset_runtime()
+                        _save_turn(
+                            turn,
+                            request_text=prompt_text,
+                            submission_attempts=gate.submission_attempts,
+                            usage=recorder.turn_usage_dict,
+                            stop_reason=stop_reason,
+                            error=error,
+                            include_error=True,
+                        )
+                        break
                     except Exception as exc:
-                        cleanup_incomplete = True
+                        if isinstance(exc, _CodexTurnError) and exc.cleanup_incomplete:
+                            cleanup_incomplete = True
                         error_preceded_cancel = True
                         stop_reason = "planner_error"
                         error = (
@@ -2310,184 +2476,249 @@ async def run_stateless_codex(
                             if isinstance(exc, _CodexTurnError)
                             else f"{type(exc).__name__}: {exc}"
                         )
+                        _save_turn(
+                            turn,
+                            request_text=prompt_text,
+                            thread_id=(
+                                exc.thread_id
+                                if isinstance(exc, _CodexTurnError)
+                                else None
+                            ),
+                            turn_id=(
+                                exc.turn_id
+                                if isinstance(exc, _CodexTurnError)
+                                else None
+                            ),
+                            submission_attempts=gate.submission_attempts,
+                            usage=recorder.turn_usage_dict,
+                            stop_reason=stop_reason,
+                            error=error,
+                            include_error=True,
+                        )
                         break
 
-                accepted_code = gate.accepted_code
-                if accepted_code is not None:
-                    cell_worker_done = threading.Event()
-
-                    def _run_cell() -> ToolResult:
+                    assert outcome is not None
+                    if outcome.cleanup_incomplete:
+                        cleanup_incomplete = True
+                    if outcome.needs_reset:
                         try:
-                            return policy_tools.execute_tool(
-                                "python",
-                                {"code": accepted_code},
-                            )
-                        finally:
-                            cell_worker_done.set()
-
-                    async def _cancel_cell_execution() -> None:
-                        nonlocal cleanup_incomplete, cell_worker_unreaped
-                        nonlocal execution_uncertain
-                        cancel_ok = await _cancel_policy_tools(policy_tools)
-                        if not cancel_ok:
+                            await _reset_runtime()
+                        except Exception as exc:
                             cleanup_incomplete = True
-                        if not cell_worker_done.is_set():
-                            await asyncio.to_thread(
-                                cell_worker_done.wait, _CLEANUP_TIMEOUT_S
+                            error_preceded_cancel = True
+                            stop_reason = "planner_error"
+                            error = (
+                                str(exc)
+                                if isinstance(exc, _CodexTurnError)
+                                else f"{type(exc).__name__}: {exc}"
                             )
-                        if not cell_worker_done.is_set() or not cancel_ok:
-                            cleanup_incomplete = True
-                            cell_worker_unreaped = True
-                            execution_uncertain = True
+                            _save_turn(
+                                turn,
+                                request_text=prompt_text,
+                                thread_id=outcome.thread_id,
+                                turn_id=outcome.turn_id,
+                                submission_attempts=gate.submission_attempts,
+                                usage=recorder.turn_usage_dict,
+                                stop_reason=stop_reason,
+                                error=error,
+                                include_error=True,
+                            )
+                            break
 
-                    policy_tools.begin_turn(turn)
-                    try:
+                    accepted_code = gate.accepted_code
+                    if accepted_code is not None:
+                        cell_worker_done = threading.Event()
+
+                        def _run_cell() -> ToolResult:
+                            try:
+                                return policy_tools.execute_tool(
+                                    "python",
+                                    {"code": accepted_code},
+                                )
+                            finally:
+                                cell_worker_done.set()
+
+                        async def _cancel_cell_execution() -> None:
+                            nonlocal cleanup_incomplete, cell_worker_unreaped
+                            nonlocal execution_uncertain
+                            cancel_ok = await _cancel_policy_tools(policy_tools)
+                            if not cancel_ok:
+                                cleanup_incomplete = True
+                            if not cell_worker_done.is_set():
+                                await asyncio.to_thread(
+                                    cell_worker_done.wait, _CLEANUP_TIMEOUT_S
+                                )
+                            if not cell_worker_done.is_set() or not cancel_ok:
+                                cleanup_incomplete = True
+                                cell_worker_unreaped = True
+                                execution_uncertain = True
+
+                        policy_tools.begin_turn(turn)
                         cell_result = await _run_cancellable(
                             asyncio.to_thread(_run_cell),
                             on_cancel=_cancel_cell_execution,
                         )
-                    finally:
-                        if not cell_worker_unreaped:
-                            end_turn_fn = getattr(policy_tools, "end_turn", None)
-                            if callable(end_turn_fn):
-                                end_turn_fn()
-                    cells_executed += policy_tools.cells_in_turn
-                    if getattr(cell_result, "execution_uncertain", False) is True:
-                        execution_uncertain = True
-                    cell_data = (
-                        cell_result.data
-                        if isinstance(getattr(cell_result, "data", None), Mapping)
-                        else {}
-                    )
-                    cell_code = cell_data.get("code")
-                    cell_is_cancelled = cell_code == "tool_cancelled" or (
-                        cell_data.get("interrupted") is True
-                        and (
-                            cell_code in {"tool_cancelled", "cancelled"}
-                            or budget.is_stopped()
+                        cells_executed += policy_tools.cells_in_turn
+                        if getattr(cell_result, "execution_uncertain", False) is True:
+                            execution_uncertain = True
+                        cell_data = (
+                            cell_result.data
+                            if isinstance(getattr(cell_result, "data", None), Mapping)
+                            else {}
                         )
-                    )
-                    cell_is_error = bool(getattr(cell_result, "is_error", False))
-                    cell_error_msg: str | None = None
-                    if cell_is_error:
-                        raw_err = getattr(cell_result, "error", None)
-                        if raw_err is None:
-                            raw_err = cell_data.get("error")
-                        cell_error_msg = str(raw_err or "python tool execution failed")
-
-                    last_record = policy_tools.last_cell_record
-                    cell_summary = (
-                        {
-                            "cell_id": last_record.cell_id,
-                            "stop_reason": last_record.stop_reason,
-                            "calls_count": len(last_record.calls),
-                            "elapsed_s": round(float(last_record.elapsed_s), 4),
-                            "error": last_record.error,
-                            "finished": last_record.finished,
-                        }
-                        if last_record is not None
-                        else None
-                    )
-                    finish_stop_reason: str | None = None
-                    if policy_tools.finish_result is not None:
-                        raw_finish_stop = policy_tools.finish_result.get("stop_reason")
-                        finish_stop_reason = (
-                            raw_finish_stop
-                            if isinstance(raw_finish_stop, str) and raw_finish_stop
-                            else "finish"
+                        cell_code = cell_data.get("code")
+                        cell_stop_source = cell_data.get("stop_source") or getattr(
+                            policy_tools.last_cell_record, "stop_source", None
                         )
+                        cell_is_cancelled = cell_code == "tool_cancelled" or (
+                            cell_data.get("interrupted") is True
+                            and (
+                                cell_stop_source == "external"
+                                or cell_code in {"tool_cancelled", "cancelled"}
+                                or budget.is_stopped()
+                            )
+                        )
+                        cell_is_error = bool(getattr(cell_result, "is_error", False))
+                        cell_error_msg: str | None = None
+                        if cell_is_error:
+                            raw_err = getattr(cell_result, "error", None)
+                            if raw_err is None:
+                                raw_err = cell_data.get("error")
+                            cell_error_msg = str(
+                                raw_err or "python tool execution failed"
+                            )
 
-                    if cell_is_cancelled:
-                        turn_stop_reason = "cancelled"
-                    elif cell_is_error:
-                        turn_stop_reason = "host_error"
-                    elif finish_stop_reason is not None:
-                        turn_stop_reason = finish_stop_reason
-                    else:
-                        turn_stop_reason = "cell_executed"
-
-                    turn_payload: dict[str, Any] = {
-                        "turn": turn,
-                        "request_text": prompt_text,
-                        "thread_id": outcome.thread_id,
-                        "turn_id": outcome.turn_id,
-                        "cell_id": gate.cell_id,
-                        "submission_attempts": gate.submission_attempts,
-                        "usage": recorder.turn_usage_dict,
-                        "elapsed_s": round(time.monotonic() - turn_started, 4),
-                        "stop_reason": turn_stop_reason,
-                        "cell": cell_summary,
-                    }
-                    unknown_state_detail = (
-                        _execution_state_unknown_detail(policy_tools.finish_result)
-                        if finish_stop_reason == "execution_state_unknown"
-                        else None
-                    )
-                    if cell_error_msg is not None:
-                        turn_payload["error"] = cell_error_msg
-                    elif unknown_state_detail is not None:
-                        turn_payload["error"] = unknown_state_detail
-                    stateless_artifacts.save_turn(turn, turn_payload)
-                    turn_saved = True
-
-                    if cell_is_cancelled:
-                        process_interrupted = True
-                        stop_reason = "cancelled"
-                        error = None
-                        break
-                    if cell_is_error:
-                        error_preceded_cancel = True
-                        stop_reason = "host_error"
-                        error = cell_error_msg
-                        break
-                    if finish_stop_reason is not None:
-                        if finish_stop_reason == "execution_state_unknown":
-                            error_preceded_cancel = True
-                            error = unknown_state_detail
-                        stop_reason = finish_stop_reason
-                        break
-                    no_code_retries = 0
-                    extra_instruction = None
-                else:
-                    note = recorder.turn_assistant_text or "(no python cell executed)"
-                    history.append_note(turn, note)
-                    no_code_retries += 1
-                    if no_code_retries > max_no_code_retries:
-                        stop_reason = "model_output"
-                        error = None
-                        stateless_artifacts.save_turn(
-                            turn,
+                        last_record = policy_tools.last_cell_record
+                        cell_summary = (
                             {
-                                "turn": turn,
-                                "request_text": prompt_text,
-                                "thread_id": outcome.thread_id,
-                                "turn_id": outcome.turn_id,
-                                "submission_attempts": gate.submission_attempts,
-                                "usage": recorder.turn_usage_dict,
-                                "elapsed_s": round(time.monotonic() - turn_started, 4),
-                                "stop_reason": stop_reason,
-                                "error": None,
-                            },
+                                "cell_id": last_record.cell_id,
+                                "stop_reason": last_record.stop_reason,
+                                "calls_count": len(last_record.calls),
+                                "elapsed_s": round(float(last_record.elapsed_s), 4),
+                                "error": last_record.error,
+                                "finished": last_record.finished,
+                            }
+                            if last_record is not None
+                            else None
                         )
-                        turn_saved = True
-                        break
-                    extra_instruction = _NO_CODE_EXTRA_INSTRUCTION
-                    stateless_artifacts.save_turn(
-                        turn,
-                        {
-                            "turn": turn,
-                            "request_text": prompt_text,
-                            "thread_id": outcome.thread_id,
-                            "turn_id": outcome.turn_id,
-                            "submission_attempts": gate.submission_attempts,
-                            "usage": recorder.turn_usage_dict,
-                            "elapsed_s": round(time.monotonic() - turn_started, 4),
-                            "stop_reason": "no_code",
-                        },
-                    )
-                    turn_saved = True
-            else:
-                stop_reason = "tool_limit"
+                        finish_stop_reason: str | None = None
+                        if policy_tools.finish_result is not None:
+                            raw_finish_stop = policy_tools.finish_result.get(
+                                "stop_reason"
+                            )
+                            finish_stop_reason = (
+                                raw_finish_stop
+                                if isinstance(raw_finish_stop, str) and raw_finish_stop
+                                else "finish"
+                            )
+
+                        if cell_is_cancelled:
+                            turn_stop_reason = "cancelled"
+                        elif cell_is_error:
+                            turn_stop_reason = "host_error"
+                        elif finish_stop_reason is not None:
+                            turn_stop_reason = finish_stop_reason
+                        else:
+                            turn_stop_reason = "cell_executed"
+
+                        unknown_state_detail = (
+                            _execution_state_unknown_detail(policy_tools.finish_result)
+                            if finish_stop_reason == "execution_state_unknown"
+                            else None
+                        )
+                        turn_extra: dict[str, Any] = {
+                            "cell_id": gate.cell_id,
+                            "cell": cell_summary,
+                        }
+                        if gate.accepted_tool_call_id is not None:
+                            turn_extra["tool_call_id"] = gate.accepted_tool_call_id
+                        _save_turn(
+                            turn,
+                            request_text=prompt_text,
+                            thread_id=outcome.thread_id,
+                            turn_id=outcome.turn_id,
+                            submission_attempts=gate.submission_attempts,
+                            usage=recorder.turn_usage_dict,
+                            stop_reason=turn_stop_reason,
+                            error=(
+                                cell_error_msg
+                                if cell_error_msg is not None
+                                else unknown_state_detail
+                            ),
+                            extra=turn_extra,
+                        )
+
+                        if cell_is_cancelled:
+                            process_interrupted = True
+                            stop_reason = "cancelled"
+                            error = None
+                            break
+                        if cell_is_error:
+                            error_preceded_cancel = True
+                            stop_reason = "host_error"
+                            error = cell_error_msg
+                            break
+                        if finish_stop_reason is not None:
+                            if finish_stop_reason == "execution_state_unknown":
+                                error_preceded_cancel = True
+                                error = unknown_state_detail
+                            stop_reason = finish_stop_reason
+                            break
+                        no_code_retries = 0
+                        extra_instruction = None
+                    else:
+                        if gate.invalid_attempts_exhausted:
+                            error_preceded_cancel = True
+                            stop_reason = "model_returned_without_code"
+                            stop_category = "error"
+                            error = (
+                                f"Model exhausted {len(gate.submission_attempts)} invalid "
+                                "python submission attempts without producing valid code"
+                            )
+                            _save_turn(
+                                turn,
+                                request_text=prompt_text,
+                                thread_id=outcome.thread_id,
+                                turn_id=outcome.turn_id,
+                                submission_attempts=gate.submission_attempts,
+                                usage=recorder.turn_usage_dict,
+                                stop_reason=stop_reason,
+                                error=error,
+                                include_error=True,
+                            )
+                            break
+                        note = (
+                            recorder.turn_assistant_text or "(no python cell executed)"
+                        )
+                        history.append_note(turn, note)
+                        no_code_retries += 1
+                        if no_code_retries > max_no_code_retries:
+                            stop_reason = "model_output"
+                            error = None
+                            _save_turn(
+                                turn,
+                                request_text=prompt_text,
+                                thread_id=outcome.thread_id,
+                                turn_id=outcome.turn_id,
+                                submission_attempts=gate.submission_attempts,
+                                usage=recorder.turn_usage_dict,
+                                stop_reason=stop_reason,
+                                error=None,
+                                include_error=True,
+                            )
+                            break
+                        extra_instruction = _NO_CODE_EXTRA_INSTRUCTION
+                        _save_turn(
+                            turn,
+                            request_text=prompt_text,
+                            thread_id=outcome.thread_id,
+                            turn_id=outcome.turn_id,
+                            submission_attempts=gate.submission_attempts,
+                            usage=recorder.turn_usage_dict,
+                            stop_reason="no_code",
+                        )
+                else:
+                    stop_reason = "tool_limit"
 
             if error:
                 output_file.write(f"\n[{artifacts.backend}] {error}\n")
@@ -2497,50 +2728,87 @@ async def run_stateless_codex(
         stop_reason = "cancelled"
         error = None
         if turn > 0 and not turn_saved:
-            stateless_artifacts.save_turn(
+            _save_turn(
                 turn,
-                {
-                    "turn": turn,
-                    "request_text": current_prompt_text,
-                    "thread_id": None,
-                    "turn_id": None,
-                    "submission_attempts": gate.submission_attempts,
-                    "usage": recorder.turn_usage_dict,
-                    "elapsed_s": round(time.monotonic() - turn_started, 4),
-                    "stop_reason": "cancelled",
-                },
+                request_text=current_prompt_text,
+                submission_attempts=gate.submission_attempts,
+                usage=recorder.turn_usage_dict,
+                stop_reason="cancelled",
             )
-            turn_saved = True
+    except Exception as exc:
+        if isinstance(exc, _CodexTurnError) and exc.cleanup_incomplete:
+            cleanup_incomplete = True
+        error_preceded_cancel = True
+        stop_reason = "planner_error"
+        error = (
+            str(exc)
+            if isinstance(exc, _CodexTurnError)
+            else f"{type(exc).__name__}: {exc}"
+        )
+        if turn > 0 and not turn_saved:
+            _save_turn(
+                turn,
+                request_text=current_prompt_text,
+                submission_attempts=gate.submission_attempts,
+                usage=recorder.turn_usage_dict,
+                stop_reason=stop_reason,
+                error=error,
+                include_error=True,
+            )
     finally:
         input_queue_stop.set()
         if input_queue_thread is not None:
             input_queue_thread.join(timeout=0.2)
         cancel_stack.close()
-        for watcher in watcher_tasks:
-            await _cancel_and_reap(watcher, _STREAM_CLEANUP_GRACE_S)
         gate.close()
-        policy_cancel_ok = await _cancel_policy_tools(policy_tools)
-        if not policy_cancel_ok:
-            cleanup_incomplete = True
-        await _reset_runtime(fail_closed_reset=False)
-        if getattr(policy_tools, "execution_uncertain", False) is True:
-            execution_uncertain = True
-        policy_tools.set_cell_callback(None)
-        if owns_policy_tools:
-            if cell_worker_unreaped or not policy_cancel_ok:
-                logger.warning(
-                    "Skipping policy_tools.close() because a cell worker did not exit cleanly"
+        try:
+            for watcher in watcher_tasks:
+                with contextlib.suppress(Exception):
+                    await _shielded_cleanup(
+                        _cancel_and_reap(watcher, _STREAM_CLEANUP_GRACE_S)
+                    )
+        finally:
+            try:
+                policy_cancel_ok = bool(
+                    await _shielded_cleanup(_cancel_policy_tools(policy_tools))
                 )
-            else:
-                policy_tools.close()
-        if temp_dir is not None:
-            with contextlib.suppress(Exception):
-                temp_dir.cleanup()
-        capture_stats = (
-            finalize_codex_capture(capture_state, trace_root)
-            if finalize_trace and trace_root is not None and capture_state is not None
-            else None
-        )
+                if not policy_cancel_ok:
+                    cleanup_incomplete = True
+            except Exception as exc:
+                logger.warning("Cleanup _cancel_policy_tools failed: %s", exc)
+                policy_cancel_ok = False
+                cleanup_incomplete = True
+            finally:
+                try:
+                    await _shielded_cleanup(_reset_runtime(fail_closed_reset=False))
+                except Exception as exc:
+                    logger.warning("Cleanup _reset_runtime failed: %s", exc)
+                    cleanup_incomplete = True
+                finally:
+                    if getattr(policy_tools, "execution_uncertain", False) is True:
+                        execution_uncertain = True
+                    with contextlib.suppress(Exception):
+                        policy_tools.set_cell_callback(None)
+                    if owns_policy_tools:
+                        if cell_worker_unreaped or not policy_cancel_ok:
+                            logger.warning(
+                                "Skipping policy_tools.close() because a cell worker did not exit cleanly"
+                            )
+                        else:
+                            with contextlib.suppress(Exception):
+                                policy_tools.close()
+                    if temp_dir is not None:
+                        with contextlib.suppress(Exception):
+                            temp_dir.cleanup()
+                    if (
+                        finalize_trace
+                        and trace_root is not None
+                        and capture_state is not None
+                    ):
+                        with contextlib.suppress(Exception):
+                            capture_stats = finalize_codex_capture(
+                                capture_state, trace_root
+                            )
 
     last_message_path = artifacts.sidecar(".last")
     if recorder.final_response is not None:
@@ -2570,6 +2838,7 @@ async def run_stateless_codex(
         stop_reason=stop_reason,
         error=error,
         cleanup_complete=not cleanup_incomplete,
+        category=stop_category,
         execution_certain=(
             not effective_execution_uncertain
             and stop_reason != "execution_state_unknown"

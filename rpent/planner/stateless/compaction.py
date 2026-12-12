@@ -391,7 +391,9 @@ class StatelessCompaction(AbstractCapability[Any]):
             return time.monotonic() < self._turn_deadline
         return True
 
-    def _terminate_repair_exhausted(self, exhausted_msg: str) -> End[FinalResult[Any]]:
+    def _terminate_repair_exhausted(
+        self, exhausted_msg: str, *, elapsed_s: float | None = None
+    ) -> End[FinalResult[Any]]:
         self._in_repair = False
         self._repair_attempts = 0
         self._set_terminal_stop(
@@ -401,9 +403,29 @@ class StatelessCompaction(AbstractCapability[Any]):
             result_delivery_complete=False,
             allow_new_session=False,
         )
-        self._save_early_stop_turn(
-            stop_reason="model_returned_without_code",
-            error=exhausted_msg,
+        turn_num = self._turn if self._turn >= 1 else 1
+        computed_elapsed = (
+            elapsed_s
+            if elapsed_s is not None
+            else (
+                round(time.monotonic() - self._turn_started, 4)
+                if self._turn_started is not None
+                else 0.0
+            )
+        )
+        self._artifacts.save_turn(
+            turn_num,
+            {
+                "turn": turn_num,
+                "request_text": self._turn_request_text,
+                "images": list(self._turn_image_paths),
+                "submission_attempts": list(self._turn_submission_attempts),
+                "cells_in_turn": self._policy_tools.cells_in_turn,
+                "stop_reason": "model_returned_without_code",
+                "error": exhausted_msg,
+                "code": None,
+                "elapsed_s": computed_elapsed,
+            },
         )
         return End(FinalResult(output=exhausted_msg))
 
@@ -1112,23 +1134,16 @@ class StatelessCompaction(AbstractCapability[Any]):
             )
             last_record = self._policy_tools.last_cell_record
             cell_interrupted = (
-                last_record is not None and last_record.stop_reason == "interrupted"
+                last_record is not None
+                and last_record.stop_reason == "interrupted"
+                and last_record.stop_source != "internal"
             )
-            turn_payload: dict[str, Any] = {
-                "turn": self._turn,
-                "request_text": self._turn_request_text,
-                "images": list(self._turn_image_paths),
-                "submission_attempts": list(self._turn_submission_attempts),
-                "cells_in_turn": self._policy_tools.cells_in_turn,
-                "elapsed_s": elapsed_s,
-            }
-            if cell_interrupted:
-                turn_payload["stop_reason"] = "cancelled"
-            self._artifacts.save_turn(self._turn, turn_payload)
             if self._repair_exhausted_msg is not None:
                 exhausted_msg = self._repair_exhausted_msg
                 self._repair_exhausted_msg = None
-                return self._terminate_repair_exhausted(exhausted_msg)
+                return self._terminate_repair_exhausted(
+                    exhausted_msg, elapsed_s=elapsed_s
+                )
             if (
                 isinstance(result, ModelRequestNode)
                 and not self._tool_execute_handled_retry
@@ -1157,13 +1172,39 @@ class StatelessCompaction(AbstractCapability[Any]):
                     if self._repair_attempts < self._max_repair_attempts:
                         self._repair_attempts += 1
                         self._in_repair = True
+                        self._artifacts.save_turn(
+                            self._turn,
+                            {
+                                "turn": self._turn,
+                                "request_text": self._turn_request_text,
+                                "images": list(self._turn_image_paths),
+                                "submission_attempts": list(
+                                    self._turn_submission_attempts
+                                ),
+                                "cells_in_turn": self._policy_tools.cells_in_turn,
+                                "elapsed_s": elapsed_s,
+                            },
+                        )
                         return result
                     exhausted_msg = (
                         f"model did not submit valid source after "
                         f"{self._max_repair_attempts} repair attempt(s): {err_detail}"
                     )
                     self._history.append_note(self._turn, exhausted_msg)
-                    return self._terminate_repair_exhausted(exhausted_msg)
+                    return self._terminate_repair_exhausted(
+                        exhausted_msg, elapsed_s=elapsed_s
+                    )
+            turn_payload: dict[str, Any] = {
+                "turn": self._turn,
+                "request_text": self._turn_request_text,
+                "images": list(self._turn_image_paths),
+                "submission_attempts": list(self._turn_submission_attempts),
+                "cells_in_turn": self._policy_tools.cells_in_turn,
+                "elapsed_s": elapsed_s,
+            }
+            if cell_interrupted:
+                turn_payload["stop_reason"] = "cancelled"
+            self._artifacts.save_turn(self._turn, turn_payload)
             if self._policy_tools.cells_in_turn > 0:
                 self._no_code_retries = 0
                 self._repair_attempts = 0

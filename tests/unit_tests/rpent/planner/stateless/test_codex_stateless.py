@@ -37,6 +37,7 @@ from rpent.dashboard.events import NullDashboardEventSink, TranscriptEvent
 from rpent.planner.codex import PROVIDER_ID, CodexPlanner
 from rpent.planner.stateless.codex_driver import (
     CODEX_STATELESS_DISABLED_FEATURES,
+    _LockedMcpServer,
     _SubmissionMcpToolkit,
     _TurnSubmissionGate,
     build_stateless_codex_config,
@@ -46,6 +47,7 @@ from rpent.planner.stateless.history import FULL_FEEDBACK_LAYOUT
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 from rpent.planner.stateless.retry import RetryBudget
 from rpent.planner.utils.http_mcp_server import build_mcp_server
+from rpent.prompt.stateless_code import adapt_stateless_system_prompt
 from rpent.tools import Toolkit, ToolResult, common
 from rpent.tools import tool as declare_tool
 
@@ -535,9 +537,12 @@ def test_codex_stateless_ephemeral_threads_images_interrupt_and_usage(
 
     # Every turn opens an ephemeral thread with separated base_instructions.
     assert len(_ScriptedCodex.thread_starts) == 2
+    expected_system_prompt = adapt_stateless_system_prompt(
+        SYSTEM_PROMPT, transport="codex"
+    )
     for opts in _ScriptedCodex.thread_starts:
         assert opts["ephemeral"] is True
-        assert opts["base_instructions"] == SYSTEM_PROMPT
+        assert opts["base_instructions"] == expected_system_prompt
         assert opts["developer_instructions"] == ""
 
     # Each turn receives [TextInput(prompt), TextInput(img.label), ImageInput(data-url)].
@@ -1777,7 +1782,7 @@ async def test_codex_stateless_persists_full_stateless_artifacts_and_mcp_server_
     stateless_dir = tmp_path / "stateless"
     assert (stateless_dir / "system_prompt.txt").read_text(
         encoding="utf-8"
-    ) == SYSTEM_PROMPT
+    ) == adapt_stateless_system_prompt(SYSTEM_PROMPT, transport="codex")
 
     images = list((stateless_dir / "input-images").glob("turn_0001_00_*.png"))
     assert len(images) == 1
@@ -3367,3 +3372,578 @@ def test_pin_model_catalog_handles_oserror_gracefully(
 
     result = codex_driver._pin_model_catalog(blocked_output, "gpt-5-codex")
     assert result is None
+
+
+def test_locked_mcp_server_concurrent_stop_during_blocking_start() -> None:
+    """P1-03: stop() during blocking inner.start() returns promptly and start() reaps inner.stop()."""
+    import threading
+    import time
+
+    start_entered = threading.Event()
+    release_start = threading.Event()
+    inner_stopped = threading.Event()
+
+    class _SlowInner:
+        def __init__(self) -> None:
+            self.stop_calls = 0
+
+        def start(self) -> str:
+            start_entered.set()
+            release_start.wait(timeout=5.0)
+            return "http://127.0.0.1:12345/mcp/"
+
+        def stop(self) -> bool:
+            self.stop_calls += 1
+            inner_stopped.set()
+            return True
+
+    inner = _SlowInner()
+    locked = _LockedMcpServer(inner)
+    start_error: list[BaseException] = []
+
+    def _run_start() -> None:
+        try:
+            locked.start()
+        except BaseException as exc:
+            start_error.append(exc)
+
+    start_thread = threading.Thread(target=_run_start)
+    start_thread.start()
+    assert start_entered.wait(timeout=2.0)
+
+    t0 = time.monotonic()
+    stop_ok = locked.stop()
+    stop_elapsed = time.monotonic() - t0
+
+    assert stop_ok is True
+    assert stop_elapsed < 1.0
+
+    release_start.set()
+    start_thread.join(timeout=2.0)
+    assert not start_thread.is_alive()
+    assert inner_stopped.wait(timeout=1.0)
+    assert inner.stop_calls == 1
+    assert len(start_error) == 1
+    assert isinstance(start_error[0], RuntimeError)
+    assert "stopped during start" in str(start_error[0])
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_initial_ensure_runtime_respects_cancel_and_wall_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-04: initial _ensure_runtime() honors PlannerCancellation and pre-exhausted wall budget."""
+    import threading
+    import time
+
+    from rpent.planner.base import PlannerCancellation
+
+    # 1. PlannerCancellation during blocking startup interrupts promptly.
+    start_entered = threading.Event()
+    release_start = threading.Event()
+
+    class _SlowStartMcpServer(_FakeMcpServer):
+        def start(self) -> str:
+            self.started = True
+            start_entered.set()
+            release_start.wait(timeout=5.0)
+            return "http://127.0.0.1:0/mcp/"
+
+        def stop(self) -> bool:
+            self.stopped = True
+            return True
+
+    monkeypatch.setattr(codex_driver, "HttpMcpServer", _SlowStartMcpServer)
+    policy_tools, _ = _make_stateless_toolkit(tmp_path / "cancel", include_image=False)
+    cancellation = PlannerCancellation()
+
+    task = asyncio.create_task(
+        run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+            output_dir=tmp_path / "cancel",
+            dashboard_events=NullDashboardEventSink(),
+            thread_options={"cwd": str(tmp_path / "cancel"), "model": "fake-codex"},
+            turn_options={"cwd": str(tmp_path / "cancel"), "model": "fake-codex"},
+            no_images=True,
+            cancellation=cancellation,
+        )
+    )
+    assert await asyncio.to_thread(start_entered.wait, 2.0)
+    t0 = time.monotonic()
+    cancellation.cancel()
+    result = await task
+    elapsed = time.monotonic() - t0
+    release_start.set()
+
+    assert result.stop_reason == "cancelled"
+    assert elapsed < 1.5
+    assert result.stop_info is not None
+    assert result.stop_info["cleanup_complete"] is True
+
+    # 2. Pre-exhausted wall budget short-circuits before starting MCP server.
+    _FakeMcpServer.instances.clear()
+    policy_tools_wall, _ = _make_stateless_toolkit(
+        tmp_path / "wall", include_image=False
+    )
+    exhausted_budget = RetryBudget(
+        turn_timeout_s=10.0,
+        wall_timeout_s=1.0,
+        started=time.monotonic() - 10.0,
+        backoffs_s=(0.0,),
+        jitter=False,
+    )
+    result_wall = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools_wall,
+        max_turns=2,
+        output_dir=tmp_path / "wall",
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path / "wall"), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path / "wall"), "model": "fake-codex"},
+        no_images=True,
+        retry_budget=exhausted_budget,
+    )
+    assert result_wall.stop_reason == "wall_budget_exhausted"
+    assert len(_FakeMcpServer.instances) == 0
+    assert (tmp_path / "wall" / "stateless" / "turn_0001.json").is_file()
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_cell_stop_source_external_vs_internal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-03: stop_source='external' cancels immediately; stop_source='internal' continues."""
+    # 1. External stop_source immediately terminates as cancelled.
+    policy_ext, _ = _make_stateless_toolkit(tmp_path / "ext", include_image=False)
+
+    def _exec_external(name: str, args: dict[str, Any]) -> ToolResult:
+        del name, args
+        policy_ext._cells_in_turn = 1
+        return ToolResult(
+            data={"interrupted": True, "stop_source": "external", "code": "interrupted"}
+        )
+
+    monkeypatch.setattr(policy_ext, "execute_tool", _exec_external)
+
+    def handle_ext(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.move_arm()"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_ext)
+    res_ext = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_ext,
+        max_turns=3,
+        output_dir=tmp_path / "ext",
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path / "ext"), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path / "ext"), "model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+    assert res_ext.stop_reason == "cancelled"
+    assert res_ext.stats["turns_used"] == 1
+    assert res_ext.stop_info is not None
+    assert res_ext.stop_info["process_interrupted"] is True
+
+    # 2. Internal stop_source (recoverable worker crash) continues to turn 2.
+    policy_int, _ = _make_stateless_toolkit(tmp_path / "int", include_image=False)
+    orig_exec = policy_int.execute_tool
+    calls = 0
+
+    def _exec_internal_then_finish(name: str, args: dict[str, Any]) -> ToolResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            policy_int._cells_in_turn = 1
+            return ToolResult(
+                data={
+                    "interrupted": True,
+                    "stop_source": "internal",
+                    "code": "worker_crashed",
+                }
+            )
+        return orig_exec(name, args)
+
+    monkeypatch.setattr(policy_int, "execute_tool", _exec_internal_then_finish)
+
+    def handle_int(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del inputs, turn_opts
+        code = (
+            "robo.move_arm()"
+            if turn_num == 1
+            else "robo.finish(status='success', summary='recovered')"
+        )
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_int)
+    res_int = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_int,
+        max_turns=3,
+        output_dir=tmp_path / "int",
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path / "int"), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path / "int"), "model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+    assert res_int.stop_reason == "finish"
+    assert res_int.stats["turns_used"] == 2
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_collector_exception_returns_planner_error_and_persists_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-04: unexpected collector.collect() RuntimeError yields planner_error and persists turn+report."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def _boom(self: Any) -> Any:
+        del self
+        raise RuntimeError("camera disconnected")
+
+    monkeypatch.setattr(codex_driver.ObservationCollector, "collect", _boom)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "planner_error"
+    assert result.error == "RuntimeError: camera disconnected"
+    assert result.stop_info is not None
+    assert result.stop_info["error_preceded_cancel"] is True
+    turn_file = tmp_path / "stateless" / "turn_0001.json"
+    report_file = tmp_path / "stateless" / "report.json"
+    assert turn_file.is_file()
+    assert report_file.is_file()
+    turn_data = json.loads(turn_file.read_text(encoding="utf-8"))
+    assert turn_data["stop_reason"] == "planner_error"
+    assert turn_data["error"] == "RuntimeError: camera disconnected"
+
+
+@pytest.mark.asyncio
+async def test_turn_submission_gate_and_driver_invalid_attempts_exhausted(
+    tmp_path: Path,
+) -> None:
+    """R1-12: 3 invalid submissions close gate, trigger callback, and stop with model_returned_without_code."""
+    # 1. Direct gate unit check.
+    exhausted_fired = 0
+
+    def _on_exhausted() -> None:
+        nonlocal exhausted_fired
+        exhausted_fired += 1
+
+    gate = _TurnSubmissionGate(max_invalid_attempts=3)
+    gate.open(1, on_invalid_exhausted=_on_exhausted)
+    for i in range(2):
+        r = gate.submit({"code": "def broken(:"})
+        assert r["accepted"] is False
+        assert r["code"] == "invalid_submission"
+        assert gate.is_open is True
+        assert gate.invalid_attempts_exhausted is False
+    r3 = gate.submit({"code": "def broken(:"})
+    assert r3["accepted"] is False
+    assert r3["code"] == "invalid_submission"
+    assert r3.get("invalid_attempts_exhausted") is True
+    assert gate.is_open is False
+    assert gate.invalid_attempts_exhausted is True
+    assert exhausted_fired == 1
+
+    # 2. Full driver check.
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_invalid(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            for _ in range(3):
+                _submit_via_mcp("def bad_syntax(:")
+            await asyncio.sleep(0.05)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_invalid)
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "model_returned_without_code"
+    assert result.stop_info is not None
+    assert result.stop_info["category"] == "error"
+    assert result.stop_info["result_delivery_complete"] is False
+    turn_data = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn_data["stop_reason"] == "model_returned_without_code"
+    assert len(turn_data["submission_attempts"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_reset_runtime_failure_saves_turn_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-14: _reset_runtime() failure writes turn_0001.json before breaking."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    async def _fail_close(codex: Any, *, timeout_s: float = 5.0) -> bool:
+        del codex, timeout_s
+        return False
+
+    monkeypatch.setattr(codex_driver, "_close_codex", _fail_close)
+    monkeypatch.setattr(codex_driver, "_POST_INTERRUPT_TIMEOUT_S", 0.05)
+
+    def handle_needs_reset(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            for _ in range(3):
+                _submit_via_mcp("def bad(:")
+            # Hang so post-interrupt timeout sets needs_reset=True without turn/completed.
+            await asyncio.sleep(5.0)
+            yield {}  # pragma: no cover
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_needs_reset)
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "planner_error"
+    turn_file = tmp_path / "stateless" / "turn_0001.json"
+    assert turn_file.is_file()
+    turn_data = json.loads(turn_file.read_text(encoding="utf-8"))
+    assert turn_data["stop_reason"] == "planner_error"
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_reentrant_cancel_in_finally_completes_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-19: re-entrant task.cancel() during finally cleanup still runs all cleanup steps."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    cleanup_entered = asyncio.Event()
+    cleanup_finished = False
+    callback_cleared = False
+
+    orig_set_cb = policy_tools.set_cell_callback
+
+    def _track_set_cb(cb: Any) -> None:
+        nonlocal callback_cleared
+        if cb is None:
+            callback_cleared = True
+        orig_set_cb(cb)
+
+    monkeypatch.setattr(policy_tools, "set_cell_callback", _track_set_cb)
+
+    async def _slow_cancel_policy_tools(pt: Any, *, timeout_s: float = 5.0) -> bool:
+        nonlocal cleanup_finished
+        del pt, timeout_s
+        cleanup_entered.set()
+        await asyncio.sleep(0.05)
+        cleanup_finished = True
+        return True
+
+    monkeypatch.setattr(codex_driver, "_cancel_policy_tools", _slow_cancel_policy_tools)
+
+    def handle_hang(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            await asyncio.sleep(5.0)
+            yield {}  # pragma: no cover
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_hang)
+
+    task = asyncio.create_task(
+        run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+            no_images=True,
+            retry_budget=_fast_retry_budget(),
+        )
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.wait_for(cleanup_entered.wait(), timeout=2.0)
+    # Re-entrant cancel while finally cleanup is in progress.
+    task.cancel()
+    result = await task
+
+    assert result.stop_reason == "cancelled"
+    assert cleanup_finished is True
+    assert callback_cleared is True
+    assert all(srv.stopped for srv in _FakeMcpServer.instances)
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_backfills_accepted_tool_call_id_from_item_completed(
+    tmp_path: Path,
+) -> None:
+    """P2-13: item/completed id backfills gate.accepted_tool_call_id in submission and turn artifacts."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='tracked id')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            evt = _mcp_python_completed_event(code)
+            evt["payload"]["item"]["id"] = "call_mcp_987"
+            yield evt
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        thread_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        turn_options={"cwd": str(tmp_path), "model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "finish"
+    sub_meta = json.loads(
+        (tmp_path / "stateless" / "submissions" / "turn_0001.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert sub_meta["receipt"]["tool_call_id"] == "call_mcp_987"
+    turn_data = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn_data["tool_call_id"] == "call_mcp_987"
+    assert turn_data["submission_attempts"][0]["tool_call_id"] == "call_mcp_987"
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_cwd_backfill_and_no_duplicate_approval_override(
+    tmp_path: Path,
+) -> None:
+    """P2-14: no duplicate default_tools_approval_mode override and cwd backfilled into options."""
+    for sandbox in ("read-only", "workspace-write", "full-access"):
+        cfg = build_stateless_codex_config(
+            mcp_url="http://127.0.0.1:9999/mcp/",
+            base_url=None,
+            api_key=None,
+            cwd=str(tmp_path),
+            sandbox=sandbox,
+        )
+        matches = [
+            item
+            for item in cfg.config_overrides
+            if item.startswith("mcp_servers.rpent.default_tools_approval_mode=")
+        ]
+        assert matches == ['mcp_servers.rpent.default_tools_approval_mode="approve"']
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    seen_turn_opts: list[dict[str, Any]] = []
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs
+        seen_turn_opts.append(dict(turn_opts))
+        code = "robo.finish(status='success', summary='cwd ok')"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(),
+    )
+
+    assert result.stop_reason == "finish"
+    assert _ScriptedCodex.thread_starts[0]["cwd"] == str(tmp_path)
+    assert seen_turn_opts[0]["cwd"] == str(tmp_path)

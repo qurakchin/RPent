@@ -12,12 +12,17 @@ keep Python state or branch on one call's result before issuing the next. For
 the method, see the `PyRUA-Lean paper <https://arxiv.org/abs/2610.01939>`_.
 
 - ``--policy-mode code`` runs persistent Python cells inside a stateful LLM
-  conversation. The CLI and :doc:`Dashboard <dashboard>` support it with
-  ``api``, ``claude_code``, ``codex``, ``gemini_cli``, and ``opencode``.
+  conversation. The CLI, ``--tui``, and :doc:`Dashboard <dashboard>` support
+  it with ``api``, ``claude_code``, ``codex``, ``gemini_cli``, and
+  ``opencode``.
 - ``--policy-mode stateless`` runs one Python cell per turn with persistent
   Python variables while rebuilding the LLM context history-first on every
   turn. The CLI, ``--tui``, and :doc:`Dashboard <dashboard>` support it with
   ``api`` and ``codex``. See :ref:`pyrua-stateless`.
+
+Use ``--policy-mode code`` when you need all online planners or interactive
+multi-turn follow-ups. Use ``--policy-mode stateless`` with ``api`` or
+``codex`` on long-horizon tasks to avoid context bloat and state drift.
 
 Neither ``code`` nor ``stateless`` supports task memory, action sequence
 export, ``--explore``, or ``--planner flash``; use the default ``tools`` mode
@@ -117,61 +122,37 @@ from scratch on every turn.
 
 Key differences from ``--policy-mode code``:
 
-- **Supported planners:** ``api`` and ``codex`` only (passing ``stateless``
-  with ``claude_code``, ``gemini_cli``, ``opencode``, or ``flash`` is an
-  error). Both ``--tui`` and ``--dashboard`` are supported; in stateless mode,
-  ``--tui`` runs the initial task and supports cancellation/interruption,
-  without interactive multi-turn follow-up prompts after the run finishes.
+- **Supported planners and interactive modes:** ``api`` and ``codex`` only
+  (passing ``stateless`` with ``claude_code``, ``gemini_cli``, ``opencode``,
+  or ``flash`` is an error). Both ``--tui`` and ``--dashboard`` are supported;
+  in stateless mode, they only support running the initial task and
+  interrupting it, without in-run follow-up messages or post-run multi-turn
+  follow-ups.
 - **One cell per turn:** Only the ``python`` tool is exposed, and at most one
   ``python(code=...)`` cell is accepted per turn; additional calls in the same
   turn are rejected. For ``codex``, each turn runs on an ephemeral Codex thread
   with client-side Codex tools and host skills disabled (see
   :ref:`planner-codex-isolation`).
-- **Single-copy history-first rewriting:** Each turn renders a fresh prompt
-  containing ``TASK``, all prior cells with their complete structured
-  ``robo.*`` ACT receipts (kept as a single copy without raw
-  ``stdout``/``stderr`` process logs or repeated historical state/image
-  blobs), and ``CURRENT_CONTEXT`` (latest observation, ``namespace_epoch``,
-  execution limits, remaining cell budget, and current observation images
-  unless ``--no-images`` is set). When the estimated prompt size
-  (``UTF-8 bytes // 3`` plus ``1200`` tokens per attached image) exceeds
-  ``--context-window`` (for ``api``, the model's context window falling back
-  to ``300000`` if unavailable; for ``codex``, ``300000``), older entries are
-  compacted and dropped before failing closed with ``token_window_exceeded``.
+- **Single-copy history-first prompt rebuilding:** Each turn renders a fresh
+  prompt in three sections:
+
+  - ``TASK``: the current task instructions.
+  - Prior cells and receipts: every previous Python cell in execution order
+    together with its complete structured ``robo.*`` tool-call (ACT) receipts.
+    Each entry is kept as a single copy without raw ``stdout``/``stderr`` logs
+    or repeated historical states and images.
+  - ``CURRENT_CONTEXT``: the latest observation, the current Python namespace
+    generation, execution limits, remaining cell budget, and current
+    observation images (unless ``--no-images`` is set).
+
+  When the estimated prompt size exceeds ``--context-window``, older entries
+  are compacted and dropped before failing closed with
+  ``token_window_exceeded`` (see the budget details below).
 - **Namespace persistence and resets:** Normal Python exceptions keep the
   Python namespace intact for the next turn. If a cell times out, crashes, or
-  is cancelled, the worker restarts, ``namespace_reset`` becomes ``true``, and
-  ``namespace_epoch`` increments while completed robot actions remain in
-  effect.
-
-``--policy-mode stateless`` overrides several CLI defaults before parsing
-(explicit flags still take precedence):
-
-.. list-table:: Stateless mode default overrides
-   :header-rows: 1
-   :widths: 30 25 45
-
-   * - Option
-     - Standard default
-     - ``--policy-mode stateless`` default
-   * - ``--max-turns``
-     - ``100``
-     - ``120``
-   * - ``--code-timeout-s``
-     - ``120``
-     - ``600``
-   * - ``--code-max-calls``
-     - ``100``
-     - ``32``
-   * - ``--reasoning-effort``
-     - ``high`` (``api``), ``none`` (``codex``)
-     - ``high`` (both ``api`` and ``codex``)
-   * - ``--codex-sandbox``
-     - ``full-access``
-     - ``read-only``
-   * - ``--context-window``
-     - Model length / 200K (``api`` only)
-     - Model length / ``300000`` fallback (``api``); ``300000`` (``codex``)
+  is cancelled, the worker restarts with a fresh Python namespace (clearing
+  variables and advancing the namespace generation) while completed robot
+  actions remain in effect.
 
 Example command on LIBERO-PRO with Codex:
 
@@ -185,18 +166,58 @@ Example command on LIBERO-PRO with Codex:
 For the ``api`` planner, you can also pass ``--model-settings`` (including
 ``tool_choice: "auto"`` when required by an endpoint); see :ref:`planner-api`.
 
-In addition to ``code_policy/``, stateless runs write per-turn artifacts under
-``<output_dir>/stateless/``:
+.. dropdown:: Stateless Mode Default Overrides
 
-- ``stateless/system_prompt.txt``: adapted stateless system prompt.
-- ``stateless/input-images/``: per-turn observation images
-  (``turn_NNNN_II_<label>.<ext>``).
-- ``stateless/submissions/turn_NNNN.{py,json}``: submitted Python source,
-  arguments, and acceptance receipt for each turn.
-- ``stateless/turn_NNNN.json``: per-turn execution summary, history metadata,
-  and token usage.
-- ``stateless/report.json``: final run report including ``stop_info`` and
-  cumulative usage.
+   ``--policy-mode stateless`` overrides several CLI defaults before parsing
+   (explicit flags still take precedence):
+
+   .. list-table:: Stateless mode default overrides
+      :header-rows: 1
+      :widths: 30 25 45
+
+      * - Option
+        - Standard default
+        - ``--policy-mode stateless`` default
+      * - ``--max-turns``
+        - ``100``
+        - ``120``
+      * - ``--code-timeout-s``
+        - ``120``
+        - ``600``
+      * - ``--code-max-calls``
+        - ``100``
+        - ``32``
+      * - ``--reasoning-effort``
+        - ``high`` (``api``), ``none`` (``codex``)
+        - ``high`` (both ``api`` and ``codex``)
+      * - ``--codex-sandbox``
+        - ``full-access``
+        - ``read-only``
+      * - ``--context-window``
+        - Model length / 200K (``api`` only)
+        - Model length / ``300000`` fallback (``api``); ``300000`` (``codex``)
+
+.. dropdown:: Prompt Budget and Artifacts (``stateless/``)
+
+   Prompt size is estimated as ``UTF-8 bytes // 3`` plus ``1200`` tokens per
+   attached image. For ``api``, the default ``--context-window`` uses the
+   model's context length and falls back to ``300000`` if unavailable; for
+   ``codex``, it defaults to ``300000``. When the rendered prompt exceeds this
+   budget, older history entries are compacted and dropped before failing
+   closed with ``token_window_exceeded``.
+
+   In addition to ``code_policy/``, stateless runs write per-turn artifacts
+   under ``<output_dir>/stateless/``:
+
+   - ``stateless/system_prompt.txt``: adapted stateless system prompt.
+   - ``stateless/input-images/``: per-turn observation images
+     (``turn_NNNN_II_<label>.<ext>``).
+   - ``stateless/submissions/turn_NNNN.{py,json}``: submitted Python source,
+     arguments, and acceptance receipt for each turn.
+   - ``stateless/turn_NNNN.json``: per-turn execution summary, history
+     metadata, and token usage.
+   - ``stateless/report.json``: final run report including the stop reason and
+     cumulative token usage.
 
 .. _pyrua-no-am:
 
@@ -267,9 +288,9 @@ Troubleshoot a Run
   Even after compacting and dropping older history entries, the rendered
   history-first prompt exceeded the token budget (for ``api``, the model's
   context window falling back to ``300000`` if unavailable; for ``codex``,
-  ``300000``; estimated via ``UTF-8 bytes // 3``). Increase
-  ``--context-window`` if your model supports a larger window, or pass
-  ``--no-images`` to reduce per-turn image tokens.
+  ``300000``; estimated as ``UTF-8 bytes // 3`` plus ``1200`` tokens per
+  attached image). Increase ``--context-window`` if your model supports a
+  larger window, or pass ``--no-images`` to reduce per-turn image tokens.
 - **Stateless run ends without code or rejects extra tool calls**
   (``model_returned_without_code``). Stateless mode accepts at most one
   ``python(code=...)`` call per turn. For API endpoints that need an explicit

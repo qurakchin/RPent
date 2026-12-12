@@ -710,12 +710,8 @@ def test_terminal_episode_blocks_motion_tools_and_allows_readonly_and_finish(
         assert "terminated" in blocked_term["error"]
         assert blocked_term["terminated"] is True
         assert blocked_term["truncated"] is False
-        assert "robo.finish" in blocked_term["hint"]
+        assert "status='success'" in blocked_term["hint"]
         assert policy.execution_uncertain is False
-
-        # Readonly and finish tools remain allowed in terminal state.
-        assert policy._dispatch("sense", {}) == {"ok": True}
-        assert policy._dispatch("finish", {"success": True}) is None
 
         # Truncated episodes are also blocked for motion tools with a structured dict.
         with robot.state.record_step(
@@ -729,8 +725,12 @@ def test_terminal_episode_blocks_motion_tools_and_allows_readonly_and_finish(
         assert "truncated" in blocked_trunc["error"]
         assert blocked_trunc["terminated"] is False
         assert blocked_trunc["truncated"] is True
-        assert "robo.finish" in blocked_trunc["hint"]
+        assert "status='failure'" in blocked_trunc["hint"]
         assert policy.execution_uncertain is False
+
+        # Readonly and finish tools remain allowed in terminal state.
+        assert policy._dispatch("sense", {}) == {"ok": True}
+        assert policy._dispatch("finish", {"success": True}) is None
     finally:
         policy.close()
 
@@ -1008,3 +1008,94 @@ def test_stateless_prompt_adaptation() -> None:
     )
     assert "python(code=...)" in api_adapted
     assert PYTHON_TOOL_FORMAT_GUIDANCE in api_adapted
+
+
+def test_terminal_episode_blocked_calls_count_budget_and_log_calls_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    records: list[CellRecord] = []
+    policy = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        max_calls=2,
+        on_cell_record=records.append,
+    )
+    try:
+        with robot.state.record_step(
+            state={"done": True},
+            terminated=True,
+            truncated=False,
+        ):
+            pass
+        policy.begin_turn(1)
+        res1 = policy._dispatch("move", {"dx": 0.1})
+        res2 = policy._dispatch("move", {"dx": 0.2})
+        assert isinstance(res1, dict) and "status='success'" in res1["hint"]
+        assert isinstance(res2, dict) and "status='success'" in res2["hint"]
+        assert policy._calls == 2
+        with pytest.raises(CodePolicyCallLimitError):
+            policy._dispatch("move", {"dx": 0.3})
+
+        # Verify calls were persisted to calls.jsonl and propagated into CellRecord.calls.
+        calls_jsonl = [
+            json.loads(line)
+            for line in (tmp_path / "code_policy" / "calls.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        assert len(calls_jsonl) == 2
+        assert all(entry["tool"] == "move" for entry in calls_jsonl)
+        assert all(
+            "Episode already terminated" in entry["result"]["error"]
+            for entry in calls_jsonl
+        )
+
+        policy._after_python_cell(
+            "robo.move(dx=0.1)",
+            {
+                "cell": 1,
+                "namespace_epoch": 0,
+                "namespace_reset": False,
+                "elapsed_s": 0.01,
+                "interrupted": False,
+                "timed_out": False,
+                "exception": None,
+            },
+            None,
+        )
+        assert len(records) == 1
+        assert len(records[0].calls) == 2
+        assert records[0].calls[0]["result"]["terminated"] is True
+        assert robot.tool_calls_used == 0
+    finally:
+        policy.close()
+
+
+def test_stateless_prompt_python_tool_name_and_codex_async_protocol() -> None:
+    sections = stateless_system_prompt(
+        {"timeout_s": 60, "max_act_calls": 10},
+        python_tool_name="tools.mcp__rpent__python",
+    )
+    turn_model = str(sections["Stateless turn model"])
+    limits = str(sections["Workspace and execution limits"])
+    assert "`tools.mcp__rpent__python(code)`" in turn_model
+    assert "`tools.mcp__rpent__python`" in turn_model
+    assert (
+        "Do not rediscover tools or use shell, network, or hidden simulator services."
+        in " ".join(limits.split())
+    )
+
+    codex_adapted = adapt_stateless_system_prompt(
+        "Submit one python(code) call per turn.",
+        transport="codex",
+    )
+    assert '{"accepted": true, "cell_id": ...}' in codex_adapted
+    assert "do not infer execution success or submit a second call" in codex_adapted
+    assert (
+        adapt_stateless_system_prompt(codex_adapted, transport="codex") == codex_adapted
+    )

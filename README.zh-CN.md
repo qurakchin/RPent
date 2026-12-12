@@ -47,7 +47,7 @@ RPent 面向以下四类用户：
 
 ## 最新动态
 
-- [2026/12] 🔥 新增无状态 PyRUA 模式（`--policy-mode stateless`），面向 `api` 和 `codex` 规划器提供每轮单 cell 的历史优先执行，并新增 `--model-settings` 支持覆盖 API 规划器的请求参数。详见 [PyRUA 指南](https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/pyrua.html) 与 [API 规划器指南](https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/configure_planner.html#planner-api)。
+- [2026/12] 🔥 新增无状态 PyRUA 模式（`--policy-mode stateless`），支持 `api` 与 `codex` 规划器。每轮从确定性结构化历史重建提示词，避免长程任务中的上下文膨胀与状态漂移；同时新增 `--model-settings`，支持覆盖 API 规划器的请求参数。详见 [无状态 PyRUA 指南](https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/pyrua.html#pyrua-stateless) 与 [API 规划器指南](https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/configure_planner.html#planner-api)。
 - [2026/12] 🔥 API 规划器（`--planner api`）新增分级上下文压缩：上下文占用达到窗口上限的 80% 时，先截断过长消息、去除重复文件读取并清理早期工具输出；若仍高于 80%，再总结前文。详见 [API 规划器指南](https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/configure_planner.html#planner-api)。
 - [2026/12] 🔥 新增 PyRUA 模式（`--policy-mode code`）：规划器可用 Python 根据工具返回结果动态编排后续动作，也可在支持的机器人上用 `--no-am` 跳过动作模型直接控制；搭配 DeepSeek V4.1 Flash 的 API 规划器在 LIBERO-PRO 上达到 **83.50%（668/800）** 成功率。详见 [PyRUA 指南](https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/pyrua.html)。
 - [2026/12] 🔥 统一 RoboTwin 2.0、LIBERO / LIBERO-PRO 与 RoboCasa365 的共享规划器提示词工作流。在每基准 20 cell（共 60 cell，API 规划器 + DeepSeek V4.1 Flash）评测中，任务成功率保持稳定（38/60 vs. 37/60），提示词总长度减少 **82.5%**，成功回合平均耗时降低 **18.5%**。详见[机器人提示词开发指南](https://rpent.readthedocs.io/zh-cn/latest/rst_source/development/add_robot.html#add-robot-prompts)。
@@ -84,6 +84,7 @@ RPent 面向以下四类用户：
     <tr>
       <td>
         <ul style="margin-left: 0; padding-left: 16px;">
+          <li><a href="https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/configure_planner.html#planner-api">API</a> ✅</li>
           <li><a href="https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/configure_planner.html#planner-claude-code">Claude Code</a> ✅</li>
           <li><a href="https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/configure_planner.html#planner-codex">Codex</a> ✅</li>
           <li><a href="https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/configure_planner.html#planner-gemini-cli">Gemini CLI</a> ✅</li>
@@ -92,7 +93,7 @@ RPent 面向以下四类用户：
           <li><b>策略模式</b>
             <ul>
               <li><a href="https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/pyrua.html">PyRUA 模式（<code>--policy-mode code</code>）</a>（可与上述规划器组合）✅</li>
-              <li><a href="https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/pyrua.html">无状态 PyRUA 模式（<code>--policy-mode stateless</code>）</a>（支持 <code>api</code> 与 <code>codex</code>）✅</li>
+              <li><a href="https://rpent.readthedocs.io/zh-cn/latest/rst_source/guides/pyrua.html#pyrua-stateless">无状态 PyRUA 模式（<code>--policy-mode stateless</code>）</a>（支持 <code>api</code> 与 <code>codex</code>）✅</li>
             </ul>
           </li>
         </ul>
