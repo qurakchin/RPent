@@ -46,9 +46,11 @@ Configuration depends on the backend:
 .. _planner-interaction:
 
 To add instructions during a run, use terminal ``--tui`` or ``--dashboard`` mode;
-all online planners support both. Claude Code, Codex, Gemini CLI, and OpenCode queue
-follow-ups by default, while ``api`` has a different terminal input flow. See
-:doc:`dashboard` for each mode's behavior and manual interruption.
+all online planners support both, except that ``--policy-mode stateless``
+supports neither (see :ref:`pyrua-stateless`). Claude Code, Codex, Gemini CLI,
+and OpenCode queue follow-ups by default, while ``api`` has a different terminal
+input flow. See :doc:`dashboard` for each mode's behavior and manual
+interruption.
 
 .. _planner-api:
 
@@ -102,8 +104,8 @@ detects the model's context length and falls back to 200K tokens when that
 length is unavailable; pass ``--context-window`` with an integer token count if
 your endpoint has a different limit. This 80% compaction does not apply under
 ``--policy-mode stateless``, which rebuilds each turn's prompt from the
-recorded history instead; there ``--context-window`` bounds the rebuilt prompt
-and also applies to ``codex`` (see :ref:`pyrua-stateless`).
+recorded history instead; there 70% of ``--context-window`` bounds the rebuilt
+prompt, and the flag also applies to ``codex`` (see :ref:`pyrua-stateless`).
 
 If the model supports only text, add ``--no-images``. The planner must then rely
 on textual state, which may reduce task performance.
@@ -403,7 +405,7 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - ``--max-tokens``
      - ``api`` only: token limit per response, default ``8192``.
    * - ``--context-window``
-     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. Outside stateless mode, ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable. Stateless uses it as the budget for each turn's rebuilt prompt, and without it ``api`` keeps the same default while ``codex`` sends the full history. Other planners reject this flag.
+     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. Outside stateless mode, ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable. Stateless uses 70% of it as a roughly estimated budget for each turn's rebuilt prompt, and without it ``api`` keeps the same default while ``codex`` sends the full history and logs a warning. Other planners reject this flag.
    * - ``--reasoning-effort``
      - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. API defaults to ``high``; others to ``none``.
 

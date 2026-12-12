@@ -80,17 +80,17 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 无状态模式
 ----------
 
-``--policy-mode stateless`` 让 PyRUA 逐轮推进。每一轮，RPent 都会重新拼一份提示词，内容包括任务说明、此前各轮 Python 代码的执行记录和当前观测；规划器在这一轮里最多提交一段 Python 代码。轮与轮之间不保留对话本身。
+``--policy-mode stateless`` 让 PyRUA 逐轮推进。每一轮，RPent 都会重新拼一份提示词，内容包括任务说明、此前各轮 Python 代码和顶层工具调用的执行记录，以及当前观测；规划器在这一轮里最多提交一段 Python 代码。轮与轮之间不保留对话本身。
 
-``--policy-mode stateless`` 只支持 ``api`` 和 ``codex`` 规划器，不能与 ``--explore`` 或 ``--tui`` 同用。``codex`` 的无状态运行没有交互通道，Dashboard 会拒绝启动，请从命令行运行。:ref:`沙箱 <pyrua-sandbox>`\ 、``--no-am``\ 、``--code-timeout-s`` 和 ``--code-max-calls`` 的用法与 ``code`` 模式一致；``--no-images`` 还会关闭每轮观测中附带的相机图像。
+``--policy-mode stateless`` 只支持 ``api`` 和 ``codex`` 规划器，不能与 ``--explore``\ 、``--tui`` 或 ``--dashboard`` 同用。无状态运行的每次请求都从记录重建，没有承接 Dashboard 操作员消息的交互通道，因此 RPent 在解析参数时就拒绝 ``--dashboard``\ ，此时机器人服务尚未启动；无状态运行请从命令行启动。:ref:`沙箱 <pyrua-sandbox>`\ 、``--no-am``\ 、``--code-timeout-s`` 和 ``--code-max-calls`` 的用法与 ``code`` 模式一致；``--no-images`` 还会关闭每轮观测中附带的相机图像。无状态模式每轮都会附带当前相机图像，不提供按需读图工具。
 
 Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下一轮依然可用。只有某段代码超时、被取消，或 Python worker 进程失败时，命名空间才会被重置；重置会记入规划器读到的执行历史，它由此可以判断之前的变量已经不存在。已经执行过的机器人动作不会回滚，继续操作前请先确认机器人当前状态。
 
-传入 ``--context-window`` 可把每轮重新拼出的提示词限制在 token 预算内：超出时 RPent 先压缩最早的历史记录，仍超出则整条丢弃，最新一条始终完整保留。不传该参数时，``api`` 使用模型的上下文长度（无法获取时回退到 200K token），``codex`` 则每轮都发送完整历史。
+传入 ``--context-window`` 可把每轮重新拼出的提示词限制在 token 预算内：预算取该值的 70%，token 数为粗略估算；超出时 RPent 先压缩最早的历史记录，仍超出则逐条丢弃最早的记录，最新一条始终完整保留，因此最新一条过长时仍可能超出预算。不传该参数时，``api`` 使用模型的上下文长度（无法获取时回退到 200K token），``codex`` 则每轮都发送完整历史并打印一条告警。
 
-``codex`` 的每一轮都运行在独立的临时线程中，宿主的 skills、记忆和联网搜索均被关闭，只暴露 RPent 的 ``python`` 工具。如果规划器连续多轮只回复文字而不提交代码，运行会在几轮之后结束，结束原因为 ``no_code_budget``\ 。
+``codex`` 的每一轮都运行在独立的临时线程中，宿主的 skills、记忆和联网搜索均被关闭，只暴露 RPent 的 ``python`` 工具。如果规划器连续 4 轮只回复文字而不提交代码，运行随之结束，结束原因为 ``no_code_budget``\ 。
 
-正因如此，有些机器人的运动或收尾必须先由操作员确认，而无状态 ``codex`` 只暴露 ``python`` 工具，够不到这些操作员工具，任务永远无法完成。RPent 会在启动时拒绝这种组合，并列出被拦下的操作员工具。这类机器人请改用 ``--planner api``\ ，或让 ``codex`` 以 ``code`` 模式运行。
+正因如此，有些机器人的运动或收尾必须先由操作员确认，而无状态 ``codex`` 只暴露 ``python`` 工具，无法调用这些操作员工具，任务永远无法完成。RPent 会在装配规划器策略时拒绝这种组合——此时机器人服务已经启动、第一轮尚未开始——并列出被拦下的操作员工具。这类机器人请改用 ``--planner api``\ ：该规划器把操作员工具作为顶层工具暴露，并把调用参数和答复记入轮历史；也可以让 ``codex`` 以 ``code`` 模式运行。
 
 .. code-block:: bash
 
@@ -100,7 +100,7 @@ Python 命名空间仍然跨轮保留：变量、辅助函数和 import 在下�
      --policy-mode stateless --context-window 200000 \
      --output-dir ./runs/pyrua-stateless
 
-``codex`` 运行会在输出目录写入 ``codex_*.txt`` 对话记录，并附带 ``.txt.stream.jsonl`` 和 ``.txt.last`` 两个附属文件；代码与执行结果仍按 :ref:`pyrua-run-records` 保存在 ``code_policy/`` 下。
+``codex`` 运行会在输出目录写入 ``codex_*.txt`` 对话记录，并附带 ``.txt.stream.jsonl``\ ；运行产生了最后一条助手消息时，还会写入 ``.txt.last``\ 。代码与执行结果仍按 :ref:`pyrua-run-records` 保存在 ``code_policy/`` 下。
 
 .. _pyrua-no-am:
 

@@ -38,7 +38,7 @@ RPent 可以直接调用模型 API，也可以通过 Claude Code、Codex 等工�
 
 .. _planner-interaction:
 
-如果需要在运行中补充指令，可使用终端 ``--tui`` 或 ``--dashboard``；所有在线规划器都支持这两种模式。其中 Claude Code、Codex、Gemini CLI 和 OpenCode 的追加消息默认排队，而 ``api`` 的终端交互方式有所不同；具体用法和手动中断方法见 :doc:`dashboard`。
+如果需要在运行中补充指令，可使用终端 ``--tui`` 或 ``--dashboard``；除 ``--policy-mode stateless`` 两者都不支持外，所有在线规划器都支持这两种模式（见 :ref:`pyrua-stateless`\ ）。其中 Claude Code、Codex、Gemini CLI 和 OpenCode 的追加消息默认排队，而 ``api`` 的终端交互方式有所不同；具体用法和手动中断方法见 :doc:`dashboard`。
 
 .. _planner-api:
 
@@ -83,7 +83,7 @@ API 规划器（直接调用模型 API）
 
 使用自定义服务时，设置表中的地址变量，或在检查和运行命令中都添加 ``--base-url``。两者同时设置时，以 ``--base-url`` 为准。
 
-对话较长时，``api`` 规划器（Pydantic AI）会在上下文占用达到窗口上限的 80% 时自动分级压缩。窗口上限默认识别模型的上下文长度，无法获取时回退到 200K token；若服务实际支持的上下文长度不同，可用 ``--context-window`` 传入整数 token 数。这套 80% 压缩不适用于 ``--policy-mode stateless``\ ：该模式每轮都从执行历史重新拼出提示词，``--context-window`` 限制的正是这份提示词，对 ``codex`` 同样生效（见 :ref:`pyrua-stateless`\ ）。
+对话较长时，``api`` 规划器（Pydantic AI）会在上下文占用达到窗口上限的 80% 时自动分级压缩。窗口上限默认识别模型的上下文长度，无法获取时回退到 200K token；若服务实际支持的上下文长度不同，可用 ``--context-window`` 传入整数 token 数。这套 80% 压缩不适用于 ``--policy-mode stateless``\ ：该模式每轮都从执行历史重新拼出提示词，``--context-window`` 的 70% 限制的正是这份提示词，对 ``codex`` 同样生效（见 :ref:`pyrua-stateless`\ ）。
 
 如果模型只支持文本，需加 ``--no-images``。规划器此时只能依赖文本状态，因此可能影响任务表现。
 
@@ -337,7 +337,7 @@ RPent 需要 OpenCode 的 ``acp`` 子命令支持 ``--pure``，已测试版本�
    * - ``--max-tokens``
      - 仅 ``api``：单次回复 token 上限，默认 ``8192``。
    * - ``--context-window``
-     - 适用于 ``api``\ ，以及配 ``--policy-mode stateless`` 的 ``codex``：上下文窗口上限（整数 token 数）。非无状态模式下，``api`` 在占用达上限的 80% 时触发压缩，默认识别模型的上下文长度，无法获取时回退到 200K token。无状态模式把该窗口上限当作每轮重新拼出的提示词的预算；不传该参数时，``api`` 沿用同一默认值，``codex`` 则每轮发送完整历史。其他规划器会拒绝此参数。
+     - 适用于 ``api``\ ，以及配 ``--policy-mode stateless`` 的 ``codex``：上下文窗口上限（整数 token 数）。非无状态模式下，``api`` 在占用达上限的 80% 时触发压缩，默认识别模型的上下文长度，无法获取时回退到 200K token。无状态模式把该窗口上限的 70% 当作每轮重新拼出的提示词的预算，token 数为粗略估算；不传该参数时，``api`` 沿用同一默认值，``codex`` 则每轮发送完整历史并打印一条告警。其他规划器会拒绝此参数。
    * - ``--reasoning-effort``
      - 可选 ``none``、``low``、``medium``、``high``、``xhigh``，实际支持取决于后端和模型。API 默认 ``high``，其余默认 ``none``。
 

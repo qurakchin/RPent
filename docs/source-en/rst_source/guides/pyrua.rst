@@ -109,15 +109,20 @@ Stateless Mode
 
 ``--policy-mode stateless`` advances PyRUA one turn at a time. Each turn RPent
 rebuilds one prompt from the task, the recorded history of earlier Python
-cells, and the current observation; the planner then submits at most one
-Python cell. The conversation itself is not carried from turn to turn.
+cells and top-level tool calls, and the current observation; the planner then
+submits at most one Python cell. The conversation itself is not carried from
+turn to turn.
 
 ``--policy-mode stateless`` supports the ``api`` and ``codex`` planners only,
-and cannot be combined with ``--explore`` or ``--tui``. A stateless ``codex``
-run has no interactive port, so the Dashboard rejects it; start it from the
-CLI. The :ref:`sandbox <pyrua-sandbox>`, ``--no-am``, ``--code-timeout-s``,
-and ``--code-max-calls`` work as in ``code`` mode. ``--no-images`` also omits
-the camera images that are otherwise attached to each turn's observation.
+and cannot be combined with ``--explore``, ``--tui``, or ``--dashboard``.
+Every request is rebuilt from recorded history, so a stateless run has no
+interactive port for the Dashboard's operator input; RPent rejects
+``--dashboard`` while it parses the options, before any robot service starts.
+Start a stateless run from the CLI. The :ref:`sandbox <pyrua-sandbox>`,
+``--no-am``, ``--code-timeout-s``, and ``--code-max-calls`` work as in ``code``
+mode. ``--no-images`` also omits the camera images that are otherwise attached
+to each turn's observation; stateless attaches the current camera images to
+every turn and exposes no on-demand image reader.
 
 The Python namespace still persists across turns: variables, helper functions,
 and imports remain available in the next turn. Only a cell that times out, is
@@ -127,22 +132,26 @@ variables are gone. Physical actions that already happened are never rolled
 back—check the robot state before continuing.
 
 Pass ``--context-window`` to keep each rebuilt prompt inside a token budget.
-RPent compacts the oldest history entries first, drops them if the prompt is
-still over budget, and always keeps the latest entry in full. Without this
-flag, ``api`` uses the model's context length, or 200K tokens when it is
-unavailable, and ``codex`` sends the full history on every turn.
+RPent uses 70% of that value as the budget and counts tokens with a rough
+estimate. It compacts the oldest history entries first, drops them if the
+prompt is still over budget, and always keeps the latest entry in full, so a
+long latest entry can exceed the budget. Without this flag, ``api`` uses the
+model's context length, or 200K tokens when it is unavailable, and ``codex``
+sends the full history on every turn and logs a warning.
 
 A stateless ``codex`` turn runs in an ephemeral thread with host skills,
 memories, and web search disabled and only RPent's ``python`` tool exposed.
-A run that keeps replying without submitting a cell ends after a few such
-turns, and its stop reason is ``no_code_budget``.
+A run that keeps replying without submitting a cell ends after four
+consecutive such turns, and its stop reason is ``no_code_budget``.
 
 Because of that restriction, a robot whose motion or ``finish`` waits for an
 operator answer cannot run under a stateless ``codex`` planner: the operator
 tools are unreachable from the exposed ``python`` tool, so the task could
-never complete. RPent refuses this combination at startup and names the
-operator tools it found. Run such a robot with ``--planner api``, or run
-``codex`` in ``code`` mode.
+never complete. RPent refuses this combination while it assembles the planner
+policy, after the robot services start and before the first turn, and names
+the operator tools it found. Run such a robot with ``--planner api``, which
+exposes the operator tools as top-level tools and records their answers in the
+turn history, or run ``codex`` in ``code`` mode.
 
 .. code-block:: bash
 
@@ -153,8 +162,9 @@ operator tools it found. Run such a robot with ``--planner api``, or run
      --output-dir ./runs/pyrua-stateless
 
 A ``codex`` run writes a ``codex_*.txt`` transcript in the output directory,
-with ``.txt.stream.jsonl`` and ``.txt.last`` sidecars; cell code and results
-stay under ``code_policy/`` as in :ref:`pyrua-run-records`.
+with a ``.txt.stream.jsonl`` sidecar and, when the run produced a final
+assistant message, a ``.txt.last`` sidecar; cell code and results stay under
+``code_policy/`` as in :ref:`pyrua-run-records`.
 
 .. _pyrua-no-am:
 

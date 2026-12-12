@@ -36,7 +36,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - RPent tool-call budget for the whole task. Follow-up messages and interrupts do not reset it; see :ref:`planner-limits`.
    * - ``--policy-mode``
      - ``tools``
-     - Set to ``code`` to let the planner call robot tools from Python, or to ``stateless`` to run one Python cell per turn from a rebuilt prompt (see :ref:`pyrua-stateless`). Neither can be combined with ``--explore`` or ``--planner flash``; ``stateless`` also requires ``api`` or ``codex`` and rejects ``--tui``. A stateless ``codex`` run must start from the CLI; the Dashboard rejects it. See :doc:`pyrua` for setup and supported planners.
+     - Set to ``code`` to let the planner call robot tools from Python, or to ``stateless`` to run one Python cell per turn from a rebuilt prompt (see :ref:`pyrua-stateless`). Neither can be combined with ``--explore`` or ``--planner flash``; ``stateless`` also requires ``api`` or ``codex`` and rejects ``--tui`` and ``--dashboard``. A stateless run must start from the CLI. See :doc:`pyrua` for setup and supported planners.
    * - ``--no-am``
      - ``false``
      - Skip the action model and expose the tools that work without it. Requires ``--policy-mode code`` or ``stateless`` (errors if passed alone). See :doc:`pyrua` for supported robots and simulators.
@@ -51,7 +51,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``api`` only: token limit per model response.
    * - ``--context-window``
      - ``—``
-     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. Outside stateless mode, ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable. Stateless uses it as the budget for each turn's rebuilt prompt, and without it ``api`` keeps the same default while ``codex`` sends the full history. Other planners reject this flag. See :ref:`planner-api`.
+     - ``api``, or ``codex`` with ``--policy-mode stateless``: context window limit in tokens. Outside stateless mode, ``api`` triggers compaction at 80% of the limit and defaults to the model's context length, or 200K tokens when unavailable. Stateless uses 70% of it as a roughly estimated budget for each turn's rebuilt prompt, and without it ``api`` keeps the same default while ``codex`` sends the full history and logs a warning. Other planners reject this flag. See :ref:`planner-api`.
    * - ``--reasoning-effort``
      - ``api``: ``high``; ``claude_code``, ``codex``, ``gemini_cli``, ``opencode``: ``none``
      - Reasoning effort for online planners:
@@ -278,7 +278,7 @@ environment, recording settings, and run outcome.
    * - ``code_policy/``
      - PyRUA code, results, and logs. See :ref:`pyrua-run-records`.
    * - ``codex_*.txt``
-     - ``--planner codex`` only: the rendered turn stream, with ``.txt.stream.jsonl`` (raw Codex events) and ``.txt.last`` (final assistant message) sidecars. Under ``--policy-mode stateless`` each turn is a separate ephemeral thread. See :ref:`pyrua-stateless`.
+     - ``--planner codex`` only: the rendered turn stream, with ``.txt.stream.jsonl`` (raw Codex events) and, when the run produced a final assistant message, ``.txt.last`` (final assistant message) sidecars. Under ``--policy-mode stateless`` each turn is a separate ephemeral thread. See :ref:`pyrua-stateless`.
    * - ``trajectories/<task_id>/``
      - Task records and attachments saved by ``--record-trajectory``. Exploration records are under each ``sessions/session_*/`` directory. See :doc:`flywheel`.
    * - ``episode.mp4``
