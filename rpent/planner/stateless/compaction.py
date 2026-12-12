@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, cast
 
 from pydantic_ai import (
@@ -25,6 +26,8 @@ from pydantic_ai import (
     ModelSettings,
     RunContext,
     TextPart,
+    ToolCallPart,
+    ToolReturnPart,
 )
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
@@ -33,7 +36,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.result import FinalResult
 from pydantic_graph import End
 
-from rpent.planner.stateless.history import HistoryStore
+from rpent.planner.stateless.history import HistoryStore, ToolCallRecord
 from rpent.planner.stateless.observation import ObservationCollector
 from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
 
@@ -41,6 +44,7 @@ _NO_CODE_RETRY_PROMPT = (
     "No Python cell was executed. Call the python tool to take action, or call "
     "robo.finish(...) inside Python when the task is complete."
 )
+_PYTHON_TOOL = "python"
 
 
 def _extract_plain_text(node: AgentNode[Any], result: End[FinalResult[Any]]) -> str:
@@ -59,6 +63,23 @@ def _extract_plain_text(node: AgentNode[Any], result: End[FinalResult[Any]]) -> 
         if chunks:
             return "\n".join(chunks)
     return ""
+
+
+def _render_tool_content(content: Any) -> str:
+    """Render a tool return payload as text, naming images instead of inlining them."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        chunks: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                chunks.append(item)
+            elif isinstance(item, BinaryContent):
+                chunks.append("[image attached to the tool result]")
+            else:
+                chunks.append(json.dumps(item, ensure_ascii=False, default=str))
+        return "\n".join(chunks)
+    return json.dumps(content, ensure_ascii=False, default=str)
 
 
 class StatelessCompaction(AbstractCapability[Any]):
@@ -115,6 +136,33 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Detach the cell-record callback from the underlying policy toolkit."""
         self._policy_tools.set_cell_callback(None)
 
+    def _record_tool_calls(self, node: CallToolsNode, result: ModelRequestNode) -> None:
+        """Keep top-level tool calls and their results in the rebuilt history.
+
+        Every request is rebuilt from ``HistoryStore`` alone, so a call made
+        outside a Python cell would otherwise vanish: the planner would never
+        see the answer it asked for. Python cells are already recorded through
+        the cell callback and are skipped here.
+        """
+        calls = {
+            part.tool_call_id: part
+            for part in node.model_response.parts
+            if isinstance(part, ToolCallPart)
+        }
+        for part in result.request.parts:
+            if not isinstance(part, ToolReturnPart) or part.tool_name == _PYTHON_TOOL:
+                continue
+            call = calls.get(part.tool_call_id)
+            arguments = call.args_as_dict() if call is not None else {}
+            self._history.append_tool_call(
+                ToolCallRecord(
+                    turn=self._turn,
+                    tool_name=part.tool_name,
+                    arguments=json.dumps(arguments, ensure_ascii=False, default=str),
+                    result=_render_tool_content(part.content),
+                )
+            )
+
     async def before_model_request(
         self,
         ctx: RunContext[Any],
@@ -168,6 +216,8 @@ class StatelessCompaction(AbstractCapability[Any]):
         """Short-circuit after finish and retry plain-text no-code responses."""
         del ctx
         if isinstance(node, CallToolsNode):
+            if isinstance(result, ModelRequestNode):
+                self._record_tool_calls(node, result)
             if self._policy_tools.cells_in_turn > 0:
                 self._no_code_retries = 0
             if self._policy_tools.finish_result is not None:

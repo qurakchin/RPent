@@ -179,6 +179,34 @@ def _make_stateless_toolkit(
     return policy_tools, state, fake_session
 
 
+class _OperatorRobotToolkit(_FakeRobotToolkit):
+    """A robot that gates motion and finish on an operator answer."""
+
+    def _register_common_tools(self) -> None:
+        super()._register_common_tools()
+        self.add_tool(
+            declare_tool(name="request_operator_verdict")(self.request_operator_verdict)
+        )
+
+    def request_operator_verdict(self, reason: str) -> ToolResult:
+        return ToolResult(data={"verdict": "success", "reason": reason})
+
+
+def _make_operator_toolkit(
+    tmp_path: Path,
+) -> tuple[StatelessCodePolicyTools, _OperatorRobotToolkit, _FakeCodeSession]:
+    state = _FakeEnvState(include_image=False)
+    robot = _OperatorRobotToolkit(state=state)
+    policy_tools = StatelessCodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        include_images=False,
+    )
+    fake_session = _FakeCodeSession(policy_tools, state)
+    policy_tools._session = fake_session  # type: ignore[assignment]
+    return policy_tools, robot, fake_session
+
+
 @pytest.fixture(autouse=True)
 def _local_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("rpent.tools.toolkit.substitute", lambda value: value)
@@ -379,6 +407,8 @@ def test_stateless_no_code_retry_records_notes_and_stops_when_exhausted(
     assert result.finish_result is None
     assert result.error is None
     assert result.stop_reason == "no_code_budget"
+    # A budget stop must be distinguishable from a successful run downstream.
+    assert result.stop_info == {"reason": "no_code_budget", "category": "budget"}
     # Subsequent turns include earlier assistant notes in Execution History.
     assert "### Turn 1 — Assistant Note" in seen_texts[1]
     assert "thinking without code #1" in seen_texts[1]
@@ -481,3 +511,48 @@ def test_stateless_cancellation_stops_cleanly(tmp_path: Path) -> None:
 
     assert calls == 1
     assert policy_tools._on_cell_record is None
+
+
+def test_stateless_records_top_level_tool_calls_in_rebuilt_history(
+    tmp_path: Path,
+) -> None:
+    """A top-level operator call and its answer must survive into the next turn."""
+    policy_tools, robot, _ = _make_operator_toolkit(tmp_path)
+    seen_texts: list[str] = []
+
+    async def respond(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del info
+        text, _ = _extract_user_text_and_images(messages[0])
+        seen_texts.append(text)
+        if len(seen_texts) == 1:
+            yield {
+                0: DeltaToolCall(
+                    name="request_operator_verdict",
+                    json_args=json.dumps({"reason": "scene restored"}),
+                )
+            }
+        else:
+            yield _python_delta("robo.finish(status='success', summary='done')")
+
+    planner = ApiAgentLoop(
+        model=FunctionModel(stream_function=respond),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=6,
+    )
+
+    assert result.finish_result is not None
+    assert ("request_operator_verdict", {"reason": "scene restored"}) in robot.calls
+    assert len(seen_texts) == 2
+    turn2 = seen_texts[1]
+    assert "### Turn 1 — Tool Call `request_operator_verdict`" in turn2
+    assert '"reason": "scene restored"' in turn2
+    assert '"verdict": "success"' in turn2

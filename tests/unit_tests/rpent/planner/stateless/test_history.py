@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from rpent.planner.stateless.history import CellRecord, HistoryStore
+from rpent.planner.stateless.history import CellRecord, HistoryStore, ToolCallRecord
 
 
 def test_render_empty_history_and_observation_defaults() -> None:
@@ -179,3 +179,75 @@ def test_context_window_budget_compacts_then_drops_oldest_deterministically() ->
     assert "### Turn 5 — Cell 6 (epoch=0, calls=5, status=ok)" in dropped
     assert "val_5 = " in dropped
     assert "Turn 0, Cell 1" not in dropped
+
+
+def test_render_tool_calls_in_timeline_order_with_cells_and_notes() -> None:
+    store = HistoryStore()
+    store.append_tool_call(
+        ToolCallRecord(
+            turn=1,
+            tool_name="request_operator_verdict",
+            arguments='{"reason": "scene restored"}',
+            result='{"verdict": "success"}',
+        )
+    )
+    store.append_cell(
+        CellRecord(
+            turn=2,
+            cell=1,
+            namespace_epoch=0,
+            code="robo.move_to(xyz=[0.1, 0.2, 0.3])",
+            stdout="moved\n",
+            primitive_call_count=1,
+        )
+    )
+    store.append_note(3, "Waiting for the operator.")
+    store.append_tool_call(
+        ToolCallRecord(
+            turn=3,
+            tool_name="request_scene_reset",
+            arguments="{}",
+            result='{"reset": true}',
+        )
+    )
+
+    assert len(store.tool_calls) == 2
+    rendered = store.render_history_first_prompt(
+        task_prompt="Stack blocks.",
+        observation_summary="step=4",
+        current_turn=4,
+    )
+
+    idx_verdict = rendered.index("### Turn 1 — Tool Call `request_operator_verdict`")
+    idx_cell = rendered.index("### Turn 2 — Cell 1 (epoch=0, calls=1, status=ok)")
+    idx_note = rendered.index("### Turn 3 — Assistant Note\nWaiting for the operator.")
+    idx_reset = rendered.index("### Turn 3 — Tool Call `request_scene_reset`")
+    assert idx_verdict < idx_cell < idx_note < idx_reset
+    assert '**arguments:** `{"reason": "scene restored"}`' in rendered
+    assert '**result:** `{"verdict": "success"}`' in rendered
+
+
+def test_tool_call_entries_take_part_in_the_context_budget() -> None:
+    store = HistoryStore()
+    for turn in range(4):
+        store.append_tool_call(
+            ToolCallRecord(
+                turn=turn,
+                tool_name="request_operator_verdict",
+                arguments='{"reason": "' + (chr(ord("a") + turn) * 300) + '"}',
+                result="y" * 300,
+            )
+        )
+
+    rendered = store.render_history_first_prompt(
+        task_prompt="Keep moving carefully.",
+        observation_summary="latest observation payload",
+        current_turn=4,
+        context_window=400,
+    )
+
+    # The oldest call cannot stay in full under this budget, and the newest one
+    # is never shortened.
+    assert "a" * 300 not in rendered
+    assert "### Turn 3 — Tool Call `request_operator_verdict`" in rendered
+    assert "d" * 300 in rendered

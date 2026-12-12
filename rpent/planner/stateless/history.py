@@ -47,6 +47,24 @@ class CellRecord:
     last_tool_result: dict[str, Any] | None = None
 
 
+@dataclass
+class ToolCallRecord:
+    """Recorded top-level tool call and its result from one stateless turn.
+
+    A stateless request is rebuilt from history alone, so a call the planner
+    made outside a Python cell has to be stored here for the next turn to see
+    both the arguments it sent and the answer it received.
+    """
+
+    turn: int
+    tool_name: str
+    arguments: str
+    result: str
+
+
+_Entry = CellRecord | ToolCallRecord | tuple[int, str]
+
+
 def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -126,17 +144,57 @@ def _render_cell_compact(record: CellRecord) -> str:
     )
 
 
+def _render_tool_call_full(record: ToolCallRecord) -> str:
+    return (
+        f"### Turn {record.turn} — Tool Call `{record.tool_name}`\n"
+        f"**arguments:** `{_truncate(record.arguments, _MAX_RESULT_CHARS)}`\n"
+        f"**result:** `{_truncate(record.result, _MAX_RESULT_CHARS)}`"
+    )
+
+
+def _render_tool_call_compact(record: ToolCallRecord) -> str:
+    return (
+        f"- Turn {record.turn}, tool call `{record.tool_name}`: "
+        "[omitted for context budget]"
+    )
+
+
+def _render_entry_full(entry: _Entry) -> str:
+    if isinstance(entry, CellRecord):
+        return _render_cell_full(entry)
+    if isinstance(entry, ToolCallRecord):
+        return _render_tool_call_full(entry)
+    return (
+        f"### Turn {entry[0]} — Assistant Note\n"
+        f"{_truncate(entry[1], _MAX_OUTPUT_CHARS)}"
+    )
+
+
+def _render_entry_compact(entry: _Entry) -> str:
+    if isinstance(entry, CellRecord):
+        return _render_cell_compact(entry)
+    if isinstance(entry, ToolCallRecord):
+        return _render_tool_call_compact(entry)
+    return f"- Turn {entry[0]} assistant note: [omitted for context budget]"
+
+
 class HistoryStore:
-    """In-memory store of executed cells and no-code assistant notes."""
+    """In-memory store of executed cells, tool calls, and no-code notes."""
 
     def __init__(self) -> None:
         self.records: list[CellRecord] = []
         self.notes: list[tuple[int, str]] = []
-        self._timeline: list[tuple[int, int, CellRecord | tuple[int, str]]] = []
+        self.tool_calls: list[ToolCallRecord] = []
+        self._timeline: list[tuple[int, int, _Entry]] = []
 
     def append_cell(self, record: CellRecord) -> None:
         """Record an executed Python cell."""
         self.records.append(record)
+        self._timeline.append((record.turn, len(self._timeline), record))
+
+    def append_tool_call(self, record: ToolCallRecord) -> None:
+        """Record a top-level tool call and the result the planner received."""
+        self.tool_calls.append(record)
         self._timeline.append((record.turn, len(self._timeline), record))
 
     def append_note(self, turn: int, note: str) -> None:
@@ -161,21 +219,8 @@ class HistoryStore:
         ordered = [
             item for _, _, item in sorted(self._timeline, key=lambda x: (x[0], x[1]))
         ]
-        full_blocks = [
-            _render_cell_full(item)
-            if isinstance(item, CellRecord)
-            else (
-                f"### Turn {item[0]} — Assistant Note\n"
-                f"{_truncate(item[1], _MAX_OUTPUT_CHARS)}"
-            )
-            for item in ordered
-        ]
-        compact_blocks = [
-            _render_cell_compact(item)
-            if isinstance(item, CellRecord)
-            else f"- Turn {item[0]} assistant note: [omitted for context budget]"
-            for item in ordered
-        ]
+        full_blocks = [_render_entry_full(item) for item in ordered]
+        compact_blocks = [_render_entry_compact(item) for item in ordered]
 
         obs_body = observation_summary.strip() or "(no observation recorded)"
         if image_count > 0:
