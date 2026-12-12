@@ -6466,3 +6466,93 @@ def test_codex_stateless_report_includes_codex_trace_and_finalizes_once(
         (tmp_path / "stateless" / "report.json").read_text(encoding="utf-8")
     )
     assert report["stats"]["codex_trace"] == result.stats["codex_trace"]
+
+
+def test_build_stateless_codex_config_skips_model_catalog_when_output_dir_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R15-03: output_dir=None must not write model-catalog.json into cwd."""
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "models_cache.json").write_text(
+        json.dumps({"models": [{"slug": "gpt-5-codex"}]}),
+        encoding="utf-8",
+    )
+    cwd_dir = tmp_path / "user_workspace"
+    cwd_dir.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    cfg = build_stateless_codex_config(
+        mcp_url="http://127.0.0.1:12345/mcp/",
+        base_url=None,
+        api_key=None,
+        cwd=str(cwd_dir),
+        model="gpt-5-codex",
+        output_dir=None,
+    )
+
+    assert not (cwd_dir / "model-catalog.json").exists()
+    assert not any(
+        item.startswith("model_catalog_json=") for item in (cfg.config_overrides or ())
+    )
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_interrupt_once_resets_flag_on_cancel_during_interrupt(
+    tmp_path: Path,
+) -> None:
+    """R15-08: CancelledError during _safe_interrupt resets interrupt_sent so cleanup retries interrupt."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    interrupt_started = asyncio.Event()
+    interrupt_calls = 0
+
+    class _CancelRaceTurn(_ScriptedTurn):
+        async def interrupt(self) -> None:
+            nonlocal interrupt_calls
+            interrupt_calls += 1
+            if interrupt_calls == 1:
+                interrupt_started.set()
+                await asyncio.Event().wait()
+
+    def handle_turn(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.move_arm()"
+
+        async def stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _token_usage_event(inp=10, out=5)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _CancelRaceTurn(stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_turn)
+
+    run_task = asyncio.create_task(
+        run_stateless_codex(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=2,
+            output_dir=tmp_path,
+            dashboard_events=NullDashboardEventSink(),
+            cwd=str(tmp_path),
+            thread_options={"model": "fake-codex"},
+            turn_options={"model": "fake-codex"},
+            no_images=True,
+            retry_budget=_fast_retry_budget(),
+        )
+    )
+    try:
+        await asyncio.wait_for(interrupt_started.wait(), timeout=5.0)
+        run_task.cancel()
+        result = await asyncio.wait_for(run_task, timeout=5.0)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+    assert result.stop_reason == "cancelled"
+    assert interrupt_calls >= 2

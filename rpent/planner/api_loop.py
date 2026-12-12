@@ -183,8 +183,14 @@ class ApiAgentLoop(Planner):
             raise ValueError("timeout_s must be positive and finite")
         if context_window is not None and context_window < 1:
             raise ValueError("context_window must be positive")
-        if retry_backoffs_s is not None and any(b < 0 for b in retry_backoffs_s):
-            raise ValueError("retry_backoffs_s values must be non-negative")
+        if retry_backoffs_s is not None and any(
+            isinstance(b, bool)
+            or not isinstance(b, (int, float))
+            or not math.isfinite(b)
+            or b < 0
+            for b in retry_backoffs_s
+        ):
+            raise ValueError("retry_backoffs_s values must be finite and non-negative")
         if (
             not stateless
             and model_overrides is not None

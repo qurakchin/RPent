@@ -85,7 +85,7 @@ def _sanitize_json_value(value: Any) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, Mapping):
-        return {key: _sanitize_json_value(item) for key, item in value.items()}
+        return {str(key): _sanitize_json_value(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_sanitize_json_value(item) for item in value]
     if isinstance(value, tuple):
@@ -103,7 +103,10 @@ def _sanitize_json_value(value: Any) -> Any:
             except Exception:
                 return _format_array_placeholder(value)
         return _format_array_placeholder(value)
-    return deepcopy(value)
+    try:
+        return deepcopy(value)
+    except Exception:
+        return str(value)
 
 
 _MAX_INLINE_ARRAY_SIZE = 64
@@ -132,9 +135,9 @@ def _strip_bulky_fields(value: Any) -> Any:
         return str(value)
     if isinstance(value, Mapping):
         return {
-            key: _strip_bulky_fields(item)
+            str(key): _strip_bulky_fields(item)
             for key, item in value.items()
-            if key not in _BULKY_RESULT_KEYS
+            if str(key) not in _BULKY_RESULT_KEYS
         }
     if isinstance(value, list):
         return [_strip_bulky_fields(item) for item in value]
@@ -153,7 +156,10 @@ def _strip_bulky_fields(value: Any) -> Any:
             except Exception:
                 return _format_array_placeholder(value)
         return _format_array_placeholder(value)
-    return deepcopy(value)
+    try:
+        return deepcopy(value)
+    except Exception:
+        return str(value)
 
 
 def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
@@ -169,8 +175,9 @@ def _project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
     act: dict[str, Any] = {"primitive": tool_name}
     if isinstance(arguments, Mapping):
         for key, value in arguments.items():
-            if key != "primitive":
-                act[key] = _sanitize_json_value(value)
+            key_str = str(key)
+            if key_str != "primitive":
+                act[key_str] = _sanitize_json_value(value)
 
     if "result" in call:
         raw = call["result"]
@@ -378,7 +385,7 @@ def render_history_first_prompt(
     max_cells = int(limits_dict.get("max_cells", max_turns))
     cells_executed = history.cell_count
     obs_payload: Any = (
-        deepcopy(observation.state)
+        _sanitize_json_value(observation.state)
         if observation.state is not None
         else observation.text
     )

@@ -340,11 +340,11 @@ def build_stateless_codex_config(
     skills_override = _disabled_host_skills_override(cwd)
     catalog = (
         _pin_model_catalog(
-            output_dir or Path(cwd),
+            output_dir,
             model,
             codex_bin=getattr(base_cfg, "codex_bin", None),
         )
-        if base_url is None and model
+        if base_url is None and model and output_dir is not None
         else None
     )
     existing = tuple(
@@ -1480,8 +1480,12 @@ async def _execute_ephemeral_turn(
         nonlocal interrupt_sent, cleanup_incomplete
         if not interrupt_sent and turn_handle is not None:
             interrupt_sent = True
-            if not await _safe_interrupt(turn_handle):
-                cleanup_incomplete = True
+            try:
+                if not await _safe_interrupt(turn_handle):
+                    cleanup_incomplete = True
+            except asyncio.CancelledError:
+                interrupt_sent = False
+                raise
 
     async def _interrupt_post_accept() -> None:
         nonlocal pending_int_deadline, post_int_deadline, interrupted_after_accept

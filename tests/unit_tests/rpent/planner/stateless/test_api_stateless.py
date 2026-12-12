@@ -5063,3 +5063,31 @@ def test_call_tools_wall_timeout_vs_external_cancel_race(
     assert res_cancel.stop_reason == "cancelled"
     assert res_cancel.stop_info is not None
     assert res_cancel.stop_info["category"] == "cancelled"
+
+
+def test_api_agent_loop_rejects_non_finite_or_bool_retry_backoffs() -> None:
+    """R15-09: ApiAgentLoop rejects NaN, Inf, bool, negative, and non-numeric retry_backoffs_s values."""
+
+    async def _noop(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.noop()")
+
+    model = FunctionModel(stream_function=_noop)
+    for bad in (
+        (float("nan"),),
+        (float("inf"),),
+        (float("-inf"),),
+        (True,),
+        (False,),
+        (-0.1,),
+        ("1.0",),
+    ):
+        with pytest.raises(ValueError, match="retry_backoffs_s"):
+            ApiAgentLoop(
+                model=model,
+                dashboard_events=NullDashboardEventSink(),
+                stateless=True,
+                retry_backoffs_s=bad,  # type: ignore[arg-type]
+            )

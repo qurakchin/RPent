@@ -625,3 +625,60 @@ def test_history_sanitizes_bulky_bytes_and_ndarrays_in_call_arguments() -> None:
     assert act["payload"] == "<bytes len=6>"
     assert act["image"] == "front_cam"
     assert act["vec"] == [1, 2, 3]
+
+
+def test_history_sanitizes_non_string_mapping_keys_and_non_deepcopyable_values() -> (
+    None
+):
+    """R15-07: mixed/non-string mapping keys and non-deepcopyable objects do not crash JSON rendering."""
+    from pathlib import Path
+
+    class _NoDeepCopy:
+        def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+            del memo
+            raise TypeError("cannot deepcopy _NoDeepCopy")
+
+        def __str__(self) -> str:
+            return "<opaque-handle>"
+
+    store = HistoryStore()
+    store.append_cell(
+        CellRecord(
+            cell_id=1,
+            turn=1,
+            code="robo.inspect(cfg={0: 'a', 'b': 1})",
+            calls=(
+                {
+                    "tool": "inspect",
+                    "arguments": {
+                        "cfg": {0: "a", "b": 1, (1, 2): Path("/tmp/demo")},
+                        "handle": _NoDeepCopy(),
+                    },
+                    "result": {
+                        "ok": True,
+                        "image": "should-be-stripped",
+                        "nested": {1: "one", "two": _NoDeepCopy()},
+                    },
+                },
+            ),
+        )
+    )
+    obs = ObservationSnapshot(
+        state={"step": 1, (3, 4): _NoDeepCopy()},
+        text="obs",
+    )
+    rendered = render_history_first_prompt(
+        task_prompt="Inspect state",
+        history=store,
+        observation=obs,
+        turn=2,
+        max_turns=5,
+    )
+    _, entries, current_ctx, _ = _parse_rendered_prompt(rendered)
+    act = entries[0]["act_feedback"][0]["act"]
+    res = entries[0]["act_feedback"][0]["result"]
+    assert act["cfg"] == {"0": "a", "b": 1, "(1, 2)": "/tmp/demo"}
+    assert act["handle"] == "<opaque-handle>"
+    assert "image" not in res
+    assert res["nested"] == {"1": "one", "two": "<opaque-handle>"}
+    assert current_ctx["observation"]["(3, 4)"] == "<opaque-handle>"
