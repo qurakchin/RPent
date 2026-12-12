@@ -1376,3 +1376,25 @@ def test_stateless_policy_tools_pre_start_exception_does_not_mark_execution_unce
     with pytest.raises(RuntimeError, match="Code session is closed"):
         policy.python("x = 1")
     assert policy.execution_uncertain is False
+
+
+def test_stateless_policy_tools_close_unreaped_custom_session_without_timeout_kwarg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R13-12: close() in unreaped path calls custom session.close() without timeout_s kwarg."""
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+
+    closed = False
+
+    class _CustomSession:
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    policy._session.close()
+    policy._session = _CustomSession()  # type: ignore[assignment]
+    policy.mark_worker_unreaped()
+    policy.close()
+    assert closed is True

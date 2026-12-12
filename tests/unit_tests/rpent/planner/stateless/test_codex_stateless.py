@@ -6193,3 +6193,107 @@ def test_reject_host_mcp_servers_handles_non_utf8_config_toml(
     with pytest.raises(RuntimeError, match="CODEX_HOME") as exc_info:
         codex_driver._reject_host_mcp_servers(str(tmp_path))
     assert str(bad_cfg) in str(exc_info.value)
+
+
+def test_codex_stateless_no_code_extra_instruction_uses_codex_mcp_tool_name() -> None:
+    """R13-08: _NO_CODE_EXTRA_INSTRUCTION references tools.mcp__rpent__python to match system prompt."""
+    assert "`tools.mcp__rpent__python`" in codex_driver._NO_CODE_EXTRA_INSTRUCTION
+    assert "`python`" not in codex_driver._NO_CODE_EXTRA_INSTRUCTION
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_default_retry_budget_uses_entry_started_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R13-14: default RetryBudget constructed in run_stateless_codex receives started=started_at."""
+    captured_started: list[float] = []
+    orig_retry_budget = codex_driver.RetryBudget
+
+    def _spy_budget(*args: Any, **kwargs: Any) -> Any:
+        captured_started.append(kwargs.get("started"))
+        return orig_retry_budget(*args, **kwargs)
+
+    monkeypatch.setattr(codex_driver, "RetryBudget", _spy_budget)
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    def handle_finish(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+        code = "robo.finish(status='success', summary='done')"
+
+        async def _stream() -> AsyncIterator[dict[str, Any]]:
+            _submit_via_mcp(code)
+            yield _mcp_python_completed_event(code)
+            yield _turn_completed_event("interrupted")
+
+        return _ScriptedTurn(_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_finish)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        timeout_s=30.0,
+    )
+    assert result.stop_reason == "finish"
+    assert len(captured_started) == 1
+    assert isinstance(captured_started[0], float)
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_wall_timeout_race_with_external_stop_prefers_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R13-03: if AsyncTimeout expires while external cancellation is set (Py3.10 race), classify as cancelled."""
+    from rpent.planner.base import PlannerCancellation
+    from rpent.planner.stateless.observation import ObservationCollector
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    cancellation = PlannerCancellation()
+
+    class _RacyAsyncTimeout:
+        def __init__(self, delay: float | None) -> None:
+            self._delay = delay
+
+        def expired(self) -> bool:
+            return True
+
+        async def __aenter__(self) -> _RacyAsyncTimeout:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+            del exc_type, exc_val, exc_tb
+            return False
+
+    def _trigger_both(self: Any) -> Any:
+        del self
+        cancellation.cancel()
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(codex_driver, "AsyncTimeout", _RacyAsyncTimeout)
+    monkeypatch.setattr(ObservationCollector, "collect", _trigger_both)
+
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cancellation=cancellation,
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        timeout_s=30.0,
+    )
+    assert result.stop_reason == "cancelled"

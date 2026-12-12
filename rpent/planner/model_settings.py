@@ -95,7 +95,7 @@ def parse_model_settings(
                 raise ValueError(f"--model-settings file not found: {path}")
             try:
                 text = path.read_text(encoding="utf-8")
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 raise ValueError(
                     f"failed to read --model-settings file {path}: {exc}"
                 ) from exc

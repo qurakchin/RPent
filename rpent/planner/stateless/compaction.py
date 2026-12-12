@@ -30,6 +30,7 @@ from pydantic_ai import (
     ModelRequestNode,
     ModelRetry,
     ModelSettings,
+    RunCancelled,
     RunContext,
     TextPart,
     ToolCallPart,
@@ -1133,6 +1134,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                 is_capacity_error=_is_capacity_error,
                 has_executed_cells=lambda: len(self._history.records) > 0,
                 max_backoff_deadline_s=self._turn_deadline if self._in_repair else None,
+                cancel_exceptions=(RunCancelled,),
             )
         finally:
             self._in_node_retry = False
@@ -1199,6 +1201,8 @@ class StatelessCompaction(AbstractCapability[Any]):
                     except (asyncio.TimeoutError, TimeoutError):
                         if not obs_wall_cm.expired():
                             raise
+                        if self._retry_budget.is_stopped():
+                            raise asyncio.CancelledError from None
                         return await self._terminate_wall_budget_timeout(
                             phase="observation", cancel_active=True
                         )
@@ -1206,7 +1210,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                     snapshot = await asyncio.to_thread(
                         self._observation_collector.collect
                     )
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, RunCancelled):
                 self._save_early_stop_turn(
                     stop_reason="cancelled",
                     error=None,
@@ -1337,7 +1341,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                     result = await handler(node)
             else:
                 result = await handler(node)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, RunCancelled):
             if isinstance(node, (ModelRequestNode, CallToolsNode)) and self._turn > 0:
                 self._save_early_stop_turn(
                     stop_reason="cancelled",

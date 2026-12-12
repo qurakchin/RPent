@@ -393,3 +393,14 @@ def test_build_model_settings_for_generic_anthropic_and_openai_models() -> None:
     # Confirm type imports are referenced cleanly.
     assert AnthropicModelSettings is not None
     assert OpenAIChatModelSettings is not None
+
+
+def test_parse_model_settings_file_invalid_utf8_raises_value_error_with_path(
+    tmp_path: Path,
+) -> None:
+    """R13-13: invalid UTF-8 @file raises ValueError with path context instead of UnicodeDecodeError."""
+    bad_file = tmp_path / "bad_settings.json"
+    bad_file.write_bytes(b"\xff\xfe\x00\x01")
+    with pytest.raises(ValueError, match="failed to read --model-settings file") as exc:
+        parse_model_settings(f"@{bad_file}")
+    assert str(bad_file) in str(exc.value)

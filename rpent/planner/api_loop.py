@@ -522,13 +522,17 @@ class ApiAgentLoop(Planner):
             else:
                 logger.exception("Harness planner failed")
         finally:
-            if run_task is not None and not run_task.done():
-                run_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await _wait_for_cleanup(run_task)
-            if stateless_compaction is not None:
-                stateless_compaction.close()
-            session.emit_usage()
+            try:
+                if run_task is not None and not run_task.done():
+                    run_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await _wait_for_cleanup(run_task)
+            except Exception as exc:
+                session.record_failure(exc, cleanup=True)
+            finally:
+                if stateless_compaction is not None:
+                    stateless_compaction.close()
+                session.emit_usage()
         finish_result = (
             adapter.finish_result
             or (

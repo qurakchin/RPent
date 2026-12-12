@@ -4666,3 +4666,237 @@ def test_stateless_api_no_code_exhaustion_preserves_turn_context_in_artifact(
     assert turn_json["images"] == []
     assert turn_json["submission_attempts"] == []
     assert turn_json["cells_in_turn"] == 0
+
+
+def test_stateless_api_run_cancelled_records_cancelled_turn_and_retry_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R13-02: RunCancelled during observation, ModelRequestNode, or CallToolsNode records stop_reason='cancelled'."""
+    from pydantic_ai import RunCancelled
+
+    # Case 1: RunCancelled during observation collection.
+    policy_obs, _, _, _ = _make_stateless_toolkit(tmp_path / "obs", include_image=False)
+
+    def _obs_cancel(self: Any) -> Any:
+        del self
+        raise RunCancelled("interrupted during observation")
+
+    async def _unused(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='unused')")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ObservationCollector, "collect", _obs_cancel)
+        res_obs = ApiAgentLoop(
+            model=FunctionModel(stream_function=_unused),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+            no_images=True,
+        ).solve(
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_obs,
+            max_turns=2,
+        )
+    assert res_obs.stop_reason == "cancelled"
+    obs_turn = json.loads(
+        (tmp_path / "obs" / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert obs_turn["stop_reason"] == "cancelled"
+    assert obs_turn["error"] is None
+
+    # Case 2: RunCancelled during ModelRequestNode.
+    policy_req, _, _, _ = _make_stateless_toolkit(tmp_path / "req", include_image=False)
+
+    async def _req_cancel(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        if False:
+            yield {}
+        raise RunCancelled("interrupted during model request")
+
+    res_req = ApiAgentLoop(
+        model=FunctionModel(stream_function=_req_cancel),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_req,
+        max_turns=2,
+    )
+    assert res_req.stop_reason == "cancelled"
+    req_turn = json.loads(
+        (tmp_path / "req" / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert req_turn["stop_reason"] == "cancelled"
+    assert req_turn["error"] is None
+
+    # Case 3: RunCancelled raised from CallToolsNode handler saves turn_0001.json as cancelled.
+    from pydantic_ai import CallToolsNode
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+    policy_tool, _, _, _ = _make_stateless_toolkit(
+        tmp_path / "tool", include_image=False
+    )
+    collector_tool = ObservationCollector(
+        policy_tool, no_images=True, policy_tools=policy_tool
+    )
+    compaction_tool = StatelessCompaction(
+        policy_tools=policy_tool,
+        observation_collector=collector_tool,
+        task_prompt=TASK_PROMPT,
+        system_prompt=SYSTEM_PROMPT,
+        output_dir=tmp_path / "tool",
+    )
+    compaction_tool._turn = 1
+    compaction_tool._turn_started = 0.0
+
+    async def _raise_run_cancelled(_node: Any) -> Any:
+        raise RunCancelled("interrupted during CallToolsNode")
+
+    call_node = CallToolsNode(
+        model_response=ModelResponse(
+            parts=[ToolCallPart(tool_name="python", args={"code": "robo.read_pose()"})]
+        )
+    )
+    with pytest.raises(RunCancelled):
+        asyncio.run(
+            compaction_tool.wrap_node_run(
+                None,  # type: ignore[arg-type]
+                node=call_node,
+                handler=_raise_run_cancelled,
+            )
+        )
+    tool_turn = json.loads(
+        (tmp_path / "tool" / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert tool_turn["stop_reason"] == "cancelled"
+    assert tool_turn["error"] is None
+
+
+def test_stateless_api_wall_timeout_race_with_external_stop_prefers_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R13-03: if AsyncTimeout expires while budget.is_stopped() is True (Py3.10 race), classify as cancelled."""
+    import rpent.planner.stateless.compaction as compaction_mod
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    cancellation = PlannerCancellation()
+
+    class _RacyAsyncTimeout:
+        def __init__(self, delay: float | None) -> None:
+            self._delay = delay
+            self._expired = False
+
+        def expired(self) -> bool:
+            return self._expired
+
+        async def __aenter__(self) -> _RacyAsyncTimeout:
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+            del exc_type, exc_val, exc_tb
+            return False
+
+    def _trigger_both(self: Any) -> Any:
+        del self
+        cancellation.cancel()
+        raise asyncio.TimeoutError
+
+    orig_init = _RacyAsyncTimeout.__init__
+
+    def _expired_init(self: _RacyAsyncTimeout, delay: float | None) -> None:
+        orig_init(self, delay)
+        self._expired = True
+
+    monkeypatch.setattr(_RacyAsyncTimeout, "__init__", _expired_init)
+    monkeypatch.setattr(compaction_mod, "AsyncTimeout", _RacyAsyncTimeout)
+    monkeypatch.setattr(ObservationCollector, "collect", _trigger_both)
+
+    async def _unused(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.finish(status='success', summary='unused')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_unused),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        timeout_s=30.0,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        cancellation=cancellation,
+    )
+    assert result.stop_reason == "cancelled"
+
+
+def test_stateless_api_cleanup_exception_still_closes_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R13-07: exception from _wait_for_cleanup in _solve finally still runs stateless_compaction.close()."""
+    import rpent.planner.api_loop as api_loop_mod
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    cancellation = PlannerCancellation()
+    in_model = asyncio.Event()
+    close_called = False
+    orig_close = StatelessCompaction.close
+
+    def _track_close(self: StatelessCompaction) -> None:
+        nonlocal close_called
+        close_called = True
+        orig_close(self)
+
+    async def _boom_cleanup(task: asyncio.Task[Any]) -> None:
+        with contextlib.suppress(BaseException):
+            await task
+        raise RuntimeError("cleanup boom")
+
+    async def _hang_model(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        in_model.set()
+        await asyncio.sleep(10.0)
+        yield _python_delta("robo.finish(status='success', summary='unused')")
+
+    import contextlib
+
+    monkeypatch.setattr(StatelessCompaction, "close", _track_close)
+    monkeypatch.setattr(api_loop_mod, "_wait_for_cleanup", _boom_cleanup)
+
+    async def _run() -> Any:
+        loop = ApiAgentLoop(
+            model=FunctionModel(stream_function=_hang_model),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=True,
+            no_images=True,
+        )
+        task = asyncio.create_task(
+            loop._solve(
+                SYSTEM_PROMPT,
+                TASK_PROMPT,
+                policy_tools,
+                2,
+                None,
+                cancellation=cancellation,
+            )
+        )
+        await asyncio.wait_for(in_model.wait(), timeout=5.0)
+        task.cancel()
+        return await asyncio.wait_for(task, timeout=5.0)
+
+    result = asyncio.run(_run())
+    assert close_called is True
+    assert result.stop_reason == "planner_error"
+    assert "cleanup boom" in (result.error or "")

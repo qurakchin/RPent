@@ -106,10 +106,12 @@ _NON_RETRYABLE_ERROR_TOKENS = (
     "model_not_found",
 )
 _NON_RETRYABLE_HTTP_RE = re.compile(
-    r"(?:^\s*(401|403)\s*$"
+    r"(?:^\s*(400|401|403|404|405|422)\s*$"
     r"|(?:http(?:\s+status)?|status(?:\s+code)?|unexpected\s+status"
-    r"|http_status_code|httpstatuscode|error\s+code|code)\s*[:=]?\s*(401|403)\b"
-    r"|\b(401|403)\s+(?:unauthorized|forbidden)\b)",
+    r"|http_status_code|httpstatuscode|error\s+code|code)\s*[:=]?\s*"
+    r"(400|401|403|404|405|422)\b"
+    r"|\b(400|401|403|404|405|422)\s+(?:bad\s+request|unauthorized|forbidden"
+    r"|not\s+found|method\s+not\s+allowed|unprocessable\s+entity)\b)",
     re.IGNORECASE,
 )
 _TRANSIENT_HTTP_RE = re.compile(
@@ -477,6 +479,7 @@ async def run_with_transient_retries(
     enforce_outer_timeout: bool = True,
     has_executed_cells: Callable[[], bool] | None = None,
     max_backoff_deadline_s: float | None = None,
+    cancel_exceptions: tuple[type[BaseException], ...] = (),
 ) -> T:
     """Run ``operation(attempt_timeout_s)`` with bounded transient-error retries."""
     turn_retries = 0
@@ -511,7 +514,7 @@ async def run_with_transient_retries(
                 )
             else:
                 result = await operation(attempt_timeout_s)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, *cancel_exceptions):
             if stats is not None:
                 stats.attempts.append(
                     {

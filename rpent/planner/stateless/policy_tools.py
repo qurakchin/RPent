@@ -24,7 +24,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from rpent.code_policy.runtime import MAX_SOURCE_BYTES
+from rpent.code_policy.runtime import MAX_SOURCE_BYTES, CodeSession
 from rpent.code_policy.toolkit import (
     OPERATOR_TOOLS,
     CodePolicyCallLimitError,
@@ -169,7 +169,10 @@ class StatelessCodePolicyTools(CodePolicyTools):
             )
             self._scheduler.cancel(close=True)
             try:
-                self._session.close(timeout_s=0.5)
+                if isinstance(self._session, CodeSession):
+                    self._session.close(timeout_s=0.5)
+                else:
+                    self._session.close()
             except Exception:
                 logger.warning(
                     "CodeSession.close() raised while cleaning up an unreaped worker",

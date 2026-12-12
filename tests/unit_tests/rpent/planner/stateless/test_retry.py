@@ -963,3 +963,47 @@ def test_async_timeout_python310_compat_behavior() -> None:
         assert cm_none.expired() is False
 
     asyncio.run(_run())
+
+
+def test_classify_error_400_404_405_422_text_with_timeout_is_non_retryable() -> None:
+    """R13-11: text-only 400/404/405/422 errors mentioning 'timeout' are non_retryable."""
+    for msg in (
+        "HTTP 400 Bad Request: invalid timeout parameter",
+        "status code: 404 not found while fetching timeout config",
+        "405 Method Not Allowed (timeout)",
+        "HTTP 422 Unprocessable Entity: timeout must be positive",
+    ):
+        assert classify_error(msg) == "non_retryable", msg
+
+
+def test_run_with_transient_retries_cancel_exceptions_records_cancelled() -> None:
+    """R13-02: cancel_exceptions (e.g. RunCancelled) are recorded as status='cancelled'."""
+    from pydantic_ai import RunCancelled
+
+    async def _run() -> None:
+        budget = RetryBudget(
+            turn_timeout_s=10.0,
+            wall_timeout_s=None,
+            max_retries=2,
+            backoffs_s=(0.0,),
+            jitter=False,
+        )
+        stats = RetryStats()
+
+        async def _cancel_op(_timeout: float | None) -> str:
+            raise RunCancelled("dashboard interrupted")
+
+        with pytest.raises(RunCancelled):
+            await run_with_transient_retries(
+                _cancel_op,
+                budget=budget,
+                stats=stats,
+                turn=1,
+                cancel_exceptions=(RunCancelled,),
+            )
+
+        assert len(stats.attempts) == 1
+        assert stats.attempts[0]["status"] == "cancelled"
+        assert stats.attempts[0]["retryable"] is False
+
+    asyncio.run(_run())

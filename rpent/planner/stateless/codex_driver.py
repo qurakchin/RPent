@@ -105,9 +105,9 @@ _DEFAULT_MAX_NO_CODE_RETRIES = 3
 _ONE_CELL_ERROR = "Only one python cell is allowed per turn in stateless mode"
 
 _NO_CODE_EXTRA_INSTRUCTION = (
-    "Your previous turn did not execute a `python` tool call. "
-    "You MUST call the `python` tool with executable Python code to make "
-    "progress on the task (or call `robo.finish(...)` inside a `python` cell "
+    "Your previous turn did not execute a `tools.mcp__rpent__python` tool call. "
+    "You MUST call the `tools.mcp__rpent__python` tool with executable Python code "
+    "to make progress on the task (or call `robo.finish(...)` inside a Python cell "
     "when the task is complete)."
 )
 
@@ -2196,6 +2196,7 @@ async def run_stateless_codex(
                 wall_timeout_s=wall_timeout,
                 backoffs_s=backoffs,
                 capacity_backoffs_s=backoffs,
+                started=started_at,
             )
         loop = asyncio.get_running_loop()
         active_task: asyncio.Task[Any] | None = None
@@ -2584,6 +2585,10 @@ async def run_stateless_codex(
                         if obs_wall_cm is None or not obs_wall_cm.expired():
                             raise
                         await _cancel_active_policy_tools()
+                        if budget.is_stopped() or (
+                            merged_stop_event is not None and merged_stop_event.is_set()
+                        ):
+                            raise asyncio.CancelledError from None
                         stop_reason = "wall_budget_exhausted"
                         error = (
                             f"wall-clock budget exhausted ({budget.wall_timeout_s:g}s) "
@@ -2887,6 +2892,11 @@ async def run_stateless_codex(
                             if cell_wall_cm is None or not cell_wall_cm.expired():
                                 raise
                             await _cancel_cell_execution()
+                            if budget.is_stopped() or (
+                                merged_stop_event is not None
+                                and merged_stop_event.is_set()
+                            ):
+                                raise asyncio.CancelledError from None
                             stop_reason = "wall_budget_exhausted"
                             error = (
                                 f"wall-clock budget exhausted ({budget.wall_timeout_s:g}s) "
