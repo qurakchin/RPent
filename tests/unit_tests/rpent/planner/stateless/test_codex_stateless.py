@@ -5921,3 +5921,74 @@ def test_codex_error_classifies_asyncio_timeout_error() -> None:
         "transient",
         False,
     )
+
+
+def test_codex_error_non_retryable_token_checks_fallbacks() -> None:
+    """R10-10: classify_codex_error checks _CODEX_NON_RETRYABLE_TOKENS against fallback str(item)."""
+    from rpent.planner.stateless.codex_errors import classify_codex_error
+
+    class _CustomErrorObj:
+        def __str__(self) -> str:
+            return "Upstream rejected: incorrect api key provided"
+
+    assert classify_codex_error(_CustomErrorObj()) == ("non_retryable", False)
+
+
+@pytest.mark.asyncio
+async def test_codex_stateless_failed_mcp_item_completed_switches_to_post_int_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R10-08: failed matching rpent python item/completed clears accept_confirm_deadline and bounds wait via post_int_deadline."""
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    monkeypatch.setattr(codex_driver, "_POST_ACCEPT_ITEM_WAIT_S", 5.0)
+    monkeypatch.setattr(codex_driver, "_POST_INTERRUPT_TIMEOUT_S", 0.05)
+
+    def handle_failed_item_then_hang(
+        turn_num: int, inputs: list[Any], turn_opts: dict[str, Any]
+    ) -> _ScriptedTurn:
+        del turn_num, inputs, turn_opts
+
+        async def _stream() -> AsyncIterator[dict[str, Any]]:
+            # Accept a cell via the live MCP server, then emit a failed item/completed and hang.
+            _submit_via_mcp("robo.read_pose()")
+            yield {
+                "method": "item/completed",
+                "payload": {
+                    "item": {
+                        "type": "mcpToolCall",
+                        "server": "rpent",
+                        "tool": "mcp__rpent__python",
+                        "arguments": {"code": "robo.read_pose()"},
+                        "status": "failed",
+                        "error": "mcp failed",
+                    }
+                },
+            }
+            await asyncio.sleep(10.0)
+
+        return _ScriptedTurn(_stream)
+
+    _ScriptedCodex.turn_handler = staticmethod(handle_failed_item_then_hang)
+
+    import time as time_mod
+
+    started = time_mod.monotonic()
+    result = await run_stateless_codex(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+        output_dir=tmp_path,
+        dashboard_events=NullDashboardEventSink(),
+        cwd=str(tmp_path),
+        thread_options={"model": "fake-codex"},
+        turn_options={"model": "fake-codex"},
+        no_images=True,
+        retry_budget=_fast_retry_budget(max_retries=0),
+    )
+    elapsed = time_mod.monotonic() - started
+
+    assert result.stop_reason == "planner_error"
+    assert result.error is not None
+    assert "post-accept interrupt timed out" in result.error
+    assert elapsed < 1.0

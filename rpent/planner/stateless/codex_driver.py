@@ -1740,6 +1740,11 @@ async def _execute_ephemeral_turn(
                         stream_error_payload = payload
                         needs_reset = True
                         await _interrupt_once()
+                        accept_confirm_deadline = None
+                        interrupted_after_accept = True
+                        post_int_deadline = min(
+                            deadline, loop.time() + _POST_INTERRUPT_TIMEOUT_S
+                        )
             elif method in {"error", "fatal"}:
                 will_retry = bool(get_field(payload, "will_retry", False))
                 summary = json.dumps(

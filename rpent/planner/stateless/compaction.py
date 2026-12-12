@@ -577,6 +577,7 @@ class StatelessCompaction(AbstractCapability[Any]):
         stop_reason: str,
         error: str | None = None,
         turn: int | None = None,
+        include_turn_context: bool = False,
     ) -> None:
         turn_num = self._turn if turn is None else turn
         if turn_num < 1:
@@ -586,16 +587,23 @@ class StatelessCompaction(AbstractCapability[Any]):
             if self._turn_started is not None
             else 0.0
         )
-        self._artifacts.save_turn(
-            turn_num,
-            {
-                "turn": turn_num,
-                "stop_reason": stop_reason,
-                "error": error,
-                "code": None,
-                "elapsed_s": elapsed_s,
-            },
-        )
+        payload: dict[str, Any] = {
+            "turn": turn_num,
+            "stop_reason": stop_reason,
+            "error": error,
+            "code": None,
+            "elapsed_s": elapsed_s,
+        }
+        if include_turn_context:
+            payload.update(
+                {
+                    "request_text": self._turn_request_text,
+                    "images": list(self._turn_image_paths),
+                    "submission_attempts": list(self._turn_submission_attempts),
+                    "cells_in_turn": 0,
+                }
+            )
+        self._artifacts.save_turn(turn_num, payload)
 
     async def _terminate_wall_budget_timeout(
         self,
@@ -617,6 +625,10 @@ class StatelessCompaction(AbstractCapability[Any]):
                         "policy_tools.cancel_active_and_wait() failed during wall timeout: %s",
                         exc,
                     )
+        if cancel_active and not cleanup_complete:
+            mark_unreaped = getattr(self._policy_tools, "mark_worker_unreaped", None)
+            if callable(mark_unreaped):
+                mark_unreaped()
         wall_s = (
             self._retry_budget.wall_timeout_s
             if self._retry_budget is not None
@@ -631,6 +643,7 @@ class StatelessCompaction(AbstractCapability[Any]):
             "wall_budget_exhausted",
             category="timeout",
             detail=detail,
+            execution_certain=not (cancel_active and not cleanup_complete),
             cleanup_complete=cleanup_complete,
         )
         self._save_early_stop_turn(
@@ -980,10 +993,15 @@ class StatelessCompaction(AbstractCapability[Any]):
             self._save_early_stop_turn(
                 stop_reason="model_returned_without_code",
                 error=fallback_output,
+                include_turn_context=True,
             )
             return End(FinalResult(output=fallback_output))
         self._set_terminal_stop("model_output", detail=fallback_output)
-        self._save_early_stop_turn(stop_reason="model_output", error=None)
+        self._save_early_stop_turn(
+            stop_reason="model_output",
+            error=None,
+            include_turn_context=True,
+        )
         return End(FinalResult(output=fallback_output))
 
     def _handle_abnormal_finish_reason(

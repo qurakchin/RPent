@@ -97,7 +97,10 @@ def _is_act_call_limit_exception(exc: Any) -> bool:
 
 
 def _derive_stop_reason(
-    result: Mapping[str, Any], verdict: dict[str, Any] | None
+    result: Mapping[str, Any],
+    verdict: dict[str, Any] | None,
+    *,
+    act_call_limit_reached: bool = False,
 ) -> str:
     if result.get("timed_out"):
         return "timed_out"
@@ -110,6 +113,8 @@ def _derive_stop_reason(
         if _is_act_call_limit_exception(exc):
             return "act_call_limit"
         return "exception"
+    if act_call_limit_reached:
+        return "act_call_limit"
     return "completed"
 
 
@@ -145,6 +150,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
         self._terminal_finish_result: dict[str, Any] | None = None
         self._execution_uncertain: bool = False
         self._worker_unreaped: bool = False
+        self._act_call_limit_reached: bool = False
         self._on_cell_record = on_cell_record
 
     def mark_worker_unreaped(self) -> None:
@@ -153,13 +159,24 @@ class StatelessCodePolicyTools(CodePolicyTools):
             self._worker_unreaped = True
 
     def close(self) -> None:
-        """Close the policy tools unless an unreaped worker was already flagged."""
+        """Close the policy tools, using bounded teardown if a worker was flagged unreaped."""
         with self._turn_lock:
             unreaped = self._worker_unreaped
         if unreaped:
             logger.warning(
-                "Skipping StatelessCodePolicyTools.close() because a cell worker did not exit cleanly"
+                "Cell worker did not exit cleanly; performing bounded session close "
+                "without waiting for active calls"
             )
+            self._scheduler.cancel(close=True)
+            try:
+                self._session.close(timeout_s=0.5)
+            except Exception:
+                logger.warning(
+                    "CodeSession.close() raised while cleaning up an unreaped worker",
+                    exc_info=True,
+                )
+            finally:
+                self._toolkit.resume_calls()
             return
         super().close()
 
@@ -230,6 +247,15 @@ class StatelessCodePolicyTools(CodePolicyTools):
             if self._cells_in_turn >= 1:
                 raise CodePolicyCallLimitError(_ONE_CELL_ERROR)
             self._cells_in_turn += 1
+            self._act_call_limit_reached = False
+
+    def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            return super()._dispatch(name, arguments)
+        except CodePolicyCallLimitError:
+            with self._turn_lock:
+                self._act_call_limit_reached = True
+            raise
 
     def _after_python_cell(
         self,
@@ -244,6 +270,7 @@ class StatelessCodePolicyTools(CodePolicyTools):
         with self._turn_lock:
             turn = self._turn
             callback = self._on_cell_record
+            act_call_limit_reached = self._act_call_limit_reached
             if getattr(self, "_cancel_error", None) is not None:
                 self._execution_uncertain = True
         record = CellRecord(
@@ -254,7 +281,9 @@ class StatelessCodePolicyTools(CodePolicyTools):
             namespace_reset=bool(result.get("namespace_reset", False)),
             calls=calls,
             elapsed_s=float(result.get("elapsed_s", 0.0)),
-            stop_reason=_derive_stop_reason(result, verdict),
+            stop_reason=_derive_stop_reason(
+                result, verdict, act_call_limit_reached=act_call_limit_reached
+            ),
             stop_source=result.get("stop_source"),
             error=_format_exception(result.get("exception")),
             finished=bool(result.get("finished", verdict is not None)),

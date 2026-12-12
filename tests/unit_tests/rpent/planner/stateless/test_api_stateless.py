@@ -4566,3 +4566,103 @@ def test_stateless_api_truncation_exception_matches_turn_artifact_stop_reason(
         (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
     )
     assert turn_json["stop_reason"] == "response_truncated"
+
+
+def test_stateless_api_wall_timeout_undrained_worker_marks_execution_uncertain_and_unreaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R10-03: undrained worker on wall timeout sets execution_certain=False and marks worker unreaped."""
+    import time as time_mod
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    unreaped_calls = 0
+    orig_mark = policy_tools.mark_worker_unreaped
+
+    def _track_unreaped() -> None:
+        nonlocal unreaped_calls
+        unreaped_calls += 1
+        orig_mark()
+
+    monkeypatch.setattr(policy_tools, "mark_worker_unreaped", _track_unreaped)
+    monkeypatch.setattr(
+        policy_tools, "cancel_active_and_wait", lambda timeout_s=5.0: False
+    )
+
+    def _slow_python(code: str, *, timeout_s: float) -> Any:
+        del code, timeout_s
+        time_mod.sleep(0.25)
+        return {
+            "cell": 1,
+            "namespace_epoch": 0,
+            "namespace_reset": False,
+            "elapsed_s": 0.25,
+            "timed_out": False,
+            "interrupted": False,
+            "exception": None,
+            "calls": [],
+        }
+
+    monkeypatch.setattr(policy_tools._session, "execute", _slow_python)
+
+    async def _submit_cell(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        yield _python_delta("robo.read_pose()")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_submit_cell),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        timeout_s=0.08,
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+
+    assert result.stop_reason == "wall_budget_exhausted"
+    assert result.stop_info is not None
+    assert result.stop_info["cleanup_complete"] is False
+    assert result.stop_info["execution_certain"] is False
+    assert result.stop_info["allow_new_session"] is False
+    assert unreaped_calls >= 1
+
+
+def test_stateless_api_no_code_exhaustion_preserves_turn_context_in_artifact(
+    tmp_path: Path,
+) -> None:
+    """R10-09: exhausted no-code turn_NNNN.json preserves request_text, images, and submission_attempts."""
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    async def _plain_text_only(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        del messages, info
+        yield "I cannot write code right now."
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_plain_text_only),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        model_overrides=ModelRequestOverrides(tool_choice="auto"),
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+
+    assert result.stop_reason == "model_output"
+    turn_files = sorted((tmp_path / "stateless").glob("turn_*.json"))
+    assert turn_files
+    turn_json = json.loads(turn_files[-1].read_text(encoding="utf-8"))
+    assert turn_json["stop_reason"] == "model_output"
+    assert isinstance(turn_json["request_text"], str)
+    assert TASK_PROMPT in turn_json["request_text"]
+    assert turn_json["images"] == []
+    assert turn_json["submission_attempts"] == []
+    assert turn_json["cells_in_turn"] == 0

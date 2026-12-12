@@ -1135,3 +1135,93 @@ def test_stateless_policy_tools_mark_worker_unreaped_skips_blocking_close(
         session._draining = True
     session.close(timeout_s=0.02)
     assert session._state is _State.CLOSED
+
+
+def test_code_policy_tools_cancel_active_and_wait_bounded_when_session_draining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R10-01: cancel_active_and_wait(timeout_s=...) returns False without deadlocking if _draining stays True."""
+    import time as time_mod
+
+    from rpent.code_policy.runtime import _State
+
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    with policy._session._condition:
+        policy._session._state = _State.STOPPING
+        policy._session._draining = True
+        policy._session._drain_thread = -1
+
+    started = time_mod.monotonic()
+    drained = policy.cancel_active_and_wait(timeout_s=0.05)
+    elapsed = time_mod.monotonic() - started
+    assert drained is False
+    assert elapsed < 1.0
+
+
+def test_stateless_policy_tools_unreaped_close_still_reaps_session_and_resumes_toolkit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R10-02: mark_worker_unreaped close() still closes scheduler/session (bounded) and resumes toolkit."""
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    session_close_timeouts: list[float] = []
+    resumed = False
+
+    def _track_session_close(*, timeout_s: float = 5.0) -> None:
+        session_close_timeouts.append(timeout_s)
+
+    orig_resume = robot.resume_calls
+
+    def _track_resume() -> None:
+        nonlocal resumed
+        resumed = True
+        orig_resume()
+
+    monkeypatch.setattr(policy._session, "close", _track_session_close)
+    monkeypatch.setattr(robot, "resume_calls", _track_resume)
+
+    policy.mark_worker_unreaped()
+    policy.close()
+
+    assert policy._scheduler.closed is True
+    assert len(session_close_timeouts) == 1
+    assert session_close_timeouts[0] <= 1.0
+    assert resumed is True
+
+
+def test_stateless_policy_tools_act_call_limit_caught_in_cell_still_records_stop_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PARITY-B3: catching CodePolicyCallLimitError inside a cell still records stop_reason='act_call_limit'."""
+    from rpent.code_policy.toolkit import CodePolicyCallLimitError
+
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path, max_calls=1)
+    policy.begin_turn(1)
+    policy._before_python_cell(
+        "try:\n  robo.step()\n  robo.step()\nexcept Exception:\n  pass"
+    )
+    policy._calls = 1
+    with pytest.raises(CodePolicyCallLimitError):
+        policy._dispatch("move", {"dx": 0.1})
+
+    policy._after_python_cell(
+        "try:\n  robo.step()\n  robo.step()\nexcept Exception:\n  pass",
+        {
+            "cell": 1,
+            "namespace_epoch": 0,
+            "namespace_reset": False,
+            "elapsed_s": 0.01,
+            "timed_out": False,
+            "interrupted": False,
+            "exception": None,
+            "calls": [],
+        },
+        None,
+    )
+    assert policy.last_cell_record is not None
+    assert policy.last_cell_record.stop_reason == "act_call_limit"

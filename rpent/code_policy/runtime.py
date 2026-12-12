@@ -118,10 +118,10 @@ class CodeSession:
         cell: int | None = None,
         raise_error: bool = False,
         drain_timeout_s: float | None = None,
-    ) -> None:
+    ) -> bool:
         with self._condition:
             if timeout and (self._state is not _State.RUNNING or cell != self._cell):
-                return
+                return True
             if self._state is _State.RUNNING:
                 self._state = _State.STOPPING
             elif self._state is _State.IDLE:
@@ -130,18 +130,20 @@ class CodeSession:
                     self._namespace_epoch += 1
             else:
                 if not timeout and self._drain_thread != threading.get_ident():
-                    self._condition.wait_for(
+                    drained = self._condition.wait_for(
                         lambda: not self._draining, timeout=drain_timeout_s
                     )
+                    if not drained:
+                        return False
                     if raise_error and self._drain_error is not None:
                         raise self._drain_error
-                return
+                return True
             self._interruption = reason
             self._timed_out = timeout
             if self._process is not None and self._process.poll() is None:
                 self._process.kill()
             if self._on_interrupt is None:
-                return
+                return True
             self._draining = True
             self._drain_thread = threading.get_ident()
             self._drain_error = None
@@ -158,6 +160,7 @@ class CodeSession:
                 self._draining = False
                 self._drain_thread = None
                 self._condition.notify_all()
+        return True
 
     def _raise_if_interrupted(self) -> None:
         with self._condition:
@@ -320,11 +323,12 @@ class CodeSession:
         self._raise_if_interrupted()
         return response
 
-    def cancel(self) -> None:
+    def cancel(self, *, drain_timeout_s: float | None = None) -> bool:
         """Kill Python, invalidating the persistent namespace."""
-        self._interrupt(
+        return self._interrupt(
             "Python execution cancelled; namespace was discarded",
             raise_error=True,
+            drain_timeout_s=drain_timeout_s,
         )
 
     def _reap(self, process: subprocess.Popen[bytes]) -> None:

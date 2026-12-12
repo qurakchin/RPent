@@ -344,20 +344,26 @@ class CodePolicyTools(Toolkit):
 
     def cancel_active_and_wait(self, timeout_s: float = 5.0) -> bool:
         """Stop Python and drain its callbacks and underlying physical operations."""
+        deadline = time.monotonic() + timeout_s
         with self._scheduler.condition:
             self._stop = "external"
-        self._session.cancel()
+        if isinstance(self._session, CodeSession):
+            session_drained = self._session.cancel(drain_timeout_s=timeout_s)
+        else:
+            raw_drained = self._session.cancel()
+            session_drained = True if raw_drained is None else bool(raw_drained)
         calls = self._scheduler.cancel()
+        remaining = max(0.0, deadline - time.monotonic())
         with self._scheduler.condition:
             drained = self._scheduler.condition.wait_for(
                 lambda: all(call.done for call in calls),
-                timeout=timeout_s,
+                timeout=remaining,
             )
         if self._cancel_error is not None:
             raise RuntimeError("Code-policy robot cancellation failed") from (
                 self._cancel_error
             )
-        return drained
+        return session_drained and drained
 
     def resume_calls(self) -> None:
         """Resume a drained session; an interrupted worker gets a fresh namespace."""

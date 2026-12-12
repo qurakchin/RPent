@@ -677,7 +677,13 @@ class ApiAgentLoop(Planner):
             if stop_info is not None and not session.cleanup_complete:
                 stop_info = dict(stop_info)
                 stop_info["cleanup_complete"] = False
+                stop_info["execution_certain"] = False
                 stop_info["allow_new_session"] = False
+                mark_unreaped = getattr(
+                    stateless_policy_tools, "mark_worker_unreaped", None
+                )
+                if callable(mark_unreaped):
+                    mark_unreaped()
             if stop_reason in {"cancelled", "execution_state_unknown", "host_error"}:
                 finish_result = None
         elif not session.cleanup_complete:
@@ -1627,14 +1633,33 @@ class _Session(AbstractCapability):
                 drained = await cancel_and_wait(self.toolkit.cancel_active_and_wait)
                 if drained is False:
                     self.cleanup_complete = False
+                    if self._stateless:
+                        underlying_toolkit = getattr(
+                            self.toolkit, "toolkit", self.toolkit
+                        )
+                        mark_unreaped = getattr(
+                            underlying_toolkit, "mark_worker_unreaped", None
+                        )
+                        if callable(mark_unreaped):
+                            mark_unreaped()
                     if self.stop_info is not None:
-                        self.stop_info = {
+                        updated_stop_info = {
                             **self.stop_info,
                             "cleanup_complete": False,
                             "allow_new_session": False,
                         }
+                        if self._stateless:
+                            updated_stop_info["execution_certain"] = False
+                        self.stop_info = updated_stop_info
             except Exception as exc:
                 self.record_failure(exc, cleanup=True)
+                if self._stateless:
+                    underlying_toolkit = getattr(self.toolkit, "toolkit", self.toolkit)
+                    mark_unreaped = getattr(
+                        underlying_toolkit, "mark_worker_unreaped", None
+                    )
+                    if callable(mark_unreaped):
+                        mark_unreaped()
             finally:
                 for task in tasks:
                     task.cancel()

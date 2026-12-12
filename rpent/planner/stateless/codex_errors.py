@@ -240,7 +240,11 @@ def classify_codex_error(*items: Any) -> tuple[ErrorKind, bool]:
         base_kind == "non_retryable"
         or (codes & _NON_RETRYABLE_CODEX_CODES)
         or any(400 <= s < 500 and s not in {408, 429} for s in statuses)
-        or any(t in txt.lower() for txt in texts for t in _CODEX_NON_RETRYABLE_TOKENS)
+        or any(
+            t in txt.lower()
+            for txt in (*texts, *fallbacks)
+            for t in _CODEX_NON_RETRYABLE_TOKENS
+        )
     ):
         return "non_retryable", False
     haystack = " ".join((*texts, *fallbacks)).lower()
