@@ -636,3 +636,53 @@ async def run_with_transient_retries(
                 }
             )
         return result
+
+
+class AsyncTimeout:
+    """Python 3.10-compatible async timeout context manager with ``.expired()``."""
+
+    def __init__(self, delay: float | None) -> None:
+        self._delay = delay
+        self._expired = False
+        self._timed_out = False
+        self._task: asyncio.Task[Any] | None = None
+        self._handle: asyncio.TimerHandle | None = None
+
+    def expired(self) -> bool:
+        """Return True iff the timeout expired and interrupted the managed block."""
+        return self._expired
+
+    async def __aenter__(self) -> AsyncTimeout:
+        if self._delay is None:
+            return self
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        self._task = task
+
+        def _on_timeout() -> None:
+            if task is not None and not task.done():
+                self._timed_out = True
+                task.cancel()
+
+        self._handle = loop.call_later(max(0.0, self._delay), _on_timeout)
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> bool:
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+        if self._timed_out:
+            uncancel_remaining = (
+                self._task.uncancel()
+                if self._task is not None and hasattr(self._task, "uncancel")
+                else 0
+            )
+            if exc_type is asyncio.CancelledError and uncancel_remaining == 0:
+                self._expired = True
+                raise asyncio.TimeoutError from exc_val
+        return False

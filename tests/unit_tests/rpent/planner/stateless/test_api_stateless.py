@@ -4462,3 +4462,107 @@ def test_stateless_api_wall_timeout_handles_clock_drift(
         )
 
     assert result.stop_reason == "wall_budget_exhausted"
+
+
+def test_extract_tool_cancelled_detail_handles_list_payload() -> None:
+    """REG-01: _extract_tool_cancelled_detail parses list-wrapped ToolReturnPart.content."""
+    from pydantic_ai import ModelRequestNode
+    from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
+    from rpent.planner.stateless.compaction import _extract_tool_cancelled_detail
+
+    node = ModelRequestNode(
+        request=ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name="python",
+                    content=[
+                        json.dumps({"code": "tool_cancelled", "error": "robot halted"}),
+                        "extra text",
+                    ],
+                    tool_call_id="call_1",
+                )
+            ]
+        )
+    )
+    assert _extract_tool_cancelled_detail(node) == "robot halted"
+
+
+def test_stateless_api_transient_retry_preserves_turn_elapsed_s(
+    tmp_path: Path,
+) -> None:
+    """R9-11: non-repair transient retry keeps _turn_started so turn_NNNN.json elapsed_s includes retry backoff."""
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    calls = 0
+
+    async def _fail_once_then_finish(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        nonlocal calls
+        del messages, info
+        calls += 1
+        if calls == 1:
+            if False:
+                yield {}
+            raise ModelHTTPError(status_code=503, model_name="test-model")
+        yield _python_delta("robo.finish(status='success', summary='ok')")
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_fail_once_then_finish),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        retry_backoffs_s=(0.08,),
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+
+    assert result.stop_reason == "finish"
+    assert calls == 2
+    turn_json = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn_json["elapsed_s"] >= 0.05
+
+
+def test_stateless_api_truncation_exception_matches_turn_artifact_stop_reason(
+    tmp_path: Path,
+) -> None:
+    """REG-11: UnexpectedModelBehavior token-limit error writes response_truncated to turn_NNNN.json."""
+    from pydantic_ai.exceptions import UnexpectedModelBehavior
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+
+    async def _raise_truncation(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        if False:
+            yield {}
+        raise UnexpectedModelBehavior(
+            "Exceeded token limit before any response was generated"
+        )
+
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_raise_truncation),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        retry_backoffs_s=(0.0,),
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=2,
+    )
+
+    assert result.stop_reason == "response_truncated"
+    turn_json = json.loads(
+        (tmp_path / "stateless" / "turn_0001.json").read_text(encoding="utf-8")
+    )
+    assert turn_json["stop_reason"] == "response_truncated"

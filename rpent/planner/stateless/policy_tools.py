@@ -33,6 +33,9 @@ from rpent.code_policy.toolkit import (
 from rpent.planner.stateless.history import CellRecord
 from rpent.tools.base import ToolResult, tool
 from rpent.tools.toolkit import Toolkit
+from rpent.utils.logging import get_logger
+
+logger = get_logger("stateless.policy_tools")
 
 _ONE_CELL_ERROR = "Only one python cell is allowed per turn in stateless mode"
 _FINISHED_ERROR = "Task already finished; no further python cells allowed"
@@ -141,7 +144,24 @@ class StatelessCodePolicyTools(CodePolicyTools):
         self._last_cell_record: CellRecord | None = None
         self._terminal_finish_result: dict[str, Any] | None = None
         self._execution_uncertain: bool = False
+        self._worker_unreaped: bool = False
         self._on_cell_record = on_cell_record
+
+    def mark_worker_unreaped(self) -> None:
+        """Record that an active cell worker did not exit cleanly so close() skips blocking."""
+        with self._turn_lock:
+            self._worker_unreaped = True
+
+    def close(self) -> None:
+        """Close the policy tools unless an unreaped worker was already flagged."""
+        with self._turn_lock:
+            unreaped = self._worker_unreaped
+        if unreaped:
+            logger.warning(
+                "Skipping StatelessCodePolicyTools.close() because a cell worker did not exit cleanly"
+            )
+            return
+        super().close()
 
     @property
     def turn(self) -> int:

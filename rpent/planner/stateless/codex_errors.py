@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import Mapping
 from enum import Enum
@@ -205,6 +206,7 @@ def _classify_base_error(items: tuple[Any, ...], texts: list[str]) -> ErrorKind:
             (
                 openai_codex.TransportClosedError,
                 ConnectionError,
+                asyncio.TimeoutError,
                 TimeoutError,
                 BrokenPipeError,
                 EOFError,

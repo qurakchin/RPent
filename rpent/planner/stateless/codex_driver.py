@@ -72,6 +72,7 @@ from rpent.planner.stateless.policy_tools import (
 )
 from rpent.planner.stateless.retry import (
     DEFAULT_RETRY_BACKOFFS_S,
+    AsyncTimeout,
     RetryBudget,
     RetryStats,
     WallBudgetExhaustedError,
@@ -1005,8 +1006,9 @@ async def _safe_interrupt(
         return False
     except Exception as exc:
         msg = str(getattr(exc, "message", exc)).lower()
-        if "no active turn" not in msg:
-            logger.warning("Codex turn.interrupt() failed: %s", exc)
+        if "no active turn" in msg:
+            return True
+        logger.warning("Codex turn.interrupt() failed: %s", exc)
         return False
 
 
@@ -1130,8 +1132,18 @@ async def _cancel_policy_tools(
         return True
     cancelled: list[bool] = []
 
+    cancel_call = cancel_fn
+    try:
+        sig = inspect.signature(cancel_fn)
+        if "timeout_s" in sig.parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            cancel_call = lambda: cancel_fn(timeout_s=timeout_s)  # noqa: E731
+    except (TypeError, ValueError):
+        pass
+
     async def _run_cancel() -> bool:
-        ok = await cancel_and_wait(cancel_fn)
+        ok = await cancel_and_wait(cancel_call)
         cancelled.append(ok)
         return ok
 
@@ -2041,6 +2053,14 @@ async def run_stateless_codex(
             raise ValueError(
                 f"turn_timeout_s must be finite and > 0, got {turn_timeout_s!r}"
             )
+    if context_window is not None and (
+        isinstance(context_window, bool)
+        or not isinstance(context_window, int)
+        or context_window < 1
+    ):
+        raise ValueError(
+            f"context_window must be a positive integer, got {context_window!r}"
+        )
     output_dir_path = Path(output_dir)
     if isinstance(toolkit, CodePolicyTools) and not isinstance(
         toolkit, StatelessCodePolicyTools
@@ -2443,7 +2463,7 @@ async def run_stateless_codex(
                             if startup_timeout_s is not None
                             else _ensure_runtime()
                         )
-                    except TimeoutError:
+                    except (asyncio.TimeoutError, TimeoutError):
                         remaining_wall = budget.remaining_wall_s()
                         wall_exhausted = (
                             remaining_wall is not None
@@ -2533,7 +2553,7 @@ async def run_stateless_codex(
                         )
                         break
                     obs_wall_cm = (
-                        asyncio.timeout(remaining_wall)
+                        AsyncTimeout(remaining_wall)
                         if remaining_wall is not None
                         else None
                     )
@@ -2549,7 +2569,7 @@ async def run_stateless_codex(
                             _collect_observation(),
                             on_cancel=_cancel_active_policy_tools,
                         )
-                    except TimeoutError:
+                    except (asyncio.TimeoutError, TimeoutError):
                         if obs_wall_cm is None or not obs_wall_cm.expired():
                             raise
                         await _cancel_active_policy_tools()
@@ -2618,7 +2638,11 @@ async def run_stateless_codex(
                                 **policy_tools.execution_limits,
                                 "max_cells": max_turns,
                             },
-                            context_window=context_window or DEFAULT_MAX_INPUT_TOKENS,
+                            context_window=(
+                                DEFAULT_MAX_INPUT_TOKENS
+                                if context_window is None
+                                else context_window
+                            ),
                             system_prompt=effective_system_prompt,
                             extra_instruction=extra_instruction,
                             fail_closed=fail_closed,
@@ -2832,7 +2856,7 @@ async def run_stateless_codex(
                             break
                         policy_tools.begin_turn(turn)
                         cell_wall_cm = (
-                            asyncio.timeout(remaining_wall)
+                            AsyncTimeout(remaining_wall)
                             if remaining_wall is not None
                             else None
                         )
@@ -2848,7 +2872,7 @@ async def run_stateless_codex(
                                 _execute_cell(),
                                 on_cancel=_cancel_cell_execution,
                             )
-                        except TimeoutError:
+                        except (asyncio.TimeoutError, TimeoutError):
                             if cell_wall_cm is None or not cell_wall_cm.expired():
                                 raise
                             await _cancel_cell_execution()
@@ -3110,6 +3134,13 @@ async def run_stateless_codex(
                         if cell_callback_set:
                             with contextlib.suppress(Exception):
                                 policy_tools.set_cell_callback(None)
+                        if cell_worker_unreaped or not policy_cancel_ok:
+                            mark_unreaped = getattr(
+                                policy_tools, "mark_worker_unreaped", None
+                            )
+                            if callable(mark_unreaped):
+                                with contextlib.suppress(Exception):
+                                    mark_unreaped()
                         if owns_policy_tools:
                             if cell_worker_unreaped or not policy_cancel_ok:
                                 logger.warning(

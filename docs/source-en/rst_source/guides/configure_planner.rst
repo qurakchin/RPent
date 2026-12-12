@@ -313,7 +313,10 @@ and this directory out of version control.
 
    To resolve this error, remove any ``[mcp_servers.rpent]`` entry and remove
    or disable extra ``mcp_servers``, or run RPent with a clean, separate
-   ``CODEX_HOME`` as shown above.
+   ``CODEX_HOME`` as shown above. Note that a separate ``CODEX_HOME`` only
+   isolates ``$CODEX_HOME/config.toml``; if the conflicting entry is in a
+   project ``.codex/config.toml`` or ``/etc/codex/*.toml``, remove or disable
+   it there directly.
 
 .. _planner-gemini-cli:
 

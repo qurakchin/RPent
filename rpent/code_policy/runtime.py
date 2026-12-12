@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import math
 import subprocess
@@ -27,9 +28,13 @@ from typing import Any
 
 from rpent.code_policy.sandbox import worker_command
 from rpent.code_policy.worker import encode_message, read_message
+from rpent.utils.logging import get_logger
+
+logger = get_logger("code_policy.runtime")
 
 MAX_SOURCE_BYTES = 64 * 1024
 MAX_STARTUP_DIAGNOSTIC_BYTES = 4096
+_CLOSE_WAIT_TIMEOUT_S = 5.0
 
 
 class _State(enum.Enum):
@@ -112,6 +117,7 @@ class CodeSession:
         timeout: bool = False,
         cell: int | None = None,
         raise_error: bool = False,
+        drain_timeout_s: float | None = None,
     ) -> None:
         with self._condition:
             if timeout and (self._state is not _State.RUNNING or cell != self._cell):
@@ -124,7 +130,9 @@ class CodeSession:
                     self._namespace_epoch += 1
             else:
                 if not timeout and self._drain_thread != threading.get_ident():
-                    self._condition.wait_for(lambda: not self._draining)
+                    self._condition.wait_for(
+                        lambda: not self._draining, timeout=drain_timeout_s
+                    )
                     if raise_error and self._drain_error is not None:
                         raise self._drain_error
                 return
@@ -353,19 +361,35 @@ class CodeSession:
                 self._timed_out = False
                 self._drain_error = None
 
-    def close(self) -> None:
+    def close(self, *, timeout_s: float = _CLOSE_WAIT_TIMEOUT_S) -> None:
         """Stop and reap the Python process; this session cannot be reused."""
         try:
-            self.cancel()
+            self._interrupt(
+                "Python execution cancelled; namespace was discarded",
+                raise_error=True,
+                drain_timeout_s=timeout_s,
+            )
         finally:
             with self._condition:
-                self._condition.wait_for(
+                drained = self._condition.wait_for(
                     lambda: (
                         not self._draining
                         and self._state not in (_State.RUNNING, _State.STOPPING)
-                    )
+                    ),
+                    timeout=timeout_s,
                 )
                 self._state = _State.CLOSED
                 process = self._process
             if process is not None:
-                self._reap(process)
+                if drained:
+                    self._reap(process)
+                else:
+                    logger.warning(
+                        "CodeSession.close() timed out after %.1fs waiting for "
+                        "active execution to drain; forcibly killing worker",
+                        timeout_s,
+                    )
+                    with contextlib.suppress(OSError):
+                        process.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        process.wait(timeout=1.0)

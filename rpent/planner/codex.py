@@ -130,6 +130,14 @@ class CodexPlanner(Planner):
         self._service_tier = os.environ.get("CODEX_SERVICE_TIER", None)
         self._dashboard_events = dashboard_events
         self._stateless = stateless
+        if context_window is not None and (
+            isinstance(context_window, bool)
+            or not isinstance(context_window, int)
+            or context_window < 1
+        ):
+            raise ValueError(
+                f"context_window must be a positive integer, got {context_window!r}"
+            )
         self._context_window = context_window
         self._no_images = no_images
         effective_sandbox = (

@@ -915,3 +915,51 @@ def test_is_capacity_error_traverses_context_and_respects_non_retryable() -> Non
         "The server is overloaded right now",
     ):
         assert is_capacity_error(RuntimeError(msg)) is True
+
+
+def test_async_timeout_python310_compat_behavior() -> None:
+    """R9-01: AsyncTimeout works on Python 3.10+ with accurate .expired() semantics."""
+    from rpent.planner.stateless.retry import AsyncTimeout
+
+    async def _run() -> None:
+        # 1. Expires on slow coroutine.
+        cm_expired = AsyncTimeout(0.03)
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            async with cm_expired:
+                await asyncio.sleep(0.5)
+        assert cm_expired.expired() is True
+
+        # 2. Fast coroutine finishes cleanly; not expired.
+        cm_ok = AsyncTimeout(1.0)
+        async with cm_ok:
+            await asyncio.sleep(0.0)
+        assert cm_ok.expired() is False
+
+        # 3. Inner TimeoutError before deadline does not mark expired.
+        cm_inner = AsyncTimeout(1.0)
+        with pytest.raises(TimeoutError):
+            async with cm_inner:
+                raise TimeoutError("inner rpc timeout")
+        assert cm_inner.expired() is False
+
+        # 4. External cancellation propagates as CancelledError and does not mark expired.
+        cm_cancel = AsyncTimeout(1.0)
+
+        async def _cancellable() -> None:
+            async with cm_cancel:
+                await asyncio.sleep(0.5)
+
+        task = asyncio.create_task(_cancellable())
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cm_cancel.expired() is False
+
+        # 5. None delay is a no-op.
+        cm_none = AsyncTimeout(None)
+        async with cm_none:
+            await asyncio.sleep(0.0)
+        assert cm_none.expired() is False
+
+    asyncio.run(_run())

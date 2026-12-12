@@ -81,6 +81,7 @@ from rpent.planner.stateless.policy_tools import (
     validate_program,
 )
 from rpent.planner.stateless.retry import (
+    AsyncTimeout,
     RetryBudget,
     RetryStats,
     WallBudgetExhaustedError,
@@ -120,6 +121,19 @@ def _extract_plain_text(node: AgentNode[Any], result: End[FinalResult[Any]]) -> 
     return ""
 
 
+def _extract_cancelled_from_item(item: Any) -> str | None:
+    payload: Any = item
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return None
+    if isinstance(payload, Mapping) and payload.get("code") == "tool_cancelled":
+        detail = payload.get("error") or payload.get("message")
+        return str(detail) if detail else "tool execution cancelled"
+    return None
+
+
 def _extract_tool_cancelled_detail(result: NodeResult[Any]) -> str | None:
     """Return cancellation detail if ``result`` contains a ``tool_cancelled`` ToolReturnPart."""
     if not isinstance(result, ModelRequestNode):
@@ -128,14 +142,15 @@ def _extract_tool_cancelled_detail(result: NodeResult[Any]) -> str | None:
         if not isinstance(part, ToolReturnPart):
             continue
         payload: Any = part.content
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except ValueError:
-                continue
-        if isinstance(payload, dict) and payload.get("code") == "tool_cancelled":
-            detail = payload.get("error") or payload.get("message")
-            return str(detail) if detail else "tool execution cancelled"
+        if isinstance(payload, (list, tuple)):
+            for item in payload:
+                detail = _extract_cancelled_from_item(item)
+                if detail is not None:
+                    return detail
+        else:
+            detail = _extract_cancelled_from_item(payload)
+            if detail is not None:
+                return detail
     return None
 
 
@@ -1082,7 +1097,7 @@ class StatelessCompaction(AbstractCapability[Any]):
             if isinstance(history, list) and history_len is not None:
                 del history[history_len:]
             if not self._in_repair:
-                self._set_turn_clock()
+                self._set_turn_deadline()
                 if self._turn_base_messages is not None:
                     self._prepared_turn_messages = self._turn_base_messages
             return await handler(ModelRequestNode(request=node.request))
@@ -1157,7 +1172,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                         return await self._terminate_wall_budget_timeout(
                             phase="observation", cancel_active=False
                         )
-                    obs_wall_cm = asyncio.timeout(remaining_wall)
+                    obs_wall_cm = AsyncTimeout(remaining_wall)
                     try:
                         async with obs_wall_cm:
                             snapshot = await asyncio.to_thread(
@@ -1290,7 +1305,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                         return await self._terminate_wall_budget_timeout(
                             phase="tool execution", cancel_active=False
                         )
-                    tool_wall_cm = asyncio.timeout(remaining_wall)
+                    tool_wall_cm = AsyncTimeout(remaining_wall)
                     try:
                         async with tool_wall_cm:
                             result = await handler(node)
@@ -1350,11 +1365,16 @@ class StatelessCompaction(AbstractCapability[Any]):
                 and self._turn > 0
                 and self._terminal_stop_reason is None
             ):
-                early_reason = (
-                    "request_limit"
-                    if isinstance(exc, UsageLimitExceeded)
-                    else "planner_error"
-                )
+                if isinstance(exc, UsageLimitExceeded):
+                    early_reason = "request_limit"
+                elif (
+                    isinstance(exc, UnexpectedModelBehavior)
+                    and "token limit" in str(exc).lower()
+                    and "before any response was generated" in str(exc).lower()
+                ):
+                    early_reason = "response_truncated"
+                else:
+                    early_reason = "planner_error"
                 self._save_early_stop_turn(
                     stop_reason=early_reason,
                     error=f"{type(exc).__name__}: {exc}",

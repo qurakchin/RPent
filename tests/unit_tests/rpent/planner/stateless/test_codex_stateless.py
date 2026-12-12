@@ -527,6 +527,8 @@ def test_codex_stateless_ephemeral_threads_images_interrupt_and_usage(
 
     assert result.stop_reason == "finish"
     assert result.error is None
+    assert result.stop_info is not None
+    assert result.stop_info["cleanup_complete"] is True
     assert result.finish_result == {
         "_finish": True,
         "status": "success",
@@ -5877,3 +5879,45 @@ async def test_codex_stateless_wall_timeout_handles_clock_drift(
     )
 
     assert result.stop_reason == "wall_budget_exhausted"
+
+
+def test_codex_stateless_validates_context_window(tmp_path: Path) -> None:
+    """R9-09: CodexPlanner and run_stateless_codex reject non-positive or bool context_window."""
+    for bad in (0, -100, True, False):
+        with pytest.raises(ValueError, match="context_window"):
+            CodexPlanner(
+                output_dir=str(tmp_path),
+                repo_root=tmp_path,
+                dashboard_events=NullDashboardEventSink(),
+                model="fake-codex",
+                stateless=True,
+                context_window=bad,  # type: ignore[arg-type]
+            )
+
+    policy_tools, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="context_window"):
+            asyncio.run(
+                run_stateless_codex(
+                    system_prompt=SYSTEM_PROMPT,
+                    user_message=TASK_PROMPT,
+                    toolkit=policy_tools,
+                    max_turns=2,
+                    output_dir=tmp_path,
+                    dashboard_events=NullDashboardEventSink(),
+                    cwd=str(tmp_path),
+                    thread_options={"model": "fake-codex"},
+                    turn_options={"model": "fake-codex"},
+                    context_window=bad,  # type: ignore[arg-type]
+                )
+            )
+
+
+def test_codex_error_classifies_asyncio_timeout_error() -> None:
+    """R9-02: classify_codex_error classifies asyncio.TimeoutError as transient."""
+    from rpent.planner.stateless.codex_errors import classify_codex_error
+
+    assert classify_codex_error(asyncio.TimeoutError("rpc timed out")) == (
+        "transient",
+        False,
+    )

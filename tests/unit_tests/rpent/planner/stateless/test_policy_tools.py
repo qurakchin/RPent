@@ -1104,3 +1104,34 @@ def test_stateless_prompt_python_tool_name_and_codex_async_protocol() -> None:
     assert (
         adapt_stateless_system_prompt(codex_adapted, transport="codex") == codex_adapted
     )
+
+
+def test_stateless_policy_tools_mark_worker_unreaped_skips_blocking_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9-03: mark_worker_unreaped causes close() to return immediately without calling super().close()."""
+    from rpent.code_policy.runtime import CodeSession, _State
+    from rpent.code_policy.toolkit import CodePolicyTools
+
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    super_close_called = False
+
+    def _fail_if_called(self: CodePolicyTools) -> None:
+        nonlocal super_close_called
+        del self
+        super_close_called = True
+
+    monkeypatch.setattr(CodePolicyTools, "close", _fail_if_called)
+    policy.mark_worker_unreaped()
+    policy.close()
+    assert super_close_called is False
+
+    # Also verify CodeSession.close(timeout_s=...) does not deadlock when stuck in STOPPING.
+    session = CodeSession(tools=[], dispatch=lambda _n, _a: None, workspace=tmp_path)
+    with session._condition:
+        session._state = _State.STOPPING
+        session._draining = True
+    session.close(timeout_s=0.02)
+    assert session._state is _State.CLOSED

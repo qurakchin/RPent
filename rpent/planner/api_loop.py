@@ -780,32 +780,10 @@ def _build_model_settings(
 @asynccontextmanager
 async def _async_timeout(delay: float | None) -> AsyncIterator[None]:
     """Python 3.10-compatible async timeout context manager."""
-    if delay is None:
-        yield
-        return
-    if hasattr(asyncio, "timeout"):
-        async with asyncio.timeout(delay):
-            yield
-        return
-    loop = asyncio.get_running_loop()
-    task = asyncio.current_task()
-    timed_out = False
+    from rpent.planner.stateless.retry import AsyncTimeout
 
-    def _on_timeout() -> None:
-        nonlocal timed_out
-        if task is not None and not task.done():
-            timed_out = True
-            task.cancel()
-
-    handle = loop.call_later(delay, _on_timeout)
-    try:
+    async with AsyncTimeout(delay):
         yield
-    except asyncio.CancelledError as exc:
-        if timed_out:
-            raise asyncio.TimeoutError from exc
-        raise
-    finally:
-        handle.cancel()
 
 
 class _StatelessTimeoutModel(WrapperModel):

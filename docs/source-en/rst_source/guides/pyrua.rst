@@ -293,8 +293,9 @@ Troubleshoot a Run
 - **Codex stateless mode refuses to start due to host MCP servers.**
   Stateless Codex rejects host or project ``config.toml`` files that declare
   ``[mcp_servers.rpent]`` or any active extra ``mcp_servers``. Remove or
-  disable conflicting entries, or isolate RPent with a separate ``CODEX_HOME``
-  (see :ref:`planner-codex-isolation`).
+  disable conflicting entries, or isolate user-level config with a separate
+  ``CODEX_HOME`` (note that project ``.codex/config.toml`` and
+  ``/etc/codex/*.toml`` are still checked; see :ref:`planner-codex-isolation`).
 - **Stateless run stops with a token-window error** (``token_window_exceeded``).
   Even after compacting and dropping older history entries, the rendered prompt
   exceeded the token budget (see *Prompt Structure and Token Budget* under
