@@ -42,7 +42,7 @@ import queue
 import shlex
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
@@ -493,6 +493,27 @@ def _start_continuation_session(
     return planner, session_message
 
 
+def _collect_explicit_cli_args(
+    parser: argparse.ArgumentParser, argv: Sequence[str]
+) -> frozenset[str]:
+    """Return argument dest names explicitly provided on the CLI."""
+    option_to_dest: dict[str, str] = {}
+    for action in parser._actions:
+        for opt in action.option_strings:
+            option_to_dest[opt] = action.dest
+    explicit: set[str] = set()
+    for token in argv:
+        if token == "--":
+            break
+        if not token.startswith("-"):
+            continue
+        opt = token.split("=", 1)[0]
+        dest = option_to_dest.get(opt)
+        if dest is not None:
+            explicit.add(dest)
+    return frozenset(explicit)
+
+
 def main() -> int:
     parser = _build_argparser()
     help_requested = "-h" in sys.argv or "--help" in sys.argv
@@ -565,6 +586,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     args.robot_name = early.robot_name
+    args._explicit_cli_args = _collect_explicit_cli_args(parser, sys.argv[1:])
     try:
         model_overrides = validate_policy_options(args, robot_spec)
     except ValueError as exc:

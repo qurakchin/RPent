@@ -184,6 +184,14 @@ class ApiAgentLoop(Planner):
             raise ValueError("context_window must be positive")
         if retry_backoffs_s is not None and any(b < 0 for b in retry_backoffs_s):
             raise ValueError("retry_backoffs_s values must be non-negative")
+        if (
+            not stateless
+            and model_overrides is not None
+            and model_overrides.tool_choice is not None
+        ):
+            raise ValueError(
+                "model_overrides.tool_choice is only supported in stateless mode"
+            )
         self.model = model
         self.dashboard_events = dashboard_events
         self.max_tokens = max_tokens
@@ -441,6 +449,20 @@ class ApiAgentLoop(Planner):
                     await run_task
             else:
                 await run_task
+        except asyncio.CancelledError:
+            if not self.stateless:
+                raise
+            adapter.stopping.set()
+            session._closing = True
+            session.stop_reason = "cancelled"
+            session.stop_info = build_stop_info(
+                reason="cancelled",
+                category="cancelled",
+                process_interrupted=True,
+                execution_certain=not bool(
+                    getattr(stateless_policy_tools, "execution_uncertain", False)
+                ),
+            )
         except ToolLimitExceeded as exc:
             if not session.diagnostics:
                 session.stop_reason = "tool_limit"

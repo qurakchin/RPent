@@ -226,29 +226,55 @@ def _run_dashboard_task(
     task_args = copy.copy(args)
     for name, value in claimed.request.items():
         setattr(task_args, name, value)
+    explicit_cli_args = getattr(args, "_explicit_cli_args", None)
     if task_args.policy_mode == "stateless" and args.policy_mode != "stateless":
+        orig_reasoning_default = "high" if args.planner == "api" else "none"
         for key, default_value in STATELESS_MODE_DEFAULTS.items():
-            if key not in claimed.request:
+            if key in claimed.request:
+                continue
+            if explicit_cli_args is not None:
+                should_apply = key not in explicit_cli_args
+            elif key == "reasoning_effort":
+                should_apply = getattr(task_args, key, None) == orig_reasoning_default
+            else:
+                should_apply = getattr(
+                    task_args, key, None
+                ) == STANDARD_MODE_DEFAULTS.get(key)
+            if should_apply:
                 setattr(task_args, key, default_value)
     elif task_args.policy_mode != "stateless" and args.policy_mode == "stateless":
         for key, default_value in STANDARD_MODE_DEFAULTS.items():
-            if key not in claimed.request and getattr(
-                task_args, key, None
-            ) == STATELESS_MODE_DEFAULTS.get(key):
+            if key in claimed.request:
+                continue
+            if explicit_cli_args is not None:
+                should_apply = key not in explicit_cli_args
+            else:
+                should_apply = getattr(
+                    task_args, key, None
+                ) == STATELESS_MODE_DEFAULTS.get(key)
+            if should_apply:
                 setattr(task_args, key, default_value)
-        if (
-            "reasoning_effort" not in claimed.request
-            and getattr(task_args, "reasoning_effort", None)
-            == STATELESS_MODE_DEFAULTS["reasoning_effort"]
-        ):
-            task_args.reasoning_effort = (
-                "high" if task_args.planner == "api" else "none"
-            )
+        if "reasoning_effort" not in claimed.request:
+            if explicit_cli_args is not None:
+                should_reset_reasoning = "reasoning_effort" not in explicit_cli_args
+            else:
+                should_reset_reasoning = (
+                    getattr(task_args, "reasoning_effort", None)
+                    == STATELESS_MODE_DEFAULTS["reasoning_effort"]
+                )
+            if should_reset_reasoning:
+                task_args.reasoning_effort = (
+                    "high" if task_args.planner == "api" else "none"
+                )
     if "codex_sandbox" not in claimed.request:
         explicit = (
             codex_sandbox_explicit
             if codex_sandbox_explicit is not None
-            else getattr(args, "codex_sandbox_explicit", None)
+            else (
+                "codex_sandbox" in explicit_cli_args
+                if explicit_cli_args is not None
+                else getattr(args, "codex_sandbox_explicit", None)
+            )
         )
         raw_sandbox = getattr(task_args, "codex_sandbox", None)
         explicit_sandbox = None if explicit is False else raw_sandbox
@@ -646,9 +672,9 @@ def _run_dashboard_task(
                     elapsed_s=time.time() - started,
                     planner=task_args.planner,
                     model=task_args.model,
-                    reasoning_effort=args.reasoning_effort,
-                    max_turns=args.max_turns,
-                    planner_timeout_s=args.planner_timeout_s,
+                    reasoning_effort=task_args.reasoning_effort,
+                    max_turns=task_args.max_turns,
+                    planner_timeout_s=task_args.planner_timeout_s,
                     finish_result=dict(finish_result)
                     if finish_result is not None
                     else None,

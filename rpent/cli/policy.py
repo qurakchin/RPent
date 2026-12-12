@@ -106,6 +106,27 @@ def validate_policy_options(
     """Check policy capabilities before starting robot services."""
     overrides = validate_model_settings(args)
     validate_stateless_args(args, model_overrides=overrides)
+    planner = getattr(args, "planner", None)
+    if planner == "flash" and is_code_policy(args.policy_mode):
+        raise ValueError(
+            f"--policy-mode {args.policy_mode} cannot be used with --planner flash"
+        )
+    context_window = getattr(args, "context_window", None)
+    if context_window is not None:
+        if (
+            isinstance(context_window, bool)
+            or not isinstance(context_window, int)
+            or context_window < 1
+        ):
+            raise ValueError("--context-window must be positive")
+        if planner != "api" and not (
+            planner == "codex" and args.policy_mode == "stateless"
+        ):
+            raise ValueError(
+                "--context-window is only supported for the 'api' planner or for "
+                "'codex' with --policy-mode stateless; "
+                f"{planner} uses its own context configuration instead"
+            )
     if is_code_policy(args.policy_mode):
         nono()
     if not getattr(args, "no_am", False):

@@ -16,9 +16,9 @@ the method, see the `PyRUA-Lean paper <https://arxiv.org/abs/2610.01939>`_.
   it with ``api``, ``claude_code``, ``codex``, ``gemini_cli``, and
   ``opencode``.
 - ``--policy-mode stateless`` runs one Python cell per turn with persistent
-  Python variables while rebuilding the LLM context history-first on every
-  turn. The CLI, ``--tui``, and :doc:`Dashboard <dashboard>` support it with
-  ``api`` and ``codex``. See :ref:`pyrua-stateless`.
+  Python variables while rebuilding the LLM context from structured history on
+  every turn. The CLI, ``--tui``, and :doc:`Dashboard <dashboard>` support it
+  with ``api`` and ``codex``. See :ref:`pyrua-stateless`.
 
 Use ``--policy-mode code`` when you need all online planners or interactive
 multi-turn follow-ups. Use ``--policy-mode stateless`` with ``api`` or
@@ -110,20 +110,8 @@ The ``code_policy/`` directory contains the Python execution records.
       if result.get("terminated"):
           robo.finish(status="success", summary="Task completed.")
 
-.. dropdown:: Stateless mode artifacts (``stateless/``)
-
-   In addition to ``code_policy/``, ``--policy-mode stateless`` runs write
-   per-turn artifacts under ``<output_dir>/stateless/``:
-
-   - ``stateless/system_prompt.txt``: adapted stateless system prompt.
-   - ``stateless/input-images/``: per-turn observation images
-     (``turn_NNNN_II_<label>.<ext>``).
-   - ``stateless/submissions/turn_NNNN.{py,json}``: submitted Python source,
-     arguments, and acceptance receipt for each turn.
-   - ``stateless/turn_NNNN.json``: per-turn execution summary, history
-     metadata, and token usage.
-   - ``stateless/report.json``: final run report including the stop reason and
-     cumulative token usage.
+For additional per-turn artifacts written under ``--policy-mode stateless``,
+see :ref:`pyrua-stateless`.
 
 .. _pyrua-stateless:
 
@@ -157,8 +145,8 @@ Key differences from ``--policy-mode code``:
 - **Namespace persistence and resets:** Normal Python exceptions leave the
   Python namespace intact for the next turn. However, if a cell times out,
   crashes, or is cancelled, the worker restarts with a fresh Python namespace
-  (clearing variables and advancing ``namespace_epoch``), while completed robot
-  actions remain in effect.
+  (clearing existing variables), while completed robot actions remain in
+  effect.
 
 Example command on LIBERO-PRO with Codex:
 
@@ -212,20 +200,34 @@ see :ref:`planner-api-model-settings`.
    Each turn renders a fresh prompt in three sections:
 
    - ``TASK``: the current task instructions.
-   - Prior cells and summaries: every previous Python cell in execution order
-     together with its structured ``robo.*`` tool-call summaries. Each entry is
-     kept once, without raw ``stdout``/``stderr`` logs or repeated historical
-     states and images.
+   - Prior cells and results: every previous Python cell in execution order
+     together with the structured return values of each ``robo.*`` tool call
+     (excluding images and repeated environment states). Each entry is kept
+     once, without raw ``stdout``/``stderr`` logs.
    - ``CURRENT_CONTEXT``: the latest observation, the current Python namespace
      epoch (``namespace_epoch``), execution limits, remaining cell budget, and
      current observation images (unless ``--no-images`` is set).
 
    Prompt size is estimated as ``UTF-8 bytes // 3`` plus ``1200`` tokens per
-   attached image. For ``api``, the default ``--context-window`` uses the
-   model's context length and falls back to ``300000`` if unavailable; for
-   ``codex``, it defaults to ``300000``. When the rendered prompt exceeds this
-   budget, older history entries are compacted and dropped before stopping with
-   a ``token_window_exceeded`` error.
+   attached image. When the rendered prompt exceeds ``--context-window`` (see
+   *Stateless Mode Default Overrides* above for defaults), older history entries
+   are compacted and dropped before stopping with a ``token_window_exceeded``
+   error.
+
+.. dropdown:: Stateless mode artifacts (``stateless/``)
+
+   In addition to ``code_policy/``, ``--policy-mode stateless`` runs write
+   per-turn artifacts under ``<output_dir>/stateless/``:
+
+   - ``stateless/system_prompt.txt``: adapted stateless system prompt.
+   - ``stateless/input-images/``: per-turn observation images
+     (``turn_NNNN_II_<label>.<ext>``).
+   - ``stateless/submissions/turn_NNNN.{py,json}``: submitted Python source,
+     arguments, and acceptance receipt for each turn.
+   - ``stateless/turn_NNNN.json``: per-turn execution summary, history
+     metadata, and token usage.
+   - ``stateless/report.json``: final run report including the stop reason and
+     cumulative token usage.
 
 .. _pyrua-no-am:
 
@@ -298,13 +300,15 @@ Troubleshoot a Run
   :ref:`pyrua-stateless`). Increase ``--context-window`` if your model supports
   a larger window, or pass ``--no-images`` to reduce per-turn image tokens.
 - **Stateless run ends without code or rejects extra tool calls**
-  (``model_returned_without_code``). Stateless mode accepts at most one
-  ``python(code=...)`` call per turn: extra calls in the same turn are
-  rejected, while returning without code or repeating invalid calls terminates
-  the run with ``model_returned_without_code``. By default, stateless ``api``
-  mode forces selection of the ``python`` tool; pass
-  ``--model-settings '{"tool_choice": "auto"}'`` only if your endpoint does not
-  support forced tool choice (see :ref:`planner-api-model-settings`).
+  (``model_returned_without_code`` / ``model_output``). Stateless mode accepts
+  at most one ``python(code=...)`` call per turn: extra calls in the same turn
+  are rejected; repeated invalid tool calls terminate the run with
+  ``model_returned_without_code``, while consecutive plain-text replies without
+  code terminate with ``model_output``. To prevent the model from skipping the
+  ``python`` tool, stateless ``api`` mode forces selection of ``python`` by
+  default; pass ``--model-settings '{"tool_choice": "auto"}'`` only when your
+  endpoint does not support forced tool choice and rejects the request (see
+  :ref:`planner-api-model-settings`).
 
 If a cell times out or is cancelled, RPent stops the Python process,
 clears its variables, and waits for active robot calls to end. Completed

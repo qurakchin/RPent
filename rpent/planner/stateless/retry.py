@@ -458,6 +458,7 @@ async def run_with_transient_retries(
     on_retry: Callable[[Exception, int, float], Awaitable[None] | None] | None = None,
     enforce_outer_timeout: bool = True,
     has_executed_cells: Callable[[], bool] | None = None,
+    max_backoff_deadline_s: float | None = None,
 ) -> T:
     """Run ``operation(attempt_timeout_s)`` with bounded transient-error retries."""
     turn_retries = 0
@@ -572,6 +573,13 @@ async def run_with_transient_retries(
                 raise WallBudgetExhaustedError(
                     wall_retry_detail, retry_blocked=True
                 ) from exc
+
+            if (
+                max_backoff_deadline_s is not None
+                and time.monotonic() + backoff_s >= max_backoff_deadline_s
+            ):
+                record["exhausted"] = True
+                raise
 
             if capacity_err:
                 capacity_retries += 1

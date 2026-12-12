@@ -274,16 +274,51 @@ def test_build_planner_stateless_api_reasoning_effort_and_invalid_cell_timeout(
     )
     assert api_stateful.reasoning_effort == "none"
 
-    # Invalid CELL_TIMEOUT_S values safely fall back to DEFAULT_TURN_TIMEOUT_S.
+    # Empty CELL_TIMEOUT_S falls back to DEFAULT_TURN_TIMEOUT_S.
+    monkeypatch.setenv("CELL_TIMEOUT_S", "")
+    api_empty = build_planner(
+        "api",
+        output_dir=tmp_path,
+        recipe_tag="tag",
+        robot_name="demo",
+        model="openai:gpt-5.4",
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+    )
+    assert api_empty.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S
+
+    # Invalid CELL_TIMEOUT_S values fail fast with ValueError.
     for bad_env in ("not-a-number", "0", "-10", "nan", "inf", "-inf"):
         monkeypatch.setenv("CELL_TIMEOUT_S", bad_env)
-        api_bad = build_planner(
-            "api",
+        with pytest.raises(
+            ValueError,
+            match="CELL_TIMEOUT_S must be a finite positive number",
+        ):
+            build_planner(
+                "api",
+                output_dir=tmp_path,
+                recipe_tag="tag",
+                robot_name="demo",
+                model="openai:gpt-5.4",
+                dashboard_events=NullDashboardEventSink(),
+                stateless=True,
+            )
+
+
+def test_build_planner_rejects_model_overrides_for_non_api_planner(tmp_path) -> None:
+    from rpent.dashboard.events import NullDashboardEventSink
+    from rpent.planner.base import build_planner
+    from rpent.planner.model_settings import ModelRequestOverrides
+
+    with pytest.raises(
+        ValueError,
+        match="model_overrides is only supported for the 'api' planner",
+    ):
+        build_planner(
+            "codex",
             output_dir=tmp_path,
             recipe_tag="tag",
             robot_name="demo",
-            model="openai:gpt-5.4",
             dashboard_events=NullDashboardEventSink(),
-            stateless=True,
+            model_overrides=ModelRequestOverrides(temperature=0.2),
         )
-        assert api_bad.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S

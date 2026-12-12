@@ -36,7 +36,7 @@ RPent 将任务规划、工具执行和环境运行分开：规划器选择工�
    * - 组件
      - 职责
    * - Planner
-     - 选择工具、维护模型交互并返回 ``PlannerResult``。``api`` 使用 Pydantic AI 原生循环，默认通过 Harness 分级上下文压缩管理历史；在 ``--policy-mode stateless`` 下，通过基于 4 个生命周期钩子的 ``StatelessCompaction``\ （Pydantic AI capability）按轮重建历史提示词。``claude_code`` 和 ``codex`` 使用各自的 SDK，其中 ``codex`` 在 ``--policy-mode stateless`` 下通过 ``codex_driver.py`` 在临时线程中提交代码并由宿主机执行。``gemini_cli`` 和 ``opencode`` 复用 ``rpent/planner/utils/acp.py`` 中的 ACP 驱动；LIBERO Flash 执行保存的计划。
+     - 选择工具、维护模型交互并返回 ``PlannerResult``。``api`` 使用 Pydantic AI 原生循环，默认通过 Harness 分级上下文压缩管理历史；在 ``--policy-mode stateless`` 下，通过 ``StatelessCompaction``\ （Pydantic AI capability）按轮重建历史提示词。``claude_code`` 和 ``codex`` 使用各自的 SDK，其中 ``codex`` 在 ``--policy-mode stateless`` 下通过 ``codex_driver.py`` 在临时线程中提交代码并由宿主机执行。``gemini_cli`` 和 ``opencode`` 复用 ``rpent/planner/utils/acp.py`` 中的 ACP 驱动；LIBERO Flash 执行保存的计划。
    * - Code policy
      - 位于 ``rpent/code_policy/``，提供策略模式判定（``POLICY_MODES``、``is_code_policy()``）与沙箱 Python 代码单元运行时（``CodeSession``、``CodePolicyTools``）。无状态规划器共享组件（``history``、``observation``、``policy_tools``、``retry``、``artifacts``）位于 ``rpent/planner/stateless/``。
    * - Toolkit

@@ -276,3 +276,278 @@ def test_dashboard_switch_from_stateless_to_standard_resets_defaults_without_lea
     assert captured_build[-1]["codex_sandbox"] == "workspace-write"
     assert captured_build[-1]["reasoning_effort"] == "none"
     assert captured_solve[-1]["max_turns"] == 100
+
+
+def test_collect_explicit_cli_args_handles_both_flag_forms():
+    from rpent.cli.main import _collect_explicit_cli_args
+
+    parser = _build_argparser()
+    explicit = _collect_explicit_cli_args(
+        parser,
+        [
+            "--max-turns",
+            "50",
+            "--code-timeout-s=300",
+            "--code-max-calls",
+            "16",
+            "--reasoning-effort=low",
+            "--codex-sandbox",
+            "workspace-write",
+            "--",
+            "--planner-timeout-s",
+            "999",
+        ],
+    )
+    assert {
+        "max_turns",
+        "code_timeout_s",
+        "code_max_calls",
+        "reasoning_effort",
+        "codex_sandbox",
+    }.issubset(explicit)
+    assert "planner_timeout_s" not in explicit
+
+
+def test_dashboard_mode_switch_preserves_explicit_cli_args_and_finalizes_task_args(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    from rpent.cli import policy as cli_policy
+    from rpent.dashboard.events import NullDashboardEventSink
+    from rpent.planner.base import PlannerResult
+    from rpent.robots.prompt_bundle import PromptBundle
+    from rpent.robots.robot_spec import RunConfig
+    from rpent.session import EnvState
+    from rpent.tools import Toolkit
+
+    monkeypatch.setattr(cli_policy, "nono", lambda: "/usr/bin/nono")
+    monkeypatch.setattr(dashboard, "init_output_dir", lambda path, **kwargs: path)
+
+    captured_build = []
+    captured_solve = []
+    captured_finalize = []
+    captured_configs = []
+
+    class _FakePlanner:
+        def solve(self, **kwargs):
+            captured_solve.append(dict(kwargs))
+            return PlannerResult(
+                finish_result={"status": "success", "summary": "done"},
+                stop_reason="finish",
+            )
+
+    def _fake_build_planner(planner_type, **kwargs):
+        captured_build.append({"planner_type": planner_type, **kwargs})
+        return _FakePlanner()
+
+    class _StubToolkit(Toolkit):
+        _capture_observations = False
+
+        def __init__(self, root: Path) -> None:
+            super().__init__(
+                dashboard_events=NullDashboardEventSink(),
+                state=EnvState(root),
+                memory=None,
+            )
+
+    monkeypatch.setattr(dashboard, "build_planner", _fake_build_planner)
+    monkeypatch.setattr(
+        dashboard,
+        "get_toolkit",
+        lambda *args, **kwargs: _StubToolkit(tmp_path / "env"),
+    )
+
+    def _parse_config(a):
+        captured_configs.append(
+            {
+                "code_timeout_s": a.code_timeout_s,
+                "code_max_calls": a.code_max_calls,
+                "max_turns": a.max_turns,
+            }
+        )
+        return RunConfig(
+            recipe_tag="demo",
+            output_dir=Path(a.output_dir),
+            prompt_vars={},
+            task_desc={},
+            use_memory=False,
+        )
+
+    spec = SimpleNamespace(
+        name="demo_robot",
+        is_real_robot=False,
+        supports_exploration=False,
+        supports_human_interactive_exploration=False,
+        supports_no_am=False,
+        prompts=PromptBundle(
+            system=lambda _: "sys",
+            user=lambda _: "user",
+            code_system=lambda _: "code_sys",
+        ),
+        prepare_prompt_vars=None,
+        finalize_run=lambda ctx: captured_finalize.append(ctx),
+        parse_config=_parse_config,
+        init_runtime=lambda *args, **kwargs: ([], {}),
+    )
+    state = SimpleNamespace(
+        task_replacement_requested=False,
+        task_finalization_cancelled=False,
+        session_state="running",
+        operator_verdict=None,
+        operator=None,
+        emit=lambda event: None,
+        bind_toolkit=lambda tk: None,
+        unbind_toolkit=lambda tk: None,
+    )
+
+    # 1) Non-stateless session with explicit --max-turns 50 and --reasoning-effort low
+    # switching to stateless must keep explicit CLI flags and pass task_args to RunFinalizationContext.
+    standard_args = argparse.Namespace(
+        robot_name="demo_robot",
+        planner="api",
+        policy_mode="tools",
+        explore=False,
+        no_am=False,
+        no_images=True,
+        code_timeout_s=120.0,
+        code_max_calls=100,
+        max_turns=50,
+        max_tokens=1024,
+        context_window=None,
+        planner_timeout_s=None,
+        reasoning_effort="low",
+        codex_sandbox=None,
+        claude_code_max_budget_usd=None,
+        base_url=None,
+        model="openai:gpt-5.4",
+        verbose=False,
+        record_trajectory=False,
+        shared_mcp_servers=(),
+        _explicit_cli_args=frozenset({"max_turns", "reasoning_effort"}),
+    )
+    claimed_stateless = SimpleNamespace(
+        number=1,
+        request={"policy_mode": "stateless", "planner_timeout_s": 90},
+        output_dir=tmp_path / "to_stateless",
+    )
+    dashboard._run_dashboard_task(
+        args=standard_args,
+        robot_spec=spec,
+        state=state,
+        claimed=claimed_stateless,
+        shared_runtime_kwargs={},
+        unique_components=set(),
+        session_root=tmp_path,
+    )
+    assert captured_build[-1]["stateless"] is True
+    assert captured_build[-1]["reasoning_effort"] == "low"
+    assert captured_solve[-1]["max_turns"] == 50
+    assert captured_configs[-1]["code_timeout_s"] == 600.0
+    assert captured_configs[-1]["code_max_calls"] == 32
+    assert captured_finalize[-1].reasoning_effort == "low"
+    assert captured_finalize[-1].max_turns == 50
+    assert captured_finalize[-1].planner_timeout_s == 90
+
+    # 2) Stateless session with explicit --max-turns 120 and --reasoning-effort high
+    # switching back to code must keep those explicit CLI values even though they match stateless defaults.
+    stateless_args = argparse.Namespace(**vars(standard_args))
+    stateless_args.planner = "codex"
+    stateless_args.policy_mode = "stateless"
+    stateless_args.max_turns = 120
+    stateless_args.code_timeout_s = 600.0
+    stateless_args.code_max_calls = 32
+    stateless_args.reasoning_effort = "high"
+    stateless_args._explicit_cli_args = frozenset({"max_turns", "reasoning_effort"})
+    claimed_code = SimpleNamespace(
+        number=2,
+        request={"policy_mode": "code"},
+        output_dir=tmp_path / "to_code",
+    )
+    dashboard._run_dashboard_task(
+        args=stateless_args,
+        robot_spec=spec,
+        state=state,
+        claimed=claimed_code,
+        shared_runtime_kwargs={},
+        unique_components=set(),
+        session_root=tmp_path,
+    )
+    assert captured_build[-1]["stateless"] is False
+    assert captured_build[-1]["reasoning_effort"] == "high"
+    assert captured_solve[-1]["max_turns"] == 120
+    assert captured_configs[-1]["code_timeout_s"] == 120.0
+    assert captured_configs[-1]["code_max_calls"] == 100
+    assert captured_finalize[-1].reasoning_effort == "high"
+    assert captured_finalize[-1].max_turns == 120
+
+    # 3) Fallback without _explicit_cli_args: non-default values are preserved when switching to stateless.
+    no_meta_args = argparse.Namespace(
+        **{k: v for k, v in vars(standard_args).items() if k != "_explicit_cli_args"}
+    )
+    claimed_stateless_fallback = SimpleNamespace(
+        number=3,
+        request={"policy_mode": "stateless"},
+        output_dir=tmp_path / "to_stateless_fallback",
+    )
+    dashboard._run_dashboard_task(
+        args=no_meta_args,
+        robot_spec=spec,
+        state=state,
+        claimed=claimed_stateless_fallback,
+        shared_runtime_kwargs={},
+        unique_components=set(),
+        session_root=tmp_path,
+    )
+    assert captured_build[-1]["reasoning_effort"] == "low"
+    assert captured_solve[-1]["max_turns"] == 50
+    assert captured_configs[-1]["code_timeout_s"] == 600.0
+
+
+def test_validate_policy_options_rejects_flash_code_and_invalid_context_window(
+    monkeypatch,
+):
+    from rpent.cli import policy as cli_policy
+
+    monkeypatch.setattr(cli_policy, "nono", lambda: "/usr/bin/nono")
+    robot = SimpleNamespace(name="demo", supports_no_am=True)
+
+    with pytest.raises(ValueError, match="cannot be used with --planner flash"):
+        cli_policy.validate_policy_options(
+            argparse.Namespace(planner="flash", policy_mode="code"),
+            robot,
+        )
+
+    with pytest.raises(ValueError, match="--context-window must be positive"):
+        cli_policy.validate_policy_options(
+            argparse.Namespace(planner="api", policy_mode="tools", context_window=0),
+            robot,
+        )
+
+    with pytest.raises(ValueError, match="--context-window is only supported"):
+        cli_policy.validate_policy_options(
+            argparse.Namespace(
+                planner="codex", policy_mode="code", context_window=64000
+            ),
+            robot,
+        )
+
+    # Valid combinations pass without error.
+    assert (
+        cli_policy.validate_policy_options(
+            argparse.Namespace(
+                planner="codex", policy_mode="stateless", context_window=64000
+            ),
+            robot,
+        )
+        is None
+    )
+    assert (
+        cli_policy.validate_policy_options(
+            argparse.Namespace(
+                planner="api", policy_mode="tools", context_window=64000
+            ),
+            robot,
+        )
+        is None
+    )

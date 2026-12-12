@@ -36,7 +36,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - RPent tool-call budget for the whole task. Follow-up messages and interrupts do not reset it; see :ref:`planner-limits`.
    * - ``--policy-mode``
      - ``tools``
-     - ``tools`` (direct tool calls), ``code`` (persistent Python cells in a stateful LLM conversation), or ``stateless`` (PyRUA: one Python cell per turn with persistent Python variables while LLM context is rebuilt history-first each turn; ``api`` and ``codex`` only). ``code`` and ``stateless`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`pyrua` for setup and supported planners.
+     - ``tools`` (direct tool calls), ``code`` (persistent Python cells in a stateful LLM conversation), or ``stateless`` (PyRUA: one Python cell per turn with persistent Python variables while LLM context is rebuilt from structured history each turn; ``api`` and ``codex`` only). ``code`` and ``stateless`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`pyrua` for setup and supported planners.
    * - ``--no-am``
      - ``false``
      - Skip the action model and expose the tools that work without it. Requires ``--policy-mode code`` or ``--policy-mode stateless`` (errors if passed alone). See :doc:`pyrua` for supported robots and simulators.
@@ -50,7 +50,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``8192``
      - ``api`` only: token limit per model response.
    * - ``--context-window``
-     - ``—`` (``stateless``: model length / ``300000`` for ``api``, ``300000`` for ``codex``)
+     - ``—`` (see :ref:`pyrua-stateless` for ``stateless``)
      - Context window limit in tokens for ``api``, or for ``codex`` under ``--policy-mode stateless`` (rejected by other planners). Controls compaction for stateful ``api`` and history budgeting for ``stateless`` mode. See :ref:`planner-api` and :ref:`pyrua-stateless`.
    * - ``--reasoning-effort``
      - ``api``: ``high``; ``--policy-mode stateless`` (``api`` / ``codex``): ``high``; other CLI/SDK planners: ``none``
@@ -66,7 +66,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``api`` only: override request parameters via a JSON object or ``@path/to/file.json`` (e.g., ``temperature``, ``seed``, ``extra_body``, or ``tool_choice`` in stateless mode). Unknown keys are rejected; see :ref:`planner-api-model-settings` for supported fields and validation rules.
    * - ``--planner-timeout-s``
      - ``—``
-     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. With ``--policy-mode stateless``, omitting this flag sets no episode wall-clock limit; instead, ``CELL_TIMEOUT_S`` (default ``600`` s for ``api``) and ``CODEX_TIMEOUT_S`` (default ``1800`` s for ``codex``; does not read ``CELL_TIMEOUT_S``) control the per-turn timeout. Passing ``--planner-timeout-s`` explicitly still enforces an episode wall-clock limit.
+     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. Under ``--policy-mode stateless``, omitting this flag disables the episode limit and uses per-turn timeouts instead (see :ref:`pyrua-stateless`).
    * - ``--codex-sandbox``
      - ``full-access`` (``read-only`` with ``--policy-mode stateless``)
      - Codex shell sandbox: ``read-only``, ``workspace-write``, or ``full-access``. Other planners ignore this flag.

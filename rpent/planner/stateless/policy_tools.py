@@ -326,7 +326,8 @@ class StatelessCodePolicyTools(CodePolicyTools):
             terminal_status = self._terminal_episode_status()
             if terminal_status is not None:
                 hint = (
-                    "Call robo.finish(status='success', ...) to complete the task."
+                    "Episode already terminated; inspect the final state/observation "
+                    "and call robo.finish(status='success' or 'failure', ...) accordingly."
                     if terminal_status == "terminated"
                     else "Call robo.finish(status='failure', ...) to complete the task."
                 )

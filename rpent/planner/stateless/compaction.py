@@ -243,7 +243,7 @@ def _is_capacity_error(exc: Exception) -> bool:
 
 
 class StatelessCompaction(AbstractCapability[Any]):
-    """4-hook stateless compaction, validation, retry, and artifact capability.
+    """Pydantic AI capability for stateless compaction, validation, retry, and artifacts.
 
     Hooks:
     - ``wrap_node_run``: deterministic turn progression, wall-budget / tool-limit /
@@ -1056,6 +1056,7 @@ class StatelessCompaction(AbstractCapability[Any]):
                 can_retry=self._can_retry_request,
                 is_capacity_error=_is_capacity_error,
                 has_executed_cells=lambda: len(self._history.records) > 0,
+                max_backoff_deadline_s=self._turn_deadline if self._in_repair else None,
             )
         finally:
             self._in_node_retry = False

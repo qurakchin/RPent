@@ -767,17 +767,21 @@ def test_stateless_cancellation_stops_cleanly(tmp_path: Path) -> None:
         dashboard_events=NullDashboardEventSink(),
         stateless=True,
     )
-    with pytest.raises(asyncio.CancelledError):
-        planner.solve(
-            system_prompt=SYSTEM_PROMPT,
-            user_message=TASK_PROMPT,
-            toolkit=policy_tools,
-            max_turns=5,
-            cancellation=cancellation,
-        )
+    result = planner.solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=5,
+        cancellation=cancellation,
+    )
 
     assert calls == 1
     assert policy_tools._on_cell_record is None
+    assert result.stop_reason == "cancelled"
+    assert result.stop_info is not None
+    assert result.stop_info["category"] == "cancelled"
+    assert result.stop_info["process_interrupted"] is True
+    assert (tmp_path / "stateless" / "report.json").is_file()
 
 
 def test_no_code_retry_prompt_mentions_robo_finish_not_bare_finish() -> None:
@@ -3594,3 +3598,166 @@ def test_stateless_api_loop_preserves_model_returned_without_code_over_planner_e
     assert result.stop_info is not None
     assert result.stop_info["category"] == "error"
     assert result.error is not None and "3 repair attempt(s)" in result.error
+
+
+def test_api_agent_loop_rejects_tool_choice_when_not_stateless() -> None:
+    """R3-12: non-stateless ApiAgentLoop rejects model_overrides.tool_choice."""
+
+    def _unused(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(parts=[])
+
+    with pytest.raises(
+        ValueError,
+        match="model_overrides.tool_choice is only supported in stateless mode",
+    ):
+        ApiAgentLoop(
+            model=FunctionModel(_unused),
+            dashboard_events=NullDashboardEventSink(),
+            stateless=False,
+            model_overrides=ModelRequestOverrides(tool_choice="auto"),
+        )
+
+
+def test_stateless_api_loop_external_cancellation_writes_report_and_returns_cancelled(
+    tmp_path: Path,
+) -> None:
+    """PAR-01: external PlannerCancellation returns PlannerResult('cancelled') and saves stateless/report.json."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    started = threading.Event()
+    cancellation = PlannerCancellation()
+
+    async def _blocking_stream(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        del messages, info
+        started.set()
+        await asyncio.Event().wait()
+        yield _python_delta("robo.finish(status='success', summary='unreachable')")
+
+    loop = ApiAgentLoop(
+        model=FunctionModel(stream_function=_blocking_stream),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            loop.solve,
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=policy_tools,
+            max_turns=3,
+            cancellation=cancellation,
+        )
+        assert started.wait(timeout=5.0)
+        cancellation.cancel()
+        result = future.result(timeout=5.0)
+
+    assert result.stop_reason == "cancelled"
+    assert result.finish_result is None
+    assert result.stop_info is not None
+    assert result.stop_info["reason"] == "cancelled"
+    assert result.stop_info["category"] == "cancelled"
+    assert result.stop_info["process_interrupted"] is True
+    assert result.stop_info["execution_certain"] is True
+
+    report_path = tmp_path / "stateless" / "report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["stop_reason"] == "cancelled"
+    assert report["stop_info"]["category"] == "cancelled"
+    assert report["finish_result"] is None
+
+
+def test_non_stateless_api_loop_external_cancellation_raises_cancelled_error() -> None:
+    """PAR-01: non-stateless ApiAgentLoop preserves CancelledError propagation on external cancel."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    state = _FakeEnvState(include_image=False)
+    toolkit = _FakeRobotToolkit(state=state)
+    started = threading.Event()
+    cancellation = PlannerCancellation()
+
+    async def _blocking_stream(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[str]:
+        del messages, info
+        started.set()
+        await asyncio.Event().wait()
+        yield "unreachable"
+
+    loop = ApiAgentLoop(
+        model=FunctionModel(stream_function=_blocking_stream),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=False,
+        no_images=True,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            loop.solve,
+            system_prompt=SYSTEM_PROMPT,
+            user_message=TASK_PROMPT,
+            toolkit=toolkit,
+            max_turns=3,
+            cancellation=cancellation,
+        )
+        assert started.wait(timeout=5.0)
+        cancellation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            future.result(timeout=5.0)
+
+
+def test_stateless_in_turn_repair_transient_error_fails_fast_before_turn_deadline(
+    tmp_path: Path,
+) -> None:
+    """R3-08: transient error during in-turn repair does not sleep past _turn_deadline."""
+    import time
+
+    policy_tools, _, _, _ = _make_stateless_toolkit(tmp_path, include_image=False)
+    call_count = 0
+
+    async def _bad_syntax_then_transient(
+        messages: list[Any], info: AgentInfo
+    ) -> AsyncIterator[dict[int, DeltaToolCall]]:
+        nonlocal call_count
+        del messages, info
+        call_count += 1
+        if call_count == 1:
+            # Syntactically invalid Python triggers wrap_tool_execute ModelRetry (_in_repair=True).
+            yield _python_delta("def broken(:\n    pass")
+            return
+        raise ConnectionResetError("upstream 503 during repair")
+
+    started = time.monotonic()
+    result = ApiAgentLoop(
+        model=FunctionModel(stream_function=_bad_syntax_then_transient),
+        dashboard_events=NullDashboardEventSink(),
+        stateless=True,
+        no_images=True,
+        turn_timeout_s=0.4,
+        retry_backoffs_s=(30.0,),
+    ).solve(
+        system_prompt=SYSTEM_PROMPT,
+        user_message=TASK_PROMPT,
+        toolkit=policy_tools,
+        max_turns=3,
+    )
+    elapsed_s = time.monotonic() - started
+
+    assert call_count == 2
+    assert elapsed_s < 2.0
+    assert result.stop_reason == "planner_error"
+    report = json.loads(
+        (tmp_path / "stateless" / "report.json").read_text(encoding="utf-8")
+    )
+    error_attempts = [a for a in report["retry_attempts"] if a["status"] == "error"]
+    assert error_attempts
+    assert error_attempts[-1].get("exhausted") is True
+    assert report["stats"]["retries_used"] == 0

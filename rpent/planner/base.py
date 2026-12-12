@@ -413,6 +413,8 @@ def build_planner(
             "--policy-mode stateless is only supported for api and codex "
             f"planners, got {planner_type!r}"
         )
+    if planner_type != "api" and model_overrides is not None:
+        raise ValueError("model_overrides is only supported for the 'api' planner")
     if planner_timeout_s is not None and (
         isinstance(planner_timeout_s, bool)
         or not isinstance(planner_timeout_s, (int, float))
@@ -444,10 +446,15 @@ def build_planner(
         if stateless and (raw_cell_timeout := os.environ.get("CELL_TIMEOUT_S")):
             try:
                 parsed_timeout = float(raw_cell_timeout)
-            except ValueError:
-                parsed_timeout = DEFAULT_TURN_TIMEOUT_S
-            if math.isfinite(parsed_timeout) and parsed_timeout > 0:
-                api_turn_timeout_s = parsed_timeout
+            except ValueError as exc:
+                raise ValueError(
+                    f"CELL_TIMEOUT_S must be a finite positive number, got {raw_cell_timeout!r}"
+                ) from exc
+            if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+                raise ValueError(
+                    f"CELL_TIMEOUT_S must be a finite positive number, got {raw_cell_timeout!r}"
+                )
+            api_turn_timeout_s = parsed_timeout
         api_reasoning_effort = (
             ("high" if stateless else "none")
             if reasoning_effort is None

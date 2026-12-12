@@ -230,8 +230,9 @@ Run PyRUA with Remote Services
 
 PyRUA runs Python cells on the RPent host. Set up the
 :ref:`PyRUA sandbox <pyrua-sandbox>` on that host and add
-``--policy-mode code`` to the client command in :ref:`remote-connect-rpent` or
-to the Dashboard launch command above.
+``--policy-mode code``—or ``--policy-mode stateless`` with ``api`` or
+``codex`` (see :ref:`pyrua-stateless`)—to the client command in
+:ref:`remote-connect-rpent` or to the Dashboard launch command above.
 
 In Dashboard mode, PyRUA still uses a local environment service (only
 ``--am-endpoint`` and ``--sam3-endpoint`` can be remote); use the CLI for a

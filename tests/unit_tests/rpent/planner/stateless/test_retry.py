@@ -797,3 +797,68 @@ def test_extract_error_signals_tracks_context_suppress_and_cycles() -> None:
     a.__cause__ = b
     b.__context__ = a
     assert classify_error(a) == "unknown"
+
+
+def test_run_with_transient_retries_respects_max_backoff_deadline_s() -> None:
+    async def _run() -> None:
+        # When next backoff would exceed max_backoff_deadline_s, fail fast without sleeping.
+        attempts = 0
+
+        async def _always_transient(_timeout: float | None) -> str:
+            nonlocal attempts
+            attempts += 1
+            raise ConnectionResetError("temporary drop")
+
+        budget = RetryBudget(
+            turn_timeout_s=10.0,
+            wall_timeout_s=None,
+            max_retries=3,
+            backoffs_s=(5.0,),
+            jitter=False,
+        )
+        stats = RetryStats()
+        started = time.monotonic()
+        with pytest.raises(ConnectionResetError):
+            await run_with_transient_retries(
+                _always_transient,
+                budget=budget,
+                stats=stats,
+                turn=1,
+                max_backoff_deadline_s=started + 0.2,
+            )
+        elapsed_s = time.monotonic() - started
+        assert attempts == 1
+        assert elapsed_s < 0.5
+        assert stats.retries_used == 0
+        assert stats.attempts[-1].get("exhausted") is True
+
+        # When backoff fits comfortably before max_backoff_deadline_s, retry succeeds.
+        retry_attempts = 0
+
+        async def _fail_once(_timeout: float | None) -> str:
+            nonlocal retry_attempts
+            retry_attempts += 1
+            if retry_attempts == 1:
+                raise ConnectionResetError("temporary drop")
+            return "recovered"
+
+        ok_budget = RetryBudget(
+            turn_timeout_s=10.0,
+            wall_timeout_s=None,
+            max_retries=3,
+            backoffs_s=(0.01,),
+            jitter=False,
+        )
+        ok_stats = RetryStats()
+        out = await run_with_transient_retries(
+            _fail_once,
+            budget=ok_budget,
+            stats=ok_stats,
+            turn=1,
+            max_backoff_deadline_s=time.monotonic() + 5.0,
+        )
+        assert out == "recovered"
+        assert retry_attempts == 2
+        assert ok_stats.retries_used == 1
+
+    asyncio.run(_run())

@@ -50,7 +50,7 @@
      - ``8192``
      - 仅 ``api``：每次模型回复的 token 上限。
    * - ``--context-window``
-     - ``—``\ （``stateless`` 下 ``api`` 为模型长度 / ``300000``，``codex`` 为 ``300000``）
+     - ``—``\ （``stateless`` 见 :ref:`pyrua-stateless`\ ）
      - 上下文窗口上限（整数 token 数），适用于 ``api`` 规划器，或 ``--policy-mode stateless`` 下的 ``codex`` 规划器（其他规划器会拒绝）。用于控制有状态 ``api`` 的压缩阈值及无状态模式的历史预算，详见 :ref:`planner-api` 和 :ref:`pyrua-stateless`\ 。
    * - ``--reasoning-effort``
      - ``api``：``high``；``--policy-mode stateless``\ （``api`` / ``codex``）：``high``；其他 CLI/SDK 规划器：``none``
@@ -60,7 +60,7 @@
      - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖请求参数（如 ``temperature``\ 、``seed``\ 、``extra_body``\ ，以及无状态模式下的 ``tool_choice``）。未知键会被拒绝，完整字段与校验规则见 :ref:`planner-api-model-settings`\ 。
    * - ``--planner-timeout-s``
      - ``—``
-     - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。常规模式下按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ 。在 ``--policy-mode stateless`` 下，未显式传入此参数时默认无整回合墙钟上限，改为由 ``CELL_TIMEOUT_S``\ （``api`` 默认 ``600`` 秒）和 ``CODEX_TIMEOUT_S``\ （``codex`` 默认 ``1800`` 秒，不读取 ``CELL_TIMEOUT_S``）控制单轮超时；显式传入 ``--planner-timeout-s`` 时仍作为整回合墙钟上限生效。
+     - 在线规划器运行的墙钟超时（秒；终端交互式 API/Claude 会话不受限）。常规模式下按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ 。在 ``--policy-mode stateless`` 下，省略该参数时不设整回合上限、改用单轮超时（详见 :ref:`pyrua-stateless`\ ）。
    * - ``--codex-sandbox``
      - ``full-access``\ （``--policy-mode stateless`` 下为 ``read-only``）
      - Codex Shell 沙箱，可选 ``read-only``、``workspace-write`` 或 ``full-access``。其他规划器会忽略此参数。

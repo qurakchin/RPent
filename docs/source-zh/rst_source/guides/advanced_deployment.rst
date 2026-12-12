@@ -175,7 +175,7 @@ SAM3 服务只加载一次模型，可以由多个 RPent 运行复用。
 用 PyRUA 连接远程服务
 ----------------------
 
-PyRUA 在 RPent 主机上执行 Python 代码。先在这台主机上配置 :ref:`PyRUA 沙箱 <pyrua-sandbox>`\ ，再给 :ref:`remote-connect-rpent` 中的客户端命令或上文的 Dashboard 启动命令加上 ``--policy-mode code``\ 。
+PyRUA 在 RPent 主机上执行 Python 代码。先在这台主机上配置 :ref:`PyRUA 沙箱 <pyrua-sandbox>`\ ，再给 :ref:`remote-connect-rpent` 中的客户端命令或上文的 Dashboard 启动命令加上 ``--policy-mode code``\ ，或在 ``api`` / ``codex`` 规划器下使用 ``--policy-mode stateless``\ （详见 :ref:`pyrua-stateless`\ ）。
 
 Dashboard 模式下 PyRUA 仍使用本地环境服务（仅 ``--am-endpoint`` 和 ``--sam3-endpoint`` 可指向远程）；需要连接远程 ``--env-endpoint`` 时请使用 CLI。
 

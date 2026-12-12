@@ -211,10 +211,11 @@ def _reject_host_mcp_servers(cwd: str) -> None:
 
 def _disabled_host_skills_override(cwd: str) -> str | None:
     """Build a ``skills.config=[...]`` override disabling host ``SKILL.md`` files."""
+    cwd_path = Path(cwd).resolve()
     roots = (
         _codex_home() / "skills",
         Path.home() / ".agents" / "skills",
-        Path(cwd) / ".agents" / "skills",
+        *(p / ".agents" / "skills" for p in (cwd_path, *cwd_path.parents)),
     )
     seen: set[Path] = set()
     seen_dirs: set[tuple[int, int]] = set()
@@ -1005,6 +1006,7 @@ class _LockedMcpServer:
         self._starting = False
         self._started = False
         self._stopped = False
+        self._stop_failed = False
 
     def start(self) -> str:
         with self._cond:
@@ -1024,14 +1026,18 @@ class _LockedMcpServer:
                 self._started = True
                 self._cond.notify_all()
                 return url
+        stop_failed = True
         try:
-            self._inner.stop()
+            stop_result = self._inner.stop()
+            stop_failed = stop_result is False
         except Exception as exc:
             logger.warning(
                 "Codex MCP server stop() after interrupted start failed: %s", exc
             )
         finally:
             with self._cond:
+                if stop_failed:
+                    self._stop_failed = True
                 self._starting = False
                 self._cond.notify_all()
         raise RuntimeError("Codex MCP server stopped during start")
@@ -1048,7 +1054,7 @@ class _LockedMcpServer:
                 if self._starting:
                     return False
             if not self._started:
-                return True
+                return not self._stop_failed
             self._started = False
         result = self._inner.stop()
         if result is False:
@@ -1433,7 +1439,7 @@ async def _execute_ephemeral_turn(
         _flush_reasoning()
         await _interrupt_once()
         interrupted_after_accept = True
-        post_int_deadline = min(deadline, loop.time() + _POST_INTERRUPT_TIMEOUT_S)
+        post_int_deadline = loop.time() + _POST_INTERRUPT_TIMEOUT_S
 
     async def _interrupt_invalid_exhausted() -> None:
         nonlocal post_int_deadline, interrupted_after_invalid_exhausted
@@ -1593,7 +1599,6 @@ async def _execute_ephemeral_turn(
                     accept_seen
                     and not accepted_confirmed
                     and accept_confirm_deadline is not None
-                    and loop.time() < deadline
                 )
                 if accept_confirm_expired:
                     logger.warning(
@@ -1607,7 +1612,6 @@ async def _execute_ephemeral_turn(
                     accepted_confirmed
                     and not interrupted_after_accept
                     and pending_int_deadline is not None
-                    and loop.time() < deadline
                 )
                 if grace_expired:
                     await _interrupt_post_accept()
@@ -1826,6 +1830,11 @@ async def _execute_ephemeral_turn(
                 thread_id=thread_id,
                 turn_id=turn_id,
             )
+        retry_suffix = (
+            f" (retries={retry_count}, last_retry={last_retry_error})"
+            if retry_count > 0 or last_retry_error
+            else ""
+        )
         raise asyncio.TimeoutError(
             f"Codex stateless turn {turn} timed out"
             + (
@@ -1833,6 +1842,7 @@ async def _execute_ephemeral_turn(
                 if attempt_timeout_s is not None
                 else ""
             )
+            + retry_suffix
         )
 
     if capacity_fast_aborted and not has_accepted:
@@ -1958,6 +1968,18 @@ async def run_stateless_codex(
     turn converges.
     """
     started_at = time.monotonic()
+    if max_turns < 1:
+        raise ValueError("max_turns must be positive")
+    if timeout_s is not None:
+        timeout_val = float(timeout_s)
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise ValueError(f"timeout_s must be finite and > 0, got {timeout_s!r}")
+    if turn_timeout_s is not None:
+        turn_timeout_val = float(turn_timeout_s)
+        if not math.isfinite(turn_timeout_val) or turn_timeout_val <= 0:
+            raise ValueError(
+                f"turn_timeout_s must be finite and > 0, got {turn_timeout_s!r}"
+            )
     output_dir_path = Path(output_dir)
     if isinstance(toolkit, CodePolicyTools) and not isinstance(
         toolkit, StatelessCodePolicyTools
@@ -2164,9 +2186,19 @@ async def run_stateless_codex(
                     with contextlib.suppress(Exception):
                         maybe_awaitable = on_cancel()
                         if inspect.isawaitable(maybe_awaitable):
-                            await maybe_awaitable
+                            if not inspect.iscoroutine(maybe_awaitable):
+
+                                async def _run_awaitable(
+                                    awaitable: Any = maybe_awaitable,
+                                ) -> Any:
+                                    return await awaitable
+
+                                maybe_awaitable = _run_awaitable()
+                            await _shielded_cleanup(maybe_awaitable)
                 if not task.done():
-                    if not await _cancel_and_reap(task, _CLEANUP_TIMEOUT_S):
+                    if not await _shielded_cleanup(
+                        _cancel_and_reap(task, _CLEANUP_TIMEOUT_S)
+                    ):
                         cleanup_incomplete = True
                 raise
             finally:
@@ -2234,6 +2266,7 @@ async def run_stateless_codex(
         turn_saved = True
         turn_started = time.monotonic()
         current_prompt_text: str | None = None
+        saved_images: list[str] = []
 
         def _save_turn(
             turn_num: int,
@@ -2247,12 +2280,14 @@ async def run_stateless_codex(
             elapsed_s: float | None = None,
             error: str | None = None,
             include_error: bool = False,
+            images: Sequence[str] | None = None,
             extra: Mapping[str, Any] | None = None,
         ) -> None:
             nonlocal turn_saved
             payload: dict[str, Any] = {
                 "turn": turn_num,
                 "request_text": request_text,
+                "images": (list(images) if images is not None else list(saved_images)),
                 "thread_id": thread_id,
                 "turn_id": turn_id,
                 "submission_attempts": (
@@ -2284,35 +2319,59 @@ async def run_stateless_codex(
 
         policy_tools.set_cell_callback(history.append_cell)
         cell_callback_set = True
-        setup_complete = True
-        startup_wall_exhausted = False
-        if not budget.is_stopped():
-            startup_timeout_s, startup_wall_detail = budget.compute_attempt_timeout_s(
-                turn=1, attempt_index=1
-            )
-            if startup_wall_detail is not None:
-                stop_reason = "wall_budget_exhausted"
-                error = startup_wall_detail
-                _save_turn(
-                    1,
-                    stop_reason=stop_reason,
-                    elapsed_s=0.0,
-                    error=error,
-                    include_error=True,
-                )
-                startup_wall_exhausted = True
-            else:
-                await _run_cancellable(
-                    asyncio.wait_for(_ensure_runtime(), timeout=startup_timeout_s)
-                    if startup_timeout_s is not None
-                    else _ensure_runtime()
-                )
         with (
             artifacts.output_path.open("w") as output_file,
             artifacts.raw_stream_path.open("w") as raw_file,
         ):
+            setup_complete = True
+            startup_wall_exhausted = False
+            if not budget.is_stopped():
+                startup_timeout_s, startup_wall_detail = (
+                    budget.compute_attempt_timeout_s(turn=1, attempt_index=1)
+                )
+                if startup_wall_detail is not None:
+                    stop_reason = "wall_budget_exhausted"
+                    error = startup_wall_detail
+                    _save_turn(
+                        1,
+                        stop_reason=stop_reason,
+                        elapsed_s=0.0,
+                        error=error,
+                        include_error=True,
+                    )
+                    startup_wall_exhausted = True
+                else:
+                    try:
+                        await _run_cancellable(
+                            asyncio.wait_for(
+                                _ensure_runtime(), timeout=startup_timeout_s
+                            )
+                            if startup_timeout_s is not None
+                            else _ensure_runtime()
+                        )
+                    except TimeoutError:
+                        stop_reason = "wall_budget_exhausted"
+                        error = (
+                            f"wall-clock budget exhausted ({budget.wall_timeout_s:g}s) "
+                            "during Codex runtime startup"
+                            if budget.wall_timeout_s is not None
+                            else (
+                                f"Codex runtime startup timed out after "
+                                f"{startup_timeout_s:g}s"
+                                if startup_timeout_s is not None
+                                else "Codex runtime startup timed out"
+                            )
+                        )
+                        _save_turn(
+                            1,
+                            stop_reason=stop_reason,
+                            error=error,
+                            include_error=True,
+                        )
+                        startup_wall_exhausted = True
             if not startup_wall_exhausted:
                 while cells_executed < max_turns:
+                    saved_images = []
                     if budget.is_stopped() or (
                         dashboard_interaction is not None
                         and (
@@ -2466,7 +2525,12 @@ async def run_stateless_codex(
                     turn_inputs: list[Any] = [openai_codex.TextInput(text=prompt_text)]
                     current_prompt_text = prompt_text
                     if snapshot.images and not no_images:
-                        stateless_artifacts.save_input_images(turn, snapshot.images)
+                        saved_images = [
+                            str(path)
+                            for path in stateless_artifacts.save_input_images(
+                                turn, snapshot.images
+                            )
+                        ]
                         for img in snapshot.images:
                             if img.label:
                                 turn_inputs.append(

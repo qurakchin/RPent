@@ -710,7 +710,8 @@ def test_terminal_episode_blocks_motion_tools_and_allows_readonly_and_finish(
         assert "terminated" in blocked_term["error"]
         assert blocked_term["terminated"] is True
         assert blocked_term["truncated"] is False
-        assert "status='success'" in blocked_term["hint"]
+        assert "status='success' or 'failure'" in blocked_term["hint"]
+        assert "inspect the final state/observation" in blocked_term["hint"]
         assert policy.execution_uncertain is False
 
         # Truncated episodes are also blocked for motion tools with a structured dict.
@@ -1034,8 +1035,12 @@ def test_terminal_episode_blocked_calls_count_budget_and_log_calls_jsonl(
         policy.begin_turn(1)
         res1 = policy._dispatch("move", {"dx": 0.1})
         res2 = policy._dispatch("move", {"dx": 0.2})
-        assert isinstance(res1, dict) and "status='success'" in res1["hint"]
-        assert isinstance(res2, dict) and "status='success'" in res2["hint"]
+        assert (
+            isinstance(res1, dict) and "status='success' or 'failure'" in res1["hint"]
+        )
+        assert (
+            isinstance(res2, dict) and "status='success' or 'failure'" in res2["hint"]
+        )
         assert policy._calls == 2
         with pytest.raises(CodePolicyCallLimitError):
             policy._dispatch("move", {"dx": 0.3})

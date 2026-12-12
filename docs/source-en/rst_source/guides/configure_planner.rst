@@ -463,11 +463,11 @@ Common settings are listed below; see :doc:`cli` for all options:
    * - ``--max-turns``
      - RPent tool-call budget for the whole task, default ``100`` (``120`` with ``--policy-mode stateless``). Follow-up messages and interrupts do not reset it.
    * - ``--planner-timeout-s``
-     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. With ``--policy-mode stateless``, omitting this flag sets no episode wall-clock limit; instead, ``CELL_TIMEOUT_S`` (default ``600`` s for ``api``) and ``CODEX_TIMEOUT_S`` (default ``1800`` s for ``codex``; does not read ``CELL_TIMEOUT_S``) control the per-turn timeout. Passing ``--planner-timeout-s`` explicitly still enforces an episode wall-clock limit.
+     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Normally defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. Under ``--policy-mode stateless``, omitting this flag disables the episode limit and uses per-turn timeouts instead (see :ref:`pyrua-stateless`).
    * - ``--max-tokens``
      - ``api`` only: token limit per response, default ``8192``.
    * - ``--context-window``
-     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable). In ``stateless`` mode, ``api`` defaults to the model's context length (fallback ``300000``) and ``codex`` defaults to ``300000`` (see :ref:`pyrua-stateless`).
+     - Context window limit in tokens for ``api``, or for ``codex`` with ``--policy-mode stateless`` (other planners reject this flag). Stateful ``api`` triggers compaction at 80% and defaults to the model's context length (or 200K when unavailable); for ``stateless`` mode defaults and history budgeting, see :ref:`pyrua-stateless`.
    * - ``--reasoning-effort``
      - ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend and model support. Defaults to ``high`` for ``api``, ``high`` for ``--policy-mode stateless`` (``api`` and ``codex``), and ``none`` for other CLI/SDK planners.
 
