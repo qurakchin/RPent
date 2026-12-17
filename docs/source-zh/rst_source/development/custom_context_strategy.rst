@@ -62,7 +62,7 @@
                return Decision.END_TURN
            return Decision.CONTINUE
 
-.. dropdown:: 示例 2：持久化 Memo 摘要策略
+.. dropdown:: 更多示例：持久化 Memo 摘要策略
 
    由于每个代码单元都在全新的 Python 进程中运行，模型可将跨轮状态写入 ``memo``\ 。该策略直接将 ``ctx.memo`` 注入每轮请求，并在静态任务提示词上标记 ``cache_boundary=True``\ 。由于仅使用 ``"user"`` 文本条目，策略只需 ``Capability.PROMPT_ONLY``\ ，可在 ``api`` 与 ``codex`` 上通用。
 
@@ -182,7 +182,7 @@
 - ``required_capability: Capability``\ ：策略所需的最低后端能力级别（``PROMPT_ONLY`` 或 ``FULL``\ ）。
 - ``defaults: StrategyDefaults``\ ：策略默认执行参数（``max_turns``\ 、``code_timeout_s``\ 、``code_max_calls``\ 、``reasoning_effort``\ 、``codex_sandbox``\ ）。\ ``load_strategy`` 要求自定义实现提供 ``StrategyDefaults`` 实例（``BaseContextStrategy`` 默认提供空的 ``StrategyDefaults()``\ ）。
 - ``build_request(self, ctx: TurnContext) -> Request``\ （必选）：根据当前轮次状态构建不可变的 ``Request(system=..., items=...)``\ 。
-- ``on_tool_result(self, ctx: TurnContext, call: ToolCallPart, result: ToolResultPart) -> Decision``\ （必选）：在每次工具调用返回后返回 ``Decision.CONTINUE`` 或 ``Decision.END_TURN``\ （``BaseContextStrategy`` 默认返回 ``Decision.CONTINUE``\ ）。宿主工具门控在接收到一个合法的 ``python`` 代码单元后会自动结束本轮；返回 ``Decision.END_TURN`` 可让策略更早终止当前模型轮次（例如在拒绝调用或操作员工具后）。
+- ``on_tool_result(self, ctx: TurnContext, call: ToolCallPart, result: ToolResultPart) -> Decision``\ （必选）：在未接收合法 ``python`` 代码单元的工具调用（例如被拒绝的提交或操作员工具调用）返回后，决定继续或提前结束本轮（``BaseContextStrategy`` 默认返回 ``Decision.CONTINUE``\ ；返回 ``Decision.END_TURN`` 可提前终止）。一旦宿主门控接收了一个合法的 ``python`` 代码单元，本轮会无条件结束，不再消费该返回值。
 
 以下两个可选钩子由 ``BaseContextStrategy`` 提供默认实现（独立的 ``ContextStrategy`` 实现可省略它们或将其设为 ``None``\ ；若已定义，则必须为可调用对象），用于定制系统提示词或从输入 token 溢出中恢复：
 

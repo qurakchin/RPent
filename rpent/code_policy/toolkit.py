@@ -496,10 +496,10 @@ class CodePolicyTools(Toolkit):
     def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         return self._execute_robot_call_raw(name, arguments)
 
-    def _on_cell_timeout(self) -> None:
-        """Cancel the underlying robot toolkit only when a robot call is in flight."""
+    def _on_cell_timeout(self, handle: CellCancelHandle) -> None:
+        """Cancel the underlying robot toolkit only when a robot call is in flight for ``handle``."""
         with self._scheduler.condition:
-            if not self._in_flight_robot_call:
+            if self._active_handle is not handle or not self._in_flight_robot_call:
                 return
             self._internal_timeout_cancelled_robot = True
             self._toolkit_drained = False

@@ -95,7 +95,7 @@ class CellRunner:
         tools: list[str],
         dispatch: Callable[[str, dict[str, Any]], dict[str, Any] | None],
         workspace: Path,
-        on_timeout: Callable[[], None] | None = None,
+        on_timeout: Callable[[CellCancelHandle], None] | None = None,
     ) -> None:
         self._tools = frozenset(tools)
         self._dispatch = dispatch
@@ -172,7 +172,7 @@ class CellRunner:
                 )
                 and self._on_timeout is not None
             ):
-                self._on_timeout()
+                self._on_timeout(handle)
 
         timer = threading.Timer(timeout_s, _handle_timeout)
         timer.daemon = True

@@ -43,8 +43,9 @@ different robots.
    * - Planner
      - Select tools, manage model interaction, and return ``PlannerResult``.
 
-       - ``--context-strategy native``: ``api`` uses Pydantic AI with tiered context compaction, ``claude_code`` and ``codex`` use their SDKs, ``gemini_cli`` and ``opencode`` share the ACP driver (``rpent/planner/utils/acp.py``), and Flash executes stored plans.
-       - Under ``--policy-mode code``, non-``native`` strategies (e.g., ``history_first`` or ``module:Class``) apply only to ``api`` and ``codex``, which run through ``ContextDriver`` (``rpent/planner/driver/``) with pluggable ``ContextStrategy`` implementations (``rpent/planner/context/``); ``claude_code``, ``gemini_cli``, and ``opencode`` always run their native stateful loops (``flash`` does not support ``--policy-mode code``).
+       - ``api`` & ``codex``: run their native SDK/Pydantic AI loops by default (``--context-strategy native``), or run through ``ContextDriver`` (``rpent/planner/driver/``) with pluggable ``ContextStrategy`` implementations (``rpent/planner/context/``) when ``--policy-mode code`` uses a non-``native`` strategy (e.g., ``history_first`` or ``module:Class``).
+       - ``claude_code``, ``gemini_cli``, & ``opencode``: always run their native stateful loops (``claude_code`` via its SDK; ``gemini_cli`` and ``opencode`` via the shared ACP driver in ``rpent/planner/utils/acp.py``); ``--context-strategy`` does not apply.
+       - ``flash``: executes stored plans and does not support ``--policy-mode code`` or ``--context-strategy``.
    * - Code policy
      - Provide ``POLICY_MODES`` (``("tools", "code")``) and sandboxed Python cell execution in ``rpent/code_policy/``.
    * - Toolkit

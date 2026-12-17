@@ -72,7 +72,7 @@ and ``codex`` via automatic structured item injection).
                return Decision.END_TURN
            return Decision.CONTINUE
 
-.. dropdown:: Example 2: Persisted Memo Summary Strategy
+.. dropdown:: Another Example: Persisted Memo Summary Strategy
 
    Because each cell runs in a fresh Python process, models store small
    cross-turn state in ``memo``. This strategy injects ``ctx.memo`` directly
@@ -215,11 +215,12 @@ protocol (or subclasses ``BaseContextStrategy`` for default implementations):
 - ``build_request(self, ctx: TurnContext) -> Request`` *(required)* — builds
   the immutable ``Request(system=..., items=...)`` for the current turn.
 - ``on_tool_result(self, ctx: TurnContext, call: ToolCallPart, result: ToolResultPart) -> Decision`` *(required)* —
-  returns ``Decision.CONTINUE`` or ``Decision.END_TURN`` after each tool call
-  (``BaseContextStrategy`` defaults to ``Decision.CONTINUE``). The host tool
-  gate always ends the turn once a ``python`` cell is accepted; returning
-  ``Decision.END_TURN`` lets a strategy stop earlier (for example, after a
-  rejected call or operator tool).
+  controls whether the model turn continues or ends after a tool call that does
+  not accept a ``python`` cell, such as a rejected submission or an operator
+  tool (``BaseContextStrategy`` defaults to ``Decision.CONTINUE``; returning
+  ``Decision.END_TURN`` stops the turn early). Once a valid ``python`` cell is
+  accepted, the host tool gate ends the turn unconditionally and ignores this
+  return value.
 
 Two optional hooks are provided on ``BaseContextStrategy`` (standalone
 ``ContextStrategy`` implementations may omit them or set them to ``None``; if

@@ -39,7 +39,7 @@
      - 搭配 ``--policy-mode code`` 使用的上下文构建策略：``native``\ （默认，沿用现有有状态规划器循环）、``history_first``\ （每轮一个 Python 代码单元，按确定性历史优先 JSONL 重建上下文；支持 ``api`` 与 ``codex``）或 ``module:Class``\ （自定义上下文策略）。使用 ``codex`` 时，若自定义策略需要多轮结构化条目历史，RPent 会自动启用结构化条目注入。详见 :ref:`code-as-policy-stateless` 与 :doc:`../development/custom_context_strategy`\ 。
    * - ``--policy-mode``
      - ``tools``
-     - 可选 ``tools``\ （直接调用工具）或 ``code``\ （持久化 Python 代码单元，可搭配 ``--context-strategy``）。``code`` 不支持与 ``--explore`` 或 ``--planner flash`` 同用。安装要求和支持的规划器见 :doc:`code_as_policy`\ 。
+     - 可选 ``tools``\ （直接调用工具）或 ``code``\ （隔离的单次 Python 代码单元与 ``memo`` 状态，可搭配 ``--context-strategy``）。``code`` 不支持与 ``--explore`` 或 ``--planner flash`` 同用。安装要求和支持的规划器见 :doc:`code_as_policy`\ 。
    * - ``--no-am``
      - ``false``
      - 本次运行跳过动作模型，只提供无需动作模型的工具。须同时指定 ``--policy-mode code``\ （单独传入会报错）。支持的机器人和仿真环境见 :doc:`code_as_policy`\ 。
@@ -63,7 +63,7 @@
      - 仅 ``api``：以 JSON 对象或 ``@path/to/file.json`` 覆盖请求参数（如 ``temperature``\ 、``seed``\ 、``extra_body``\ ，以及非 ``native`` 策略下的 ``tool_choice``\ ，仅接受 ``"auto"``）。未知键会被拒绝，完整字段与校验规则见 :ref:`planner-api-model-settings`\ 。
    * - ``--planner-timeout-s``
      - ``—``
-     - 在线规划器运行的墙钟超时（秒；有状态终端交互式 API/Claude 会话不受限）。按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ （非 ``native`` 的 ``--context-strategy`` 同样保留该整回合上限，其中 ``CELL_TIMEOUT_S``\ （默认 ``600`` 秒）用于 ``api``\ 、``CODEX_TIMEOUT_S``\ （默认 ``1800`` 秒）用于 ``codex``\ ，同时控制单轮超时）。
+     - 在线规划器运行的墙钟超时（秒；有状态终端交互式 API/Claude 会话不受限）。按优先级默认取 ``CODEX_TIMEOUT_S``\ （仅 ``codex``）、``GEMINI_CLI_TIMEOUT_S``\ （仅 ``gemini_cli``）、``CELL_TIMEOUT_S`` 或 ``1200``\ 。非 ``native`` 策略同样保留该整回合上限，同时由 ``CELL_TIMEOUT_S``\ （``api``\ ，默认 ``600`` 秒）与 ``CODEX_TIMEOUT_S``\ （``codex``\ ，默认 ``1800`` 秒）控制单轮超时。
    * - ``--codex-sandbox``
      - ``full-access``
      - Codex Shell 沙箱，可选 ``read-only``、``workspace-write`` 或 ``full-access``\ （非 ``native`` 的 ``--context-strategy`` 下默认为 ``read-only``\ ，除非策略另行指定）。其他规划器会忽略此参数。

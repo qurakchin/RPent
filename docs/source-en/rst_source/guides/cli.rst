@@ -39,7 +39,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - Context construction strategy for ``--policy-mode code``: ``native`` (existing stateful planner loops), ``history_first`` (one Python cell per turn with deterministic history-first JSONL context; ``api`` and ``codex``), or ``module:Class`` for a custom context strategy. With ``codex``, RPent automatically uses structured item injection when a custom strategy requires multi-turn item history. See :ref:`code-as-policy-stateless` and :doc:`../development/custom_context_strategy`.
    * - ``--policy-mode``
      - ``tools``
-     - ``tools`` (direct tool calls) or ``code`` (persistent Python cells; pair with ``--context-strategy``). ``code`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`code_as_policy` for setup and supported planners.
+     - ``tools`` (direct tool calls) or ``code`` (isolated one-shot Python cells with ``memo`` state; pair with ``--context-strategy``). ``code`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`code_as_policy` for setup and supported planners.
    * - ``--no-am``
      - ``false``
      - Skip the action model and expose the tools that work without it. Requires ``--policy-mode code`` (errors if passed alone). See :doc:`code_as_policy` for supported robots and simulators.
@@ -69,7 +69,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``api`` only: override request parameters via a JSON object or ``@path/to/file.json`` (e.g., ``temperature``, ``seed``, ``extra_body``, or ``tool_choice`` with a non-native ``--context-strategy``, where only ``"auto"`` is accepted). Unknown keys are rejected; see :ref:`planner-api-model-settings` for supported fields and validation rules.
    * - ``--planner-timeout-s``
      - ``—``
-     - Wall-clock timeout in seconds for online planner runs (stateful terminal interactive API/Claude sessions are exempt). Defaults by precedence to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200`` (preserved as the episode limit for non-native ``--context-strategy`` runs as well, where ``CELL_TIMEOUT_S`` [default ``600`` s] for ``api`` and ``CODEX_TIMEOUT_S`` [default ``1800`` s] for ``codex`` also set per-turn timeouts).
+     - Wall-clock timeout in seconds for online planner runs (stateful terminal interactive API/Claude sessions are exempt). Defaults by precedence to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. Non-native ``--context-strategy`` runs preserve this episode limit while ``CELL_TIMEOUT_S`` (default ``600`` s, ``api``) and ``CODEX_TIMEOUT_S`` (default ``1800`` s, ``codex``) cap per-turn calls.
    * - ``--codex-sandbox``
      - ``full-access``
      - Codex shell sandbox: ``read-only``, ``workspace-write``, or ``full-access`` (defaults to ``read-only`` with any non-``native`` ``--context-strategy``, unless overridden by strategy defaults). Other planners ignore this flag.

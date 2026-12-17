@@ -1011,3 +1011,26 @@ def test_worker_channel_thread_safety():
 
     with pytest.raises(EOFError):
         channel.call("move", {"idx": 99})
+
+
+def test_stale_handle_on_cell_timeout_does_not_cancel_robot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _BlockingToolkit(tmp_path / "robot")
+    provider = CodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        stale_handle = CellCancelHandle()
+        active_handle = CellCancelHandle()
+        with provider._scheduler.condition:
+            provider._active_handle = active_handle
+            provider._in_flight_robot_call = True
+        provider._on_cell_timeout(stale_handle)
+        assert robot.cancel_count == 0
+        assert not robot._scheduler.paused
+        provider._on_cell_timeout(active_handle)
+        assert robot.cancel_count == 1
+        assert robot._scheduler.paused
+    finally:
+        provider.close()
+        robot.close()

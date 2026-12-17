@@ -414,9 +414,9 @@ Undefined placeholders raise ``KeyError`` instead of rendering an empty string.
 
 When ``policy_mode == "code"``, both ``native`` and non-native
 ``--context-strategy`` runs reuse ``PromptBundle.code_system`` as the
-``Robot operating knowledge`` section; only the base prompt switches—from the
-Code as Policy base prompt for ``native`` to the stateless base prompt under any
-non-native ``--context-strategy`` (see :ref:`code-as-policy-stateless`).
+``Robot operating knowledge`` section. Only the base prompt switches: ``native``
+uses the Code as Policy base prompt, whereas non-native strategies use the
+stateless base prompt (see :ref:`code-as-policy-stateless`).
 
 .. dropdown:: Shared Workflow Sections and Keyword Arguments
 
