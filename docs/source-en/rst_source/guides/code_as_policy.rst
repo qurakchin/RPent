@@ -6,11 +6,13 @@ Code as Policy
 
 Add ``--policy-mode code`` to enable Code as Policy mode
 so the planner can submit a Python cell that calls multiple robot tools,
-inspects each result, and branches or loops before returning. Variables persist
-across cells until a timeout, crash, or cancellation clears them. In contrast,
-the default ``tools`` mode can issue multiple calls in one turn, but cannot
-keep Python state or branch on one call's result before issuing the next. For
-a related code-as-policy approach, see the `PyRUA-Lean paper <https://arxiv.org/abs/2610.01939>`_.
+inspects each result, and branches or loops before returning. Each cell runs in
+a fresh, isolated Python process with ``robo`` and a transactional
+JSON-serializable ``memo`` dictionary (up to 64 KiB) preloaded for carrying
+small structured values across cells. In contrast, the default ``tools`` mode
+can issue multiple calls in one turn, but cannot keep ``memo`` state or branch
+on one call's result before issuing the next. For a related code-as-policy
+approach, see the `PyRUA-Lean paper <https://arxiv.org/abs/2610.01939>`_.
 
 You can pair ``--policy-mode code`` with ``--context-strategy``:
 
@@ -20,7 +22,7 @@ You can pair ``--policy-mode code`` with ``--context-strategy``:
 - ``--context-strategy history_first``: one Python cell per turn with a rebuilt
   deterministic history-first JSONL context across CLI, ``--tui``, and
   :doc:`Dashboard <dashboard>` with ``api`` and ``codex``
-  (see :ref:`code-as-policy-stateless`).
+  (see *History-First Context Strategy* below).
 - ``--context-strategy module:Class``: plug in a custom Python context strategy
   (see :doc:`../development/custom_context_strategy`).
 
@@ -123,8 +125,9 @@ History-First Context Strategy
 
 With ``--policy-mode code --context-strategy history_first``, LLM prompt
 reconstruction is stateless—the planner rebuilds a fresh prompt from structured
-execution history on every turn—while the ``nono``-sandboxed Python namespace
-stays persistent across turns (one Python cell per turn).
+execution history on every turn—while each Python cell runs in a fresh
+``nono``-sandboxed process (one cell per turn) with transactional ``memo``
+state persisted across turns.
 
 Key differences from ``--context-strategy native``:
 
@@ -150,11 +153,12 @@ Key differences from ``--context-strategy native``:
   a non-native ``--context-strategy`` also skips attaching per-turn
   observation images; see *Prompt Structure and Token Budget* below for budget
   enforcement).
-- **Namespace persistence and resets:** Normal Python exceptions leave the
-  Python namespace intact for the next turn. However, if a cell times out,
-  crashes, or is cancelled, the worker restarts with a fresh Python namespace
-  (clearing existing variables), while completed robot actions remain in
-  effect.
+- **One-shot cells and transactional memo:** Imports, functions, and local
+  variables do not persist across cells. Instead, small structured values
+  stored in ``memo`` (JSON-serializable, up to 64 KiB) commit atomically only
+  when a cell finishes cleanly (or calls ``robo.finish(...)``). Uncaught
+  exceptions, timeouts, crashes, or cancellation roll back that cell's
+  ``memo`` updates, while completed robot actions remain in effect.
 
 Example command on LIBERO-PRO with Codex:
 
@@ -212,19 +216,18 @@ see :ref:`planner-api-model-settings`.
      together with the structured return values of each ``robo.*`` tool call
      (excluding images and repeated environment states). Each entry is kept
      once, without raw ``stdout``/``stderr`` logs.
-   - ``CURRENT_CONTEXT``: the latest observation, the current Python namespace
-     reset count, execution limits, remaining cell budget, and
+   - ``CURRENT_CONTEXT``: the latest observation, the current ``memo`` state,
+     execution limits, remaining cell budget, and
      current observation images (unless ``--no-images`` is set).
 
    Prompt size is estimated as ``UTF-8 bytes // 3`` plus ``1200`` tokens per
    attached image. The ``history_first`` strategy never truncates prior
    history and fails closed: when the rendered prompt exceeds
    ``--context-window`` (default ``300000`` for ``codex``, or the detected model
-   context length with ``300000`` fallback for ``api``; see
-   :ref:`code-as-policy-stateless`), the run halts immediately with
-   ``token_window_exceeded`` so the prompt prefix and KV cache are never
-   mutated (see :doc:`../development/custom_context_strategy` for the internal
-   strategy API).
+   context length with ``300000`` fallback for ``api``), the run halts
+   immediately with ``token_window_exceeded`` so the prompt prefix and KV cache
+   are never mutated (see :doc:`../development/custom_context_strategy` to
+   implement a custom strategy).
 
 .. _pyrua-no-am:
 .. _code-as-policy-no-am:
@@ -291,20 +294,16 @@ Troubleshoot a Run
   (both including tool calls). Set ``--code-timeout-s`` or ``--code-max-calls``
   to adjust them.
 - **Codex refuses to start due to host MCP servers under a non-native strategy.**
-  With a non-native ``--context-strategy``, ``codex`` rejects
-  ``$CODEX_HOME/config.toml``, ``/etc/codex/*.toml``, or any
-  ``.codex/config.toml`` along the Codex backend's working directory and its
-  parent directories (by default an isolated temporary directory rather than the
-  caller's shell directory or repository checkout) that declares
-  ``[mcp_servers.rpent]`` or any active extra ``mcp_servers``. Remove or
-  disable conflicting entries, or isolate user-level config with a separate
-  ``CODEX_HOME`` (scanned ``.codex/config.toml`` ancestors and
-  ``/etc/codex/*.toml`` are still checked; see :ref:`planner-codex-isolation`).
+  With a non-native ``--context-strategy``, ``codex`` rejects host Codex
+  configurations that declare ``[mcp_servers.rpent]`` or any active extra
+  ``mcp_servers``. Remove or disable conflicting entries, or isolate user-level
+  configuration with a separate ``CODEX_HOME`` (see
+  :ref:`planner-codex-isolation` for scanned configuration paths and isolation
+  details).
 - **Run hits the token-window budget** (``token_window_exceeded``).
-  See *Prompt Structure and Token Budget* under :ref:`code-as-policy-stateless`
-  for how the budget is enforced. Increase ``--context-window`` if your model
-  supports a larger window, or pass ``--no-images`` to reduce per-turn image
-  tokens.
+  See *Prompt Structure and Token Budget* above for how the budget is
+  enforced. Increase ``--context-window`` if your model supports a larger
+  window, or pass ``--no-images`` to reduce per-turn image tokens.
 - **Run ends without code or rejects extra tool calls**
   (``no_code_budget`` / ``model_returned_without_code``). Non-native context
   strategies accept at most one ``python(code=...)`` call per turn and reject
@@ -320,9 +319,9 @@ Troubleshoot a Run
   ``--model-settings '{"tool_choice": "auto"}'`` (see
   :ref:`planner-api-model-settings`).
 
-When a cell is interrupted (see *Namespace persistence and resets* under
-:ref:`code-as-policy-stateless`), RPent waits for active robot calls to end;
-check the robot state before continuing.
+When a cell is interrupted, RPent waits for active robot calls to end and
+rolls back that cell's ``memo`` updates; check the robot state before
+continuing.
 
 .. warning::
 

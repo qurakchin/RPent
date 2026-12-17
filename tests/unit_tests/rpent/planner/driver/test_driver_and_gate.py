@@ -93,30 +93,35 @@ class _RobotWithOperator(Toolkit):
         )
 
 
-def _mock_session_execute(
+def _mock_runner_execute(
     policy: CodePolicyTools, responses: list[dict[str, Any]]
 ) -> None:
     idx = 0
 
-    def _exec(code: str, *, timeout_s: float) -> dict[str, Any]:
+    def _exec(
+        code: str,
+        *,
+        memo: Any = None,
+        timeout_s: float,
+        cancel_handle: Any = None,
+    ) -> dict[str, Any]:
         nonlocal idx
-        del code, timeout_s
+        del code, timeout_s, cancel_handle
         payload = dict(responses[idx])
         idx += 1
         payload.setdefault("cell", idx)
-        payload.setdefault("namespace_epoch", 0)
+        payload.setdefault("memo", dict(memo or {}))
         payload.setdefault("stdout", "")
         payload.setdefault("stderr", "")
         payload.setdefault("exception", None)
         payload.setdefault("interrupted", False)
         payload.setdefault("timed_out", False)
-        payload.setdefault("namespace_reset", False)
         return payload
 
-    policy._session.execute = _exec  # type: ignore[method-assign]
+    policy._runner.execute = _exec  # type: ignore[method-assign]
 
 
-def test_code_policy_tools_single_cell_and_namespace_vars(
+def test_code_policy_tools_single_cell_and_memo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
@@ -127,19 +132,24 @@ def test_code_policy_tools_single_cell_and_namespace_vars(
         exclude_tools=("observe", *OPERATOR_TOOLS),
     )
     try:
-        _mock_session_execute(policy, [{"cell": 1}, {"cell": 2}])
-        monkeypatch.setattr(
-            type(policy._session),
-            "namespace_vars",
-            property(lambda _self: ["b_var", "a_var"]),
+        assert policy.memo == {}
+        _mock_runner_execute(
+            policy,
+            [
+                {"cell": 1, "memo": {"a_var": 1, "b_var": [2, 3]}},
+                {"cell": 2, "memo": {"a_var": 1, "b_var": [2, 3], "c_var": True}},
+            ],
         )
-        assert policy.namespace_vars == ("a_var", "b_var")
 
-        res1 = policy.execute_tool("python", {"code": "x = 1"})
+        res1 = policy.execute_tool("python", {"code": "memo['a_var'] = 1"})
         assert res1.data["cell"] == 1
+        assert res1.data["memo"] == {"a_var": 1, "b_var": [2, 3]}
+        assert policy.memo == {"a_var": 1, "b_var": [2, 3]}
 
-        res2 = policy.execute_tool("python", {"code": "x = 2"})
+        res2 = policy.execute_tool("python", {"code": "memo['c_var'] = True"})
         assert res2.data["cell"] == 2
+        assert res2.data["memo"] == {"a_var": 1, "b_var": [2, 3], "c_var": True}
+        assert policy.memo == {"a_var": 1, "b_var": [2, 3], "c_var": True}
         assert policy.cancel_active_and_wait() is True
     finally:
         policy.close()
@@ -180,8 +190,7 @@ def test_tool_gate_enforces_single_cell_and_finish_latch(
         system_prompt="SYS",
         events=None,  # type: ignore[arg-type]
         observation=None,
-        namespace_epoch=0,
-        namespace_vars=None,
+        memo={},
         limits=None,  # type: ignore[arg-type]
         budget=None,  # type: ignore[arg-type]
         extra_instruction=None,
@@ -242,22 +251,27 @@ def test_context_driver_with_new_backend_protocol_and_capability_check(
     robot = _RobotWithOperator(tmp_path / "robot")
     policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
 
-    def _exec_finish(code: str, *, timeout_s: float) -> dict[str, Any]:
-        del code, timeout_s
+    def _exec_finish(
+        code: str,
+        *,
+        memo: Any = None,
+        timeout_s: float,
+        cancel_handle: Any = None,
+    ) -> dict[str, Any]:
+        del code, timeout_s, cancel_handle
         policy._finish_result = {"_finish": True, "success": True, "summary": "done"}
         return {
             "cell": 1,
-            "namespace_epoch": 0,
+            "memo": dict(memo or {}),
             "stdout": "",
             "stderr": "",
             "exception": None,
             "interrupted": False,
             "timed_out": False,
-            "namespace_reset": False,
             "finished": True,
         }
 
-    policy._session.execute = _exec_finish  # type: ignore[method-assign]
+    policy._runner.execute = _exec_finish  # type: ignore[method-assign]
 
     class _FullStrategy(BaseContextStrategy):
         name = "full_custom"
@@ -422,22 +436,27 @@ def test_context_driver_passes_output_dir_to_strategy_build_request(
     robot = _RobotWithOperator(tmp_path / "robot")
     policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
 
-    def _exec_finish(code: str, *, timeout_s: float) -> dict[str, Any]:
-        del code, timeout_s
+    def _exec_finish(
+        code: str,
+        *,
+        memo: Any = None,
+        timeout_s: float,
+        cancel_handle: Any = None,
+    ) -> dict[str, Any]:
+        del code, timeout_s, cancel_handle
         policy._finish_result = {"_finish": True, "success": True, "summary": "done"}
         return {
             "cell": 1,
-            "namespace_epoch": 0,
+            "memo": dict(memo or {}),
             "stdout": "",
             "stderr": "",
             "exception": None,
             "interrupted": False,
             "timed_out": False,
-            "namespace_reset": False,
             "finished": True,
         }
 
-    policy._session.execute = _exec_finish  # type: ignore[method-assign]
+    policy._runner.execute = _exec_finish  # type: ignore[method-assign]
 
     class _DebugDirStrategy(BaseContextStrategy):
         name = "debug_dir_custom"
@@ -1012,7 +1031,7 @@ def test_driver_supports_minimal_protocol_strategy_without_optional_hooks(
             async def aclose(self) -> None:
                 return None
 
-        _mock_session_execute(policy, [{"stdout": "ok"}])
+        _mock_runner_execute(policy, [{"stdout": "ok"}])
         strategy = _MinimalProtocolStrategy()
         assert not hasattr(strategy, "adapt_system_prompt")
         assert not hasattr(strategy, "next_overflow_window")
@@ -1031,17 +1050,25 @@ def test_driver_supports_minimal_protocol_strategy_without_optional_hooks(
         assert ok_res.stop_reason == "tool_limit"
         assert strategy.tool_results_seen == ["python"]
 
-        overflow_driver = ContextDriver(
-            backend=_Backend(raise_overflow=True),  # type: ignore[arg-type]
-            strategy=strategy,  # type: ignore[arg-type]
+        overflow_robot = _RobotWithOperator(tmp_path / "overflow_robot")
+        overflow_policy = StatelessCodePolicyTools(
+            overflow_robot, output_dir=tmp_path / "overflow_out"
         )
-        overflow_res = overflow_driver.solve(
-            system_prompt="BASE_SYS",
-            user_message="USER",
-            toolkit=policy,
-            max_turns=1,
-        )
-        assert overflow_res.stop_reason == "token_window_exceeded"
+        try:
+            overflow_driver = ContextDriver(
+                backend=_Backend(raise_overflow=True),  # type: ignore[arg-type]
+                strategy=strategy,  # type: ignore[arg-type]
+            )
+            overflow_res = overflow_driver.solve(
+                system_prompt="BASE_SYS",
+                user_message="USER",
+                toolkit=overflow_policy,
+                max_turns=1,
+            )
+            assert overflow_res.stop_reason == "token_window_exceeded"
+        finally:
+            overflow_policy.close()
+            overflow_robot.close()
     finally:
         policy.close()
         robot.close()

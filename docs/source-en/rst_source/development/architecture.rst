@@ -91,7 +91,7 @@ a source checkout builds isolated environments for ``robots/`` and
    .. code-block:: text
 
       rpent/            # Core: contracts, scheduling, model bases
-        code_policy/    # POLICY_MODES = ("tools", "code") and sandboxed CodeSession runtime
+        code_policy/    # POLICY_MODES = ("tools", "code") and sandboxed CellRunner runtime
         components/     # Core contracts for services used by robot packages
           env/          # Environment contracts, client, facade, action spec
           models/       # Model contracts, client, facade, backends, platforms

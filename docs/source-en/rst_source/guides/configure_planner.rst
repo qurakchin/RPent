@@ -310,12 +310,10 @@ and this directory out of version control.
    Before starting, RPent checks ``$CODEX_HOME/config.toml``,
    ``.codex/config.toml`` in the Codex backend's working directory and its
    parent directories, ``/etc/codex/config.toml``, and
-   ``/etc/codex/managed_config.toml``. In CLI and Dashboard runs, stateless
-   Codex uses a fresh temporary working directory (unless a custom ``cwd`` is
-   passed via the Python API), so ``.codex/config.toml`` is scanned along that
-   working directory's ancestor chain rather than the caller's shell working
-   directory or repository checkout. RPent refuses to start if any of these
-   files:
+   ``/etc/codex/managed_config.toml``. Stateless Codex uses a fresh temporary
+   working directory, so ``.codex/config.toml`` is scanned along that working
+   directory's ancestor chain rather than the caller's shell working directory
+   or repository checkout. RPent refuses to start if any of these files:
 
    - declares ``[mcp_servers.rpent]`` (even with ``enabled = false``, because
      it overrides RPent's submission server).

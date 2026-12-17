@@ -62,13 +62,15 @@
                return Decision.END_TURN
            return Decision.CONTINUE
 
-.. dropdown:: 示例 2：命名空间变量清单策略
+.. dropdown:: 示例 2：持久化 Memo 摘要策略
 
-   在长程任务中，模型常常会额外提交一个单元执行 ``dir()`` 或 ``globals()`` 来确认哪些 Python 变量仍然存活。该策略直接将 ``ctx.namespace_epoch`` 与 ``ctx.namespace_vars`` 注入每轮请求，并在静态任务提示词上标记 ``cache_boundary=True``\ 。由于仅使用 ``"user"`` 文本条目，策略只需 ``Capability.PROMPT_ONLY``\ ，可在 ``api`` 与 ``codex`` 上通用。
+   由于每个代码单元都在全新的 Python 进程中运行，模型可将跨轮状态写入 ``memo``\ 。该策略直接将 ``ctx.memo`` 注入每轮请求，并在静态任务提示词上标记 ``cache_boundary=True``\ 。由于仅使用 ``"user"`` 文本条目，策略只需 ``Capability.PROMPT_ONLY``\ ，可在 ``api`` 与 ``codex`` 上通用。
 
    .. code-block:: python
 
       from __future__ import annotations
+
+      import json
 
       from rpent.planner.context import (
           BaseContextStrategy,
@@ -80,24 +82,18 @@
       )
 
 
-      class NamespaceInventoryStrategy(BaseContextStrategy):
-          name = "namespace_inventory"
+      class MemoSummaryStrategy(BaseContextStrategy):
+          name = "memo_summary"
           required_capability = Capability.PROMPT_ONLY
 
           def __init__(self, max_recent_cells: int = 5) -> None:
               self.max_recent_cells = max_recent_cells
 
           def build_request(self, ctx: TurnContext) -> Request:
-              if ctx.namespace_vars is None:
-                  vars_summary = "(unavailable)"
-              elif not ctx.namespace_vars:
-                  vars_summary = "(empty)"
-              else:
-                  vars_summary = ", ".join(ctx.namespace_vars)
-
-              inventory = (
-                  f"Sandbox namespace_epoch={ctx.namespace_epoch}; "
-                  f"live namespace_vars=[{vars_summary}]"
+              memo_summary = (
+                  json.dumps(dict(ctx.memo), ensure_ascii=False, sort_keys=True)
+                  if ctx.memo
+                  else "{}"
               )
               recent = (
                   ctx.events.cells[-self.max_recent_cells :]
@@ -105,12 +101,12 @@
                   else ()
               )
               history_lines = [
-                  f"cell {c.cell_id} (epoch={c.epoch}, error={c.error}): {c.code.strip()}"
+                  f"cell {c.cell_id} (stop={c.stop_reason}, error={c.error}): {c.code.strip()}"
                   for c in recent
               ]
               obs = getattr(ctx.observation, "text", None) or str(ctx.observation)
               sections = [
-                  inventory,
+                  f"Persisted memo: {memo_summary}",
                   "Recent cells:\n" + ("\n".join(history_lines) if history_lines else "(none)"),
                   f"Current observation:\n{obs}",
               ]
@@ -163,8 +159,7 @@
            system_prompt="You are a robot planner.",
            events=HistoryStore(),
            observation=ObservationSnapshot(state={"step": 0}),
-           namespace_epoch=0,
-           namespace_vars=(),
+           memo={},
            limits=ExecutionLimits(max_turns=10, code_timeout_s=60.0, code_max_calls=16),
            budget=TokenBudget(window=32000),
            extra_instruction=None,
@@ -208,8 +203,7 @@
 
 - ``events: HistoryStore``\ ：只读执行历史视图，切勿原地修改该对象或其内部记录（例如不要调用 ``append_cell``\ 、``append_note`` 或 ``append_operator_tool_call``\ ，也不要改写 ``CellRecord`` 字段）。``cells`` 保存已执行的 Python 代码单元记录（``CellRecord``\ ），``notes`` 保存文本备注，``tool_calls`` 保存操作员工具调用记录（``ToolCallRecord``\ ），``entries`` 按时间顺序交错汇总上述三类记录（同时提供 ``cell_count`` 与 ``total_entries`` 便捷属性）。
 - ``observation``\ ：当前 ``ObservationSnapshot``\ （含 ``state``\ 、``text``\ 、``images``\ 、``step_index``\ ）。
-- ``namespace_epoch: int``\ ：单调递增计数器，Python 沙箱命名空间重置时递增。
-- ``namespace_vars: tuple[str, ...] | None``\ ：当前 Python 工作进程中存活的用户变量名（已排序），不可用时为 ``None``\ 。
+- ``memo: Mapping[str, Any]``\ ：跨单元持久化的 JSON 可序列化 ``memo`` 字典的只读快照（序列化后不超过 64 KiB；尚未提交任何键时为空字典 ``{}``\ ）。
 - ``budget: TokenBudget``\ ：\ ``window`` 表示单轮输入 token 上限，也是 ``validate_request`` 中 ``max_input_tokens`` 的来源。
 - ``limits: ExecutionLimits``\ ：包含 ``max_turns``\ 、``code_timeout_s``\ 、``code_max_calls`` 与 ``wall_timeout_s``\ （可选，默认为 ``None``\ ）。
 - ``system_prompt: str``\ 、``task_prompt: str`` 与 ``extra_instruction: str | None``\ 。
@@ -236,12 +230,6 @@
       * - ``code``
         - ``str``
         - 该单元提交的 Python 源码。
-      * - ``epoch``
-        - ``int``\ （``0``）
-        - 执行该单元时的沙箱命名空间代次。
-      * - ``namespace_reset``
-        - ``bool``\ （``False``）
-        - 该单元执行前或执行期间是否发生过命名空间重置。
       * - ``calls``
         - ``tuple[dict[str, Any], ...]``\ （``()``）
         - 单元内记录的结构化机器人工具调用及返回值。
@@ -279,7 +267,7 @@
               snap_dir = ctx.output_dir / "strategy_debug"
               snap_dir.mkdir(parents=True, exist_ok=True)
               (snap_dir / f"turn_{ctx.turn:04d}.txt").write_text(
-                  f"epoch={ctx.namespace_epoch}\n", encoding="utf-8"
+                  f"memo_keys={sorted(ctx.memo)}\n", encoding="utf-8"
               )
           return request
 
@@ -304,7 +292,7 @@
 2. **禁止 system 条目：**\ ``Request.items`` 中禁止出现 ``role="system"``\ ，系统提示词必须放在 ``Request.system`` 中。
 3. **严格的 call_id 与 name 配对：**\ ``ToolCallPart`` 仅允许出现在 ``"assistant"`` 条目中，``call_id`` 与 ``name`` 均不能为空且 ``call_id`` 须全局唯一。``ToolResultPart`` 仅允许出现在 ``"tool"`` 条目中，``call_id`` 与 ``name`` 不能为空且须与未闭合的 ``ToolCallPart`` 一一对应；每个 ``"tool"`` 条目至少包含一个 ``ToolResultPart``\ ，且所有未闭合的调用必须在紧随其后的 ``"tool"`` 条目中全部返回，不能跨越其他角色或悬空至列表末尾。
 4. **末尾条目角色限制：**\ ``Request.items`` 的最后一条必须为 ``role="user"`` 或 ``role="tool"``\ 。
-5. **Token 预算检查：**\ ``estimate_request_tokens(request)`` 不能超过 ``max_input_tokens``\ ，否则抛出 ``InputTokenBudgetExceeded`` 并以 ``token_window_exceeded`` 终止运行。
+5. **Token 预算检查：**\ ``estimate_request_tokens(request)`` 不能超过 ``max_input_tokens``\ ，否则 ``validate_request`` 会抛出 ``InputTokenBudgetExceeded``\ 。若策略实现了 ``next_overflow_window(...)``\ ，驱动器会尝试以更小的目标窗口重试构建请求；若未实现该方法、其返回 ``None``\ ，或重试后仍超出预算，运行才会以 ``token_window_exceeded`` 终止。
 
 常见问题排查
 ------------

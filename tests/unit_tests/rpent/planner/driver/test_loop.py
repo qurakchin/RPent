@@ -210,7 +210,7 @@ class _ScriptedBackend:
 
 @pytest.fixture(autouse=True)
 def _unsandboxed_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Allow real CodeSession worker subprocesses on macOS without Linux nono."""
+    """Allow real CellRunner worker subprocesses on macOS without Linux nono."""
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
 
     def _local_worker_command(scratch: Path) -> tuple[list[str], dict[str, str]]:
@@ -677,6 +677,8 @@ def test_loop_emits_dashboard_events_and_populates_stats_aliases(
     """dashboard_events receives TranscriptEvent & UsageEvent; stats expose compatibility aliases."""
 
     class _RecordingSink(DashboardEventSink):
+        enabled = True
+
         def __init__(self) -> None:
             self.events: list[Any] = []
 
@@ -818,13 +820,13 @@ def test_loop_input_queue_interrupt_or_eof_cancels_active_cell_without_cancellat
     assert backend.cancelled is True
 
 
-def test_worker_unreaped_lock_safe_and_set_on_cancel_cleanup_failure(
+def test_drain_incomplete_lock_safe_and_set_on_cancel_cleanup_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """policy_tools.worker_unreaped is lock-safe and set on cancel cleanup failure / second CancelledError."""
+    """policy_tools.drain_incomplete is lock-safe and set on cancel cleanup failure / second CancelledError."""
     _, policy = _make_policy_tools(tmp_path)
     try:
-        assert policy.worker_unreaped is False
+        assert policy.drain_incomplete is False
 
         started = threading.Event()
         release = threading.Event()
@@ -854,7 +856,7 @@ def test_worker_unreaped_lock_safe_and_set_on_cancel_cleanup_failure(
                 await task
 
         asyncio.run(_run_cancel_scenario())
-        assert policy.worker_unreaped is True
+        assert policy.drain_incomplete is True
         release.set()
     finally:
         policy.close()

@@ -50,6 +50,7 @@ from rpent.planner.context.types import (
 from rpent.planner.driver._types import (
     BackendTurnResult,
     external_cancel_requested,
+    uncancel_current_task,
 )
 from rpent.planner.driver.backends._codex_runtime import (
     _CodexTurnState,
@@ -677,6 +678,7 @@ class _BaseCodexBackend:
             if external_cancel_requested(cancel_requested=cancel_event.is_set()):
                 needs_reset = True
                 raise
+            uncancel_current_task()
             result, needs_reset = build_exception_result(
                 state,
                 exc,

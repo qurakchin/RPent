@@ -103,11 +103,9 @@ def _format_cell_event(
         "cell_id": f"cell_{record.cell_id:06d}",
         "cell": record.cell_id,
         "turn": record.turn,
-        "epoch": record.epoch,
         "code": record.code,
         "error": record.error,
         "finished": record.finished,
-        "namespace_reset": record.namespace_reset,
         "stop_reason": record.stop_reason,
         "primitive_call_count": len(record.calls),
         "elapsed_s": round(float(record.elapsed_s), 4),
@@ -215,7 +213,7 @@ class HistoryFirstStrategy(BaseContextStrategy):
 
         current_context: dict[str, Any] = {
             "turn": ctx.turn,
-            "namespace_epoch": ctx.namespace_epoch,
+            "memo": sanitize_json_value(ctx.memo),
             "limits": limits_dict,
             "budget": {
                 "task_cells_limit": max_cells,

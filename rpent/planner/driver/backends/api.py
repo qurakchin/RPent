@@ -250,7 +250,7 @@ class _ToolGateToolset(AbstractToolset[None]):
                     else:
                         drain_ok = False
                 if not drain_ok:
-                    self._gate.mark_worker_unreaped()
+                    self._gate.mark_drain_incomplete()
                 if cap_handle is not None and not cap_handle.finished:
                     with contextlib.suppress(Exception):
                         cap_handle.finish("cancelled", "Cancelled during tool call.")
@@ -458,7 +458,7 @@ class ApiBackend:
         result: BackendTurnResult | None = None
         try:
             result = await asyncio.wait_for(
-                inner_task,
+                asyncio.shield(inner_task),
                 timeout=effective_timeout_s,
             )
             return result
@@ -489,6 +489,16 @@ class ApiBackend:
                 )
             raise
         except (asyncio.TimeoutError, TimeoutError):
+            if not inner_task.done():
+                inner_task.cancel()
+                while not inner_task.done():
+                    try:
+                        await asyncio.shield(inner_task)
+                    except BaseException:
+                        if inner_task.done():
+                            break
+                with contextlib.suppress(BaseException):
+                    inner_task.result()
             return self._make_result(
                 code=None,
                 usage=usage,

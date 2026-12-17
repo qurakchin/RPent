@@ -31,12 +31,13 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]
 
+from rpent.dashboard.events import NullDashboardEventSink
 from rpent.planner._codex_shared import (
     _extract_usage_tuple,
     format_disabled_skills_override,
 )
 from rpent.planner.context.types import PYTHON_TOOL_NAME, ToolCallPart
-from rpent.planner.driver._types import BackendTurnResult, _NullEventSink
+from rpent.planner.driver._types import BackendTurnResult
 from rpent.planner.driver.gate import PYTHON_TOOL_DESCRIPTION, PYTHON_TOOL_SCHEMA
 from rpent.planner.driver.retry import classify_error, is_context_window_error
 from rpent.planner.utils.sdk import (
@@ -242,7 +243,9 @@ class _BridgeToolkit(Toolkit):
     def __init__(self) -> None:
         self._gate_lock = threading.Lock()
         self._gate: _ToolGate | None = None
-        super().__init__(dashboard_events=_NullEventSink(), state=None, memory=None)
+        super().__init__(
+            dashboard_events=NullDashboardEventSink(), state=None, memory=None
+        )
         self.add_tool(
             replace(
                 self.python,

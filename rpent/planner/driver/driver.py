@@ -20,16 +20,20 @@ import asyncio
 import contextlib
 import math
 import queue
-import sys
 import threading
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rpent.code_policy.toolkit import CodePolicyTools
+from rpent.dashboard.events import (
+    DashboardEventSink,
+    NullDashboardEventSink,
+    TranscriptEvent,
+    UsageEvent,
+)
 from rpent.planner.base import (
     Planner,
     PlannerCancellation,
@@ -64,7 +68,6 @@ from rpent.planner.driver._types import (
 from rpent.planner.driver._types import (
     _effective_code,
     _no_code_retry_instruction,
-    _NullEventSink,
     _SolveState,
     uncancel_current_task,
 )
@@ -100,23 +103,10 @@ from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from rpent.dashboard.events import DashboardEventSink
     from rpent.dashboard.interaction import DashboardInteractionPort
 
 logger = get_logger("stateless.driver")
 DEFAULT_MAX_NO_CODE_RETRIES = 3
-
-
-@dataclass(frozen=True, slots=True)
-class _TranscriptEventFallback:
-    payload: dict[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
-class _UsageEventFallback:
-    inp: int
-    out: int
-    tool_calls: int
 
 
 class ContextDriver(Planner):
@@ -163,8 +153,10 @@ class ContextDriver(Planner):
         self.max_no_code_retries = max(0, int(max_no_code_retries))
         self.no_images = bool(no_images)
         self.output_dir = Path(output_dir) if output_dir is not None else None
-        self.dashboard_events: DashboardEventSink | _NullEventSink = (
-            dashboard_events if dashboard_events is not None else _NullEventSink()
+        self.dashboard_events: DashboardEventSink = (
+            dashboard_events
+            if dashboard_events is not None
+            else NullDashboardEventSink()
         )
 
     def solve(
@@ -236,12 +228,10 @@ class ContextDriver(Planner):
         state.done = True
 
     def _emit_usage(self, state: _SolveState) -> None:
-        if isinstance(self.dashboard_events, _NullEventSink):
+        if not self.dashboard_events.enabled:
             return
-        events_mod = sys.modules.get("rpent.dashboard.events")
-        usage_cls = getattr(events_mod, "UsageEvent", _UsageEventFallback)
         self.dashboard_events.emit(
-            usage_cls(
+            UsageEvent(
                 inp=state.input_tokens,
                 out=state.output_tokens,
                 tool_calls=state.history.cell_count,
@@ -249,13 +239,9 @@ class ContextDriver(Planner):
         )
 
     def _emit_transcript(self, payload: dict[str, Any]) -> None:
-        if isinstance(self.dashboard_events, _NullEventSink):
+        if not self.dashboard_events.enabled:
             return
-        events_mod = sys.modules.get("rpent.dashboard.events")
-        transcript_cls = getattr(
-            events_mod, "TranscriptEvent", _TranscriptEventFallback
-        )
-        self.dashboard_events.emit(transcript_cls(payload))
+        self.dashboard_events.emit(TranscriptEvent(payload))
 
     def effective_system_prompt(self, system_prompt: str, toolkit: Toolkit) -> str:
         """Return the system prompt actually sent to the model backend."""
@@ -401,17 +387,17 @@ class ContextDriver(Planner):
                 and not state.gate.operator_tool_calls
                 and policy_tools.finish_result is None
                 and not policy_tools.execution_uncertain
-                and not policy_tools.worker_unreaped
+                and not policy_tools.drain_incomplete
                 and state.gate.accepted_code is None
             )
 
         while True:
             if state.stop_event.is_set():
-                if policy_tools.worker_unreaped:
+                if policy_tools.drain_incomplete:
                     state.cleanup_complete = False
                 self._halt(state, "cancelled", detail="cancelled")
                 return None
-            if policy_tools.worker_unreaped:
+            if policy_tools.drain_incomplete:
                 state.cleanup_complete = False
                 self._halt(
                     state,
@@ -425,8 +411,7 @@ class ContextDriver(Planner):
                 system_prompt=state.effective_system_prompt,
                 events=state.history,
                 observation=snapshot,
-                namespace_epoch=policy_tools.namespace_epoch,
-                namespace_vars=policy_tools.namespace_vars,
+                memo=policy_tools.memo,
                 limits=ExecutionLimits(
                     max_turns=max_turns,
                     code_timeout_s=float(limits["timeout_s"]),
@@ -498,7 +483,7 @@ class ContextDriver(Planner):
             except asyncio.CancelledError:
                 uncancel_current_task()
                 _record_operator_calls()
-                if policy_tools.worker_unreaped:
+                if policy_tools.drain_incomplete:
                     state.cleanup_complete = False
                 self._halt(state, "cancelled", detail="cancelled")
                 return None
@@ -513,13 +498,13 @@ class ContextDriver(Planner):
             state.capacity_fast_retries += cap_retries
             if stop_reason is not None:
                 _record_operator_calls()
-                if policy_tools.worker_unreaped:
+                if policy_tools.drain_incomplete:
                     state.cleanup_complete = False
                 if policy_tools.finish_result is not None:
                     self._halt(
                         state, "finish", finish_result=policy_tools.finish_result
                     )
-                elif policy_tools.execution_uncertain or policy_tools.worker_unreaped:
+                elif policy_tools.execution_uncertain or policy_tools.drain_incomplete:
                     self._halt(
                         state,
                         "execution_state_unknown",
@@ -550,7 +535,7 @@ class ContextDriver(Planner):
             self._emit_transcript({"type": "text", "text": turn_result.assistant_text})
         if turn_result.metadata.get("cleanup_incomplete"):
             state.cleanup_complete = False
-        if policy_tools.worker_unreaped:
+        if policy_tools.drain_incomplete:
             state.cleanup_complete = False
 
         if turn_result.status == "cancelled":
@@ -566,7 +551,7 @@ class ContextDriver(Planner):
         if policy_tools.finish_result is not None:
             self._halt(state, "finish", finish_result=policy_tools.finish_result)
             return None
-        if policy_tools.execution_uncertain or policy_tools.worker_unreaped:
+        if policy_tools.execution_uncertain or policy_tools.drain_incomplete:
             self._halt(
                 state,
                 "execution_state_unknown",
@@ -725,24 +710,24 @@ class ContextDriver(Planner):
                 else coro
             )
         except (TimeoutError, asyncio.TimeoutError):
-            if policy_tools.worker_unreaped:
+            if policy_tools.drain_incomplete:
                 state.cleanup_complete = False
             halt_reason = "wall_budget_exhausted"
             halt_detail = "wall timeout exhausted during cell execution"
             halt_exec_certain = (
                 False
-                if (policy_tools.execution_uncertain or policy_tools.worker_unreaped)
+                if (policy_tools.execution_uncertain or policy_tools.drain_incomplete)
                 else None
             )
         except asyncio.CancelledError:
             uncancel_current_task()
-            if policy_tools.worker_unreaped:
+            if policy_tools.drain_incomplete:
                 state.cleanup_complete = False
             halt_reason = "cancelled"
             halt_detail = "cancelled during cell execution"
             halt_exec_certain = (
                 False
-                if (policy_tools.execution_uncertain or policy_tools.worker_unreaped)
+                if (policy_tools.execution_uncertain or policy_tools.drain_incomplete)
                 else None
             )
         except Exception as exc:
@@ -829,11 +814,11 @@ class ContextDriver(Planner):
                 self._halt(state, "already_finished", detail=tool_error_detail)
             return
         if cell_error is not None:
-            if policy_tools.worker_unreaped:
+            if policy_tools.drain_incomplete:
                 state.cleanup_complete = False
             reason = (
                 "execution_state_unknown"
-                if (policy_tools.execution_uncertain or policy_tools.worker_unreaped)
+                if (policy_tools.execution_uncertain or policy_tools.drain_incomplete)
                 else "planner_error"
             )
             self._halt(state, reason, detail=cell_error)
@@ -841,8 +826,8 @@ class ContextDriver(Planner):
 
         if policy_tools.finish_result is not None:
             self._halt(state, "finish", finish_result=policy_tools.finish_result)
-        elif policy_tools.execution_uncertain or policy_tools.worker_unreaped:
-            if policy_tools.worker_unreaped:
+        elif policy_tools.execution_uncertain or policy_tools.drain_incomplete:
+            if policy_tools.drain_incomplete:
                 state.cleanup_complete = False
             detail = (
                 record.error if record is not None and record.error else None
@@ -882,7 +867,7 @@ class ContextDriver(Planner):
     ) -> PlannerResult:
         if state.finish_result is None and policy_tools.finish_result is not None:
             state.finish_result = dict(policy_tools.finish_result)
-        if policy_tools.execution_uncertain or policy_tools.worker_unreaped:
+        if policy_tools.execution_uncertain or policy_tools.drain_incomplete:
             state.execution_certain = False
         if not state.execution_certain or not state.cleanup_complete:
             state.allow_new_session = False
@@ -921,7 +906,6 @@ class ContextDriver(Planner):
             "retries_used": state.retries_used,
             "capacity_fast_retries": state.capacity_fast_retries,
             "elapsed_s": round(time.monotonic() - state.started, 4),
-            "namespace_epoch": policy_tools.namespace_epoch,
         }
         if (trace_stats := self.backend.trace_stats) is not None:
             stats["codex_trace"] = trace_stats
@@ -947,7 +931,7 @@ class ContextDriver(Planner):
                 capture.finish("cancelled")
 
         # 2. Always drain active python cell BEFORE closing backend/MCP.
-        if policy_tools.worker_unreaped:
+        if policy_tools.drain_incomplete:
             state.cleanup_complete = False
         else:
             try:
@@ -957,7 +941,7 @@ class ContextDriver(Planner):
                 drained = False
             if not drained:
                 state.cleanup_complete = False
-                policy_tools.mark_worker_unreaped()
+                policy_tools.mark_drain_incomplete()
         if policy_tools.last_cell_record is not None and not any(
             existing is policy_tools.last_cell_record
             for existing in state.history.cells
@@ -1054,11 +1038,11 @@ class ContextDriver(Planner):
                 policy_tools.set_tool_budget(max_turns)
                 while not state.done:
                     if state.stop_event.is_set():
-                        if policy_tools.worker_unreaped:
+                        if policy_tools.drain_incomplete:
                             state.cleanup_complete = False
                         self._halt(state, "cancelled", detail="cancelled")
                         break
-                    if policy_tools.worker_unreaped:
+                    if policy_tools.drain_incomplete:
                         state.cleanup_complete = False
                         self._halt(
                             state,
@@ -1105,7 +1089,7 @@ class ContextDriver(Planner):
                             5.0 if remaining is None else min(5.0, remaining),
                         )
                         if res is False:
-                            if policy_tools.worker_unreaped:
+                            if policy_tools.drain_incomplete:
                                 state.cleanup_complete = False
                             if state.stop_event.is_set() or cancellation.requested:
                                 self._halt(state, "cancelled", detail="cancelled")

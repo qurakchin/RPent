@@ -171,19 +171,19 @@ class _ToolGate:
             self._open = False
 
     def cancel_active(self, timeout_s: float = 5.0) -> bool:
-        """Cancel active policy-tool calls within ``timeout_s`` and mark unreaped on failure."""
+        """Cancel active policy-tool calls within ``timeout_s`` and mark drain incomplete on failure."""
         try:
             drained = bool(self._policy_tools.cancel_active_and_wait(timeout_s))
         except BaseException:
-            self._policy_tools.mark_worker_unreaped()
+            self._policy_tools.mark_drain_incomplete()
             raise
         if not drained:
-            self._policy_tools.mark_worker_unreaped()
+            self._policy_tools.mark_drain_incomplete()
         return drained
 
-    def mark_worker_unreaped(self) -> None:
-        """Record that an active policy-tools worker did not exit cleanly."""
-        self._policy_tools.mark_worker_unreaped()
+    def mark_drain_incomplete(self) -> None:
+        """Record that an active policy-tools drain did not complete cleanly."""
+        self._policy_tools.mark_drain_incomplete()
 
     def abort_accepted_capture(self) -> None:
         """Finish any unconsumed accepted-cell capture as cancelled and clear it."""

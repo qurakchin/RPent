@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from rpent.planner.context import (
@@ -44,7 +45,7 @@ def _render_parts(
     observation: ObservationSnapshot,
     turn: int,
     max_turns: int,
-    namespace_epoch: int = 0,
+    memo: Mapping[str, Any] | None = None,
     execution_limits: dict[str, Any] | None = None,
     context_window: int | None = None,
     system_prompt: str = "",
@@ -62,8 +63,7 @@ def _render_parts(
         system_prompt=system_prompt,
         events=history,
         observation=observation,
-        namespace_epoch=namespace_epoch,
-        namespace_vars=None,
+        memo={} if memo is None else memo,
         limits=ExecutionLimits(
             max_turns=max_turns,
             code_timeout_s=float(limits_dict.get("timeout_s") or 0.0),
@@ -132,7 +132,7 @@ def test_render_empty_history_and_current_context_fields() -> None:
         observation=obs,
         turn=0,
         max_turns=25,
-        namespace_epoch=2,
+        memo={"phase": "approach", "attempts": 2},
         execution_limits={"timeout_s": 600.0, "max_act_calls": 32},
     )
 
@@ -141,7 +141,7 @@ def test_render_empty_history_and_current_context_fields() -> None:
     assert entries == []
     assert extra is None
     assert ctx["turn"] == 0
-    assert ctx["namespace_epoch"] == 2
+    assert ctx["memo"] == {"phase": "approach", "attempts": 2}
     assert ctx["limits"] == {
         "max_cells": 25,
         "timeout_s": 600.0,
@@ -167,7 +167,6 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
             cell_id=1,
             turn=0,
             code="res = robo.sense()\nrobo.move(dx=0.1)\n",
-            epoch=0,
             calls=(
                 {
                     "tool": "sense",
@@ -202,7 +201,6 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
             cell_id=2,
             turn=1,
             code="x = 42",
-            epoch=0,
             calls=(),
             elapsed_s=0.05,
             stop_reason="completed",
@@ -213,8 +211,6 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
             cell_id=3,
             turn=2,
             code="robo.grasp()",
-            epoch=1,
-            namespace_reset=True,
             calls=(
                 {
                     "tool": "grasp",
@@ -240,7 +236,7 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
         observation=obs,
         turn=3,
         max_turns=10,
-        namespace_epoch=1,
+        memo={"grasp_attempts": 1},
         execution_limits={"timeout_s": 120.0, "max_act_calls": 16, "max_cells": 10},
     )
 
@@ -257,7 +253,6 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
     assert e1["cell"]["cell_id"] == "cell_000001"
     assert e1["cell"]["cell"] == 1
     assert e1["cell"]["turn"] == 0
-    assert e1["cell"]["epoch"] == 0
     assert e1["cell"]["act_range"] == [0, 2]
     assert e1["cell"]["primitive_call_count"] == 2
     assert e1["cell"]["elapsed_s"] == 1.2346
@@ -284,8 +279,6 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
 
     assert e3["cell"]["cell_id"] == "cell_000003"
     assert e3["cell"]["act_range"] == [2, 3]
-    assert e3["cell"]["epoch"] == 1
-    assert e3["cell"]["namespace_reset"] is True
     assert e3["cell"]["stop_reason"] == "exception"
     assert e3["cell"]["error"] == "RuntimeError: grasp failed"
     assert e3["act_feedback"] == [
@@ -295,6 +288,7 @@ def test_calls_projection_continuous_act_range_and_no_process_logs() -> None:
         }
     ]
 
+    assert ctx["memo"] == {"grasp_attempts": 1}
     assert ctx["budget"]["task_cells_executed"] == 3
     assert ctx["budget"]["task_cells_remaining"] == 7
     assert ctx["observation"] == "No observation steps recorded yet."

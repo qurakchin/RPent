@@ -71,7 +71,7 @@ RPent 将任务规划、工具执行和环境运行分开：规划器选择工�
    .. code-block:: text
 
       rpent/            # 核心：契约、调度、模型基类
-        code_policy/    # POLICY_MODES = ("tools", "code") 与沙箱运行期 CodeSession
+        code_policy/    # POLICY_MODES = ("tools", "code") 与沙箱运行期 CellRunner
         components/     # 机器人包所对接服务的核心契约
           env/          # 环境契约、client、facade、动作规格
           models/       # 模型契约、client、facade、后端注册、平台助手

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for StatelessCodePolicyTools and CodeSession.namespace_epoch."""
+"""Unit tests for StatelessCodePolicyTools and CellRunner."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 
 from rpent.code_policy import runtime
-from rpent.code_policy.runtime import CodeSession
+from rpent.code_policy.runtime import CellCancelHandle, CellRunner
 from rpent.code_policy.toolkit import OPERATOR_TOOLS, CodePolicyCallLimitError
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.planner.context.types import CellRecord
@@ -53,14 +53,11 @@ _MINI_WORKER_SCRIPT = textwrap.dedent(
     import json
     import sys
 
-    sys.stdout.write(json.dumps({"kind": "ready"}) + "\\n")
-    sys.stdout.flush()
-
-    namespace = {}
     for raw in sys.stdin:
         msg = json.loads(raw)
         if msg.get("kind") != "execute":
             continue
+        namespace = {"memo": dict(msg.get("memo") or {})}
         out = io.StringIO()
         err = io.StringIO()
         exc_info = None
@@ -73,14 +70,14 @@ _MINI_WORKER_SCRIPT = textwrap.dedent(
                 "message": str(exc),
                 "traceback": "",
             }
-        reply = {
-            "kind": "result",
-            "result": {
-                "stdout": out.getvalue(),
-                "stderr": err.getvalue(),
-                "exception": exc_info,
-            },
+        result = {
+            "stdout": out.getvalue(),
+            "stderr": err.getvalue(),
+            "exception": exc_info,
         }
+        if exc_info is None:
+            result["memo"] = namespace.get("memo")
+        reply = {"kind": "result", "result": result}
         sys.stdout.write(json.dumps(reply) + "\\n")
         sys.stdout.flush()
     """
@@ -142,7 +139,7 @@ class _DemoToolkit(Toolkit):
         return ToolResult(data={"_finish": True, "success": success})
 
 
-def _make_fake_session_execute(
+def _make_fake_runner_execute(
     policy: StatelessCodePolicyTools,
     responses: list[dict[str, Any]],
     *,
@@ -151,24 +148,29 @@ def _make_fake_session_execute(
     seen_codes: list[str] = []
     finish_indices = finish_on_calls or set()
 
-    def _fake_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
-        del timeout_s
+    def _fake_execute(
+        code: str,
+        *,
+        memo: Any = None,
+        timeout_s: float,
+        cancel_handle: Any = None,
+    ) -> dict[str, Any]:
+        del timeout_s, cancel_handle
         idx = len(seen_codes)
         seen_codes.append(code)
         payload = dict(responses[idx])
         payload.setdefault("cell", idx + 1)
-        payload.setdefault("namespace_epoch", 0)
+        payload.setdefault("memo", dict(memo or {}))
         payload.setdefault("stdout", "")
         payload.setdefault("stderr", "")
         payload.setdefault("exception", None)
         payload.setdefault("interrupted", False)
         payload.setdefault("timed_out", False)
-        payload.setdefault("namespace_reset", False)
         if idx in finish_indices:
             policy._finish_result = {"_finish": True, "success": True}
         return payload
 
-    policy._session.execute = _fake_execute  # type: ignore[method-assign]
+    policy._runner.execute = _fake_execute  # type: ignore[method-assign]
     return seen_codes
 
 
@@ -199,7 +201,8 @@ def test_excludes_operator_tools_by_default_and_exposes_execution_limits(
             assert op_tool not in robot_tool_names
 
         assert policy.execution_limits == {"timeout_s": 45.0, "max_act_calls": 12}
-        assert policy.namespace_epoch == 0
+        assert policy.memo == {}
+        assert policy.drain_incomplete is False
     finally:
         policy.close()
 
@@ -267,7 +270,6 @@ def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
         responses = [
             {
                 "cell": 7,
-                "namespace_epoch": 2,
                 "elapsed_s": 1.75,
                 "exception": {
                     "type": "RuntimeError",
@@ -276,24 +278,28 @@ def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
                 },
                 "interrupted": False,
                 "timed_out": False,
-                "namespace_reset": False,
             },
             {
                 "cell": 8,
-                "namespace_epoch": 2,
                 "elapsed_s": 120.0,
                 "exception": None,
                 "interrupted": True,
                 "timed_out": True,
-                "namespace_reset": True,
             },
         ]
         call_idx = 0
 
-        def _fake_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
+        def _fake_execute(
+            code: str,
+            *,
+            memo: Any = None,
+            timeout_s: float,
+            cancel_handle: Any = None,
+        ) -> dict[str, Any]:
             nonlocal call_idx
-            del code, timeout_s
+            del code, timeout_s, cancel_handle
             resp = dict(responses[call_idx])
+            resp.setdefault("memo", dict(memo or {}))
             call_idx += 1
             policy._calls = 2
             policy._cell_calls = [
@@ -314,7 +320,7 @@ def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
             ]
             return resp
 
-        policy._session.execute = _fake_execute  # type: ignore[method-assign]
+        policy._runner.execute = _fake_execute  # type: ignore[method-assign]
 
         policy.begin_turn(4)
         policy.execute_tool("python", {"code": "x = 1"})
@@ -323,8 +329,6 @@ def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
         rec = received_init[0]
         assert rec.cell_id == 7
         assert rec.turn == 4
-        assert rec.epoch == 2
-        assert rec.namespace_reset is False
         assert rec.elapsed_s == 1.75
         assert rec.stop_reason == "exception"
         assert rec.error == "RuntimeError: boom\ntb line"
@@ -341,7 +345,6 @@ def test_cell_callback_receives_new_cell_record_fields_and_stop_reasons(
         assert rec2.cell_id == 8
         assert rec2.turn == 5
         assert rec2.stop_reason == "timed_out"
-        assert rec2.namespace_reset is True
     finally:
         policy.close()
 
@@ -358,9 +361,9 @@ def test_terminal_finish_result_latches_across_turns(
     )
     _collect_cells(policy, records)
     try:
-        seen = _make_fake_session_execute(
+        seen = _make_fake_runner_execute(
             policy,
-            [{"cell": 1, "elapsed_s": 0.42, "namespace_epoch": 0}],
+            [{"cell": 1, "elapsed_s": 0.42}],
             finish_on_calls={0},
         )
 
@@ -390,7 +393,7 @@ def test_terminal_finish_result_latches_across_turns(
         policy.close()
 
 
-def test_cancel_active_and_wait_and_namespace_epoch_increments(
+def test_cancel_active_and_wait_and_stateless_fresh_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
@@ -412,13 +415,13 @@ def test_cancel_active_and_wait_and_namespace_epoch_increments(
     )
     _collect_cells(policy, records)
     try:
-        assert policy.namespace_epoch == 0
+        assert policy.memo == {}
 
         policy.begin_turn(0)
-        r1 = policy.execute_tool("python", {"code": "x = 41"})
+        r1 = policy.execute_tool("python", {"code": "x = 41\nmemo['kept'] = 41"})
         assert r1.data["exception"] is None
-        assert policy.namespace_epoch == 0
-        assert records[-1].epoch == 0
+        assert r1.data["memo"] == {"kept": 41}
+        assert policy.memo == {"kept": 41}
         assert records[-1].stop_reason == "completed"
 
         # Launch a long-running cell and cancel it via cancel_active_and_wait.
@@ -438,6 +441,7 @@ def test_cancel_active_and_wait_and_namespace_epoch_increments(
                     {
                         "code": (
                             f"import socket, time\n"
+                            f"memo['discarded'] = 99\n"
                             f"socket.create_connection(('127.0.0.1', {port})).close()\n"
                             f"time.sleep(5)"
                         )
@@ -457,24 +461,24 @@ def test_cancel_active_and_wait_and_namespace_epoch_increments(
         assert not t.is_alive()
         assert len(cell_out) == 1
         assert cell_out[0].data["interrupted"] is True
-        assert cell_out[0].data["namespace_epoch"] == 1
-        assert policy.namespace_epoch == 1
-        assert records[-1].epoch == 1
+        assert cell_out[0].data["memo"] == {"kept": 41}
+        assert policy.memo == {"kept": 41}
         assert records[-1].stop_reason == "interrupted"
-        assert records[-1].namespace_reset is True
 
-        # Resume and run a new cell: fresh worker keeps the incremented namespace_epoch.
+        # Resume and run a new cell: fresh worker starts without 'x' and sees committed memo.
         policy.resume_calls()
         policy.begin_turn(2)
-        r3 = policy.execute_tool("python", {"code": "assert 'x' not in globals()"})
+        r3 = policy.execute_tool(
+            "python",
+            {"code": "assert 'x' not in globals()\nassert memo == {'kept': 41}"},
+        )
         assert r3.data["exception"] is None
-        assert policy.namespace_epoch == 1
-        assert records[-1].epoch == 1
+        assert policy.memo == {"kept": 41}
     finally:
         policy.close()
 
 
-def test_code_session_namespace_epoch_increments_on_worker_restart(
+def test_cell_runner_fresh_process_per_cell_and_memo_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     worker_file = tmp_path / "mini_worker.py"
@@ -486,45 +490,60 @@ def test_code_session_namespace_epoch_increments_on_worker_restart(
         lambda scratch: ([sys.executable, "-u", str(worker_file)], {}),
     )
 
-    session = CodeSession(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
-    try:
-        assert session.namespace_epoch == 0
+    runner = CellRunner(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
+    assert runner.cell == 0
 
-        r1 = session.execute("x = 41\nprint(x)", timeout_s=5)
-        assert r1["exception"] is None
-        assert r1["stdout"] == "41\n"
-        assert r1["namespace_epoch"] == 0
-        assert session.namespace_epoch == 0
+    r1 = runner.execute("x = 41\nmemo['count'] = 1\nprint(x)", memo={}, timeout_s=5)
+    assert r1["exception"] is None
+    assert r1["stdout"] == "41\n"
+    assert r1["memo"] == {"count": 1}
+    assert r1["cell"] == 1
+    assert runner.cell == 1
 
-        r2 = session.execute("print(x + 1)", timeout_s=5)
-        assert r2["exception"] is None
-        assert r2["stdout"] == "42\n"
-        assert r2["namespace_epoch"] == 0
+    r2 = runner.execute(
+        "print('x' in globals(), memo['count'] + 1)\nmemo['count'] = 2",
+        memo=r1["memo"],
+        timeout_s=5,
+    )
+    assert r2["exception"] is None
+    assert r2["stdout"] == "False 2\n"
+    assert r2["memo"] == {"count": 2}
+    assert r2["cell"] == 2
+    assert runner.cell == 2
 
-        r3 = session.execute("import time\ntime.sleep(5)", timeout_s=0.15)
-        assert r3["interrupted"] is True
-        assert r3["timed_out"] is True
-        assert r3["namespace_reset"] is True
-        assert r3["namespace_epoch"] == 1
-        assert session.namespace_epoch == 1
+    r3 = runner.execute(
+        "import time\nmemo['count'] = 999\ntime.sleep(5)",
+        memo=r2["memo"],
+        timeout_s=0.15,
+    )
+    assert r3["interrupted"] is True
+    assert r3["timed_out"] is True
+    assert r3["memo"] is None
+    assert r3["cell"] == 3
+    assert runner.cell == 3
 
-        session.resume()
-        r4 = session.execute("print('x' in globals())", timeout_s=5)
-        assert r4["exception"] is None
-        assert r4["stdout"] == "False\n"
-        assert r4["namespace_epoch"] == 1
-        assert session.namespace_epoch == 1
+    r4 = runner.execute(
+        "print('restarted', memo['count'])",
+        memo=r2["memo"],
+        timeout_s=5,
+    )
+    assert r4["exception"] is None
+    assert r4["stdout"] == "restarted 2\n"
+    assert r4["memo"] == {"count": 2}
+    assert r4["cell"] == 4
 
-        session.cancel()
-        assert session.namespace_epoch == 2
-        session.resume()
-        r5 = session.execute("print('restarted')", timeout_s=5)
-        assert r5["exception"] is None
-        assert r5["stdout"] == "restarted\n"
-        assert r5["namespace_epoch"] == 2
-        assert session.namespace_epoch == 2
-    finally:
-        session.close()
+    handle = CellCancelHandle()
+    handle.cancel("Python execution cancelled")
+    r5 = runner.execute(
+        "print('cancelled')",
+        memo=r4["memo"],
+        timeout_s=5,
+        cancel_handle=handle,
+    )
+    assert r5["interrupted"] is True
+    assert r5["timed_out"] is False
+    assert r5["memo"] is None
+    assert r5["cell"] == 5
 
 
 def test_prestart_execute_exception_records_error_and_does_not_lock_state(
@@ -541,7 +560,7 @@ def test_prestart_execute_exception_records_error_and_does_not_lock_state(
     try:
         oversized_code = "x = '" + ("a" * (65 * 1024)) + "'"
 
-        # 1) Via execute_tool: CodeSession.execute rejects >64 KiB with ValueError
+        # 1) Via execute_tool: CellRunner.execute rejects >64 KiB with ValueError
         # before starting the worker, yet the error CellRecord is emitted.
         policy.begin_turn(0)
         res = policy.execute_tool("python", {"code": oversized_code})
@@ -568,7 +587,7 @@ def test_prestart_execute_exception_records_error_and_does_not_lock_state(
         assert policy.last_cell_record == rec1
 
         # 3) Subsequent turn is not locked and executes normally.
-        _make_fake_session_execute(policy, [{"cell": 1, "namespace_epoch": 0}])
+        _make_fake_runner_execute(policy, [{"cell": 1}])
         policy.begin_turn(2)
         ok_res = policy.execute_tool("python", {"code": "y = 1"})
         assert not ok_res.is_error
@@ -860,8 +879,14 @@ def test_python_tool_result_omits_calls_while_cell_record_keeps_them(
     _collect_cells(policy, records)
     try:
 
-        def _fake_execute(code: str, *, timeout_s: float) -> dict[str, Any]:
-            del code, timeout_s
+        def _fake_execute(
+            code: str,
+            *,
+            memo: Any = None,
+            timeout_s: float,
+            cancel_handle: Any = None,
+        ) -> dict[str, Any]:
+            del code, timeout_s, cancel_handle
             policy._calls = 1
             policy._cell_calls = [
                 {
@@ -874,16 +899,15 @@ def test_python_tool_result_omits_calls_while_cell_record_keeps_them(
             ]
             return {
                 "cell": 1,
-                "namespace_epoch": 0,
+                "memo": dict(memo or {}),
                 "stdout": "",
                 "stderr": "",
                 "exception": None,
                 "interrupted": False,
                 "timed_out": False,
-                "namespace_reset": False,
             }
 
-        policy._session.execute = _fake_execute  # type: ignore[method-assign]
+        policy._runner.execute = _fake_execute  # type: ignore[method-assign]
         policy.begin_turn(0)
         res = policy.execute_tool("python", {"code": "robo.sense()"})
         assert "calls" not in res.data
@@ -1075,8 +1099,6 @@ def test_terminal_episode_blocked_calls_count_budget_and_log_calls_jsonl(
             "robo.move(dx=0.1)",
             {
                 "cell": 1,
-                "namespace_epoch": 0,
-                "namespace_reset": False,
                 "elapsed_s": 0.01,
                 "interrupted": False,
                 "timed_out": False,
@@ -1120,12 +1142,10 @@ def test_stateless_prompt_python_tool_name_and_codex_async_protocol() -> None:
     )
 
 
-def test_stateless_policy_tools_mark_worker_unreaped_skips_blocking_close(
+def test_stateless_policy_tools_mark_drain_incomplete_skips_blocking_close(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """mark_worker_unreaped causes close() to return immediately without calling super().close()."""
-    from rpent.code_policy.runtime import CodeSession, _State
-
+    """mark_drain_incomplete causes close() to skip cancel_active_and_wait()."""
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot = _DemoToolkit(tmp_path / "robot")
     policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
@@ -1137,54 +1157,41 @@ def test_stateless_policy_tools_mark_worker_unreaped_skips_blocking_close(
         return True
 
     monkeypatch.setattr(policy, "cancel_active_and_wait", _fail_if_called)
-    policy.mark_worker_unreaped()
+    policy.mark_drain_incomplete()
+    assert policy.drain_incomplete is True
     policy.close()
     assert cancel_wait_called is False
 
-    # Also verify CodeSession.close(timeout_s=...) does not deadlock when stuck in STOPPING.
-    session = CodeSession(tools=[], dispatch=lambda _n, _a: None, workspace=tmp_path)
-    with session._condition:
-        session._state = _State.STOPPING
-        session._draining = True
-    session.close(timeout_s=0.02)
-    assert session._state is _State.CLOSED
 
-
-def test_code_policy_tools_cancel_active_and_wait_bounded_when_session_draining(
+def test_code_policy_tools_cancel_active_and_wait_bounded_when_call_stuck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """cancel_active_and_wait(timeout_s=...) returns False without deadlocking if _draining stays True."""
+    """cancel_active_and_wait(timeout_s=...) returns False without deadlocking if active call stays stuck."""
     import time as time_mod
 
-    from rpent.code_policy.runtime import _State
-
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot = _DemoToolkit(tmp_path / "robot")
     policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
-    with policy._session._condition:
-        policy._session._state = _State.STOPPING
-        policy._session._draining = True
-        policy._session._drain_thread = -1
+    op = policy._scheduler.acquire(readonly=False, count_tool_call=False)
+    try:
+        started = time_mod.monotonic()
+        drained = policy.cancel_active_and_wait(timeout_s=0.05)
+        elapsed = time_mod.monotonic() - started
+        assert drained is False
+        assert elapsed < 1.0
+    finally:
+        policy._scheduler.release(op)
+        policy.close()
 
-    started = time_mod.monotonic()
-    drained = policy.cancel_active_and_wait(timeout_s=0.05)
-    elapsed = time_mod.monotonic() - started
-    assert drained is False
-    assert elapsed < 1.0
 
-
-def test_stateless_policy_tools_unreaped_close_still_reaps_session_and_resumes_toolkit(
+def test_stateless_policy_tools_drain_incomplete_close_still_closes_scheduler_and_resumes_toolkit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """mark_worker_unreaped close() still closes scheduler/session (bounded) and restores underlying toolkit."""
+    """mark_drain_incomplete close() still cancels active handle, closes scheduler (bounded), and restores underlying toolkit."""
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot = _DemoToolkit(tmp_path / "robot")
     policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
-    session_close_timeouts: list[float] = []
     resume_timeouts: list[float | None] = []
-
-    def _track_session_close(*, timeout_s: float = 5.0) -> None:
-        session_close_timeouts.append(timeout_s)
 
     orig_resume = robot.resume_calls
 
@@ -1192,17 +1199,17 @@ def test_stateless_policy_tools_unreaped_close_still_reaps_session_and_resumes_t
         resume_timeouts.append(timeout_s)
         return orig_resume(timeout_s=timeout_s)
 
-    monkeypatch.setattr(policy._session, "close", _track_session_close)
     monkeypatch.setattr(robot, "resume_calls", _track_resume)
+    handle = CellCancelHandle()
+    policy._active_handle = handle
 
-    policy.mark_worker_unreaped()
-    policy.close()
+    policy.mark_drain_incomplete()
+    policy.close(timeout_s=10.0)
 
+    assert handle.cancelled is True
     assert policy._scheduler.closed is True
-    assert len(session_close_timeouts) == 1
-    assert session_close_timeouts[0] <= 1.0
     assert len(resume_timeouts) == 1
-    assert resume_timeouts[0] is not None and resume_timeouts[0] <= 1.0
+    assert resume_timeouts[0] == 0.5
 
 
 def test_stateless_policy_tools_act_call_limit_caught_in_cell_still_records_stop_reason(
@@ -1223,8 +1230,6 @@ def test_stateless_policy_tools_act_call_limit_caught_in_cell_still_records_stop
         "try:\n  robo.step()\n  robo.step()\nexcept Exception:\n  pass",
         {
             "cell": 1,
-            "namespace_epoch": 0,
-            "namespace_reset": False,
             "elapsed_s": 0.01,
             "timed_out": False,
             "interrupted": False,
@@ -1237,23 +1242,41 @@ def test_stateless_policy_tools_act_call_limit_caught_in_cell_still_records_stop
     assert policy.last_cell_record.stop_reason == "act_call_limit"
 
 
-def test_code_session_close_timeout_kill_closes_pipes_and_clears_process(
-    tmp_path: Path,
+def test_cell_runner_cancelled_process_kills_closes_pipes_and_reaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When CodeSession.close() times out waiting for drain, it closes stdio pipes and clears _process."""
-    from rpent.code_policy.runtime import CodeSession, _State
+    """When CellRunner.execute() finishes or cancels a worker, it kills, waits, and closes stdio pipes."""
 
-    class _DummyStream:
+    class _DummyStdin:
         def __init__(self) -> None:
             self.closed = False
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def flush(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _DummyStdout:
+        def __init__(self, handle: CellCancelHandle) -> None:
+            self.closed = False
+            self._handle = handle
+
+        def readline(self, limit: int = -1) -> bytes:
+            del limit
+            self._handle.cancel("Python execution cancelled")
+            return b""
 
         def close(self) -> None:
             self.closed = True
 
     class _DummyProcess:
-        def __init__(self) -> None:
-            self.stdin = _DummyStream()
-            self.stdout = _DummyStream()
+        def __init__(self, handle: CellCancelHandle) -> None:
+            self.stdin = _DummyStdin()
+            self.stdout = _DummyStdout(handle)
             self.killed = False
             self.waited = False
 
@@ -1268,46 +1291,42 @@ def test_code_session_close_timeout_kill_closes_pipes_and_clears_process(
             self.waited = True
             return -9
 
-    session = CodeSession(
-        tools={},
-        dispatch=lambda _n, _a: {},
-        workspace=tmp_path,
+    handle = CellCancelHandle()
+    dummy_proc = _DummyProcess(handle)
+    monkeypatch.setattr(
+        runtime,
+        "worker_command",
+        lambda scratch: ([sys.executable, "-c", "pass"], {}),
     )
-    dummy_proc = _DummyProcess()
-    with session._condition:
-        session._state = _State.RUNNING
-        session._draining = True
-        session._process = dummy_proc  # type: ignore[assignment]
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **kw: dummy_proc)
 
-    session.close(timeout_s=0.01)
+    runner = CellRunner(tools=[], dispatch=lambda _n, _a: {}, workspace=tmp_path)
+    res = runner.execute("x = 1", timeout_s=5.0, cancel_handle=handle)
 
+    assert res["interrupted"] is True
+    assert res["memo"] is None
     assert dummy_proc.killed is True
     assert dummy_proc.waited is True
     assert dummy_proc.stdin.closed is True
     assert dummy_proc.stdout.closed is True
-    assert session._process is None
 
 
-def test_code_session_execute_finally_preserves_closed_after_close_timeout(
+def test_code_policy_tools_close_cancels_in_flight_cell_and_preserves_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """execute() finally must not overwrite _State.CLOSED after close() times out."""
-    import threading
-
-    from rpent.code_policy.runtime import CodeSession, _State
-
+    """Closing CodePolicyTools while a cell is blocked in dispatch marks interrupted and keeps scheduler closed."""
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     calling_worker = tmp_path / "calling_worker.py"
     calling_worker.write_text(
         textwrap.dedent(
             """
             import json, sys
-            sys.stdout.write(json.dumps({"kind": "ready"}) + "\\n")
-            sys.stdout.flush()
-            for raw in sys.stdin:
+            raw = sys.stdin.readline()
+            if raw:
                 msg = json.loads(raw)
                 if msg.get("kind") == "execute":
                     sys.stdout.write(
-                        json.dumps({"kind": "call", "name": "block", "arguments": {}}) + "\\n"
+                        json.dumps({"kind": "call", "name": "move", "arguments": {}}) + "\\n"
                     )
                     sys.stdout.flush()
                     sys.stdin.readline()
@@ -1334,17 +1353,18 @@ def test_code_session_execute_finally_preserves_closed_after_close_timeout(
         release.wait(timeout=5.0)
         return {"ok": True}
 
-    session = CodeSession(
-        tools=["block"],
-        dispatch=_blocking_dispatch,
-        workspace=tmp_path,
-    )
+    robot = _DemoToolkit(tmp_path / "robot")
+    policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
+    monkeypatch.setattr(policy._runner, "_dispatch", _blocking_dispatch)
+
     exec_result: dict[str, Any] = {}
     exec_errors: list[BaseException] = []
 
     def _run_exec() -> None:
         try:
-            exec_result.update(session.execute("robo.block()", timeout_s=5.0))
+            exec_result.update(
+                policy.execute_tool("python", {"code": "robo.move()"}).data
+            )
         except BaseException as exc:  # pragma: no cover - defensive capture
             exec_errors.append(exc)
 
@@ -1352,19 +1372,20 @@ def test_code_session_execute_finally_preserves_closed_after_close_timeout(
     worker_thread.start()
     assert entered.wait(timeout=5.0), "execute() did not reach dispatch"
 
-    session.close(timeout_s=0.05)
-    assert session._state is _State.CLOSED
+    policy.close(timeout_s=0.05)
+    assert policy._scheduler.closed is True
 
     release.set()
     worker_thread.join(timeout=5.0)
     assert not worker_thread.is_alive()
     assert not exec_errors
     assert exec_result["interrupted"] is True
-    assert exec_result["namespace_reset"] is True
-    assert session._state is _State.CLOSED
+    assert exec_result["memo"] == {}
+    assert policy._scheduler.closed is True
 
-    with pytest.raises(RuntimeError, match="Code session is closed"):
-        session.execute("x = 1", timeout_s=1.0)
+    closed_res = policy.execute_tool("python", {"code": "x = 1"})
+    assert closed_res.is_error is True
+    assert closed_res.data.get("code") == "tool_cancelled"
 
 
 def test_stateless_policy_tools_pre_start_exception_does_not_mark_execution_uncertain(
@@ -1383,30 +1404,28 @@ def test_stateless_policy_tools_pre_start_exception_does_not_mark_execution_unce
 
     policy.close()
     policy.begin_turn(2)
-    with pytest.raises(RuntimeError, match="Code session is closed"):
-        policy.python("x = 1")
+    closed_res = policy.execute_tool("python", {"code": "x = 1"})
+    assert closed_res.is_error is True
+    assert closed_res.data.get("code") == "tool_cancelled"
     assert policy.execution_uncertain is False
 
 
-def test_stateless_policy_tools_close_unreaped_custom_session_with_bounded_timeout(
+def test_stateless_policy_tools_close_drain_incomplete_uses_bounded_resume_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """close() in unreaped path calls custom session.close(timeout_s=...) with bounded timeout."""
+    """close() in drain_incomplete path calls underlying toolkit.resume_calls(timeout_s=...) with bounded timeout."""
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot = _DemoToolkit(tmp_path / "robot")
     policy = StatelessCodePolicyTools(robot, output_dir=tmp_path)
 
     received_timeouts: list[float | None] = []
 
-    class _CustomSession:
-        worker_unreaped = False
+    def _track_resume(*, timeout_s: float | None = None) -> bool:
+        received_timeouts.append(timeout_s)
+        return True
 
-        def close(self, *, timeout_s: float | None = None) -> None:
-            received_timeouts.append(timeout_s)
-
-    policy._session.close()
-    policy._session = _CustomSession()  # type: ignore[assignment]
-    policy.mark_worker_unreaped()
+    monkeypatch.setattr(robot, "resume_calls", _track_resume)
+    policy.mark_drain_incomplete()
     policy.close()
     assert received_timeouts == [0.5]
 
@@ -1530,7 +1549,7 @@ def test_operator_tool_finish_latches_terminal_result_and_blocks_python(
 def test_execute_python_cell_safely_preserves_drain_ok_on_second_cancelled_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When cancel_active_and_wait returns True before cancel_and_wait raises CancelledError, worker_unreaped stays False."""
+    """When cancel_active_and_wait returns True before cancel_and_wait raises CancelledError, drain_incomplete stays False."""
     import asyncio
 
     from rpent.planner.driver import policy_tools as pt_mod
@@ -1543,19 +1562,27 @@ def test_execute_python_cell_safely_preserves_drain_ok_on_second_cancelled_error
     started = threading.Event()
     release = threading.Event()
 
-    def _slow_exec(code: str, *, timeout_s: float) -> dict[str, Any]:
-        del code, timeout_s
+    def _slow_exec(
+        code: str,
+        *,
+        memo: Any = None,
+        timeout_s: float,
+        cancel_handle: Any = None,
+    ) -> dict[str, Any]:
+        del code, timeout_s, cancel_handle
         started.set()
         release.wait(timeout=2.0)
         return {
             "cell": 1,
-            "namespace_epoch": 0,
+            "memo": dict(memo or {}),
             "stdout": "",
             "stderr": "",
             "exception": None,
+            "interrupted": False,
+            "timed_out": False,
         }
 
-    policy._session.execute = _slow_exec  # type: ignore[method-assign]
+    policy._runner.execute = _slow_exec  # type: ignore[method-assign]
 
     def _cancel_ok(timeout_s: float | None = None) -> bool:
         del timeout_s
@@ -1579,7 +1606,7 @@ def test_execute_python_cell_safely_preserves_drain_ok_on_second_cancelled_error
 
     try:
         asyncio.run(_run())
-        assert policy.worker_unreaped is False
+        assert policy.drain_incomplete is False
     finally:
         release.set()
         policy.close()

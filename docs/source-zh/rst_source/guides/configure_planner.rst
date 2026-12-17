@@ -243,7 +243,7 @@ Codex 独立配置与登录
 
    在非 ``native`` 的 ``--context-strategy``\ （如 ``history_first``）下运行 ``--planner codex`` 时，每轮都会在临时 Codex 线程中执行，禁用 shell、exec、浏览器、插件、记忆、网页搜索与宿主机 skills 等客户端内置能力，仅暴露 RPent 的单单元 ``python`` MCP 提交服务（``mcp_servers.rpent``）。（若自定义策略返回多轮结构化条目历史，RPent 会自动通过结构化条目注入传入这些条目。）
 
-   启动前，RPent 会检查 ``$CODEX_HOME/config.toml``\ 、Codex 后端工作目录及其父目录中的 ``.codex/config.toml``\ 、``/etc/codex/config.toml`` 与 ``/etc/codex/managed_config.toml``\ 。通过 CLI 或 Dashboard 运行时，无状态 Codex 默认使用隔离的临时工作目录（除非通过 Python API 显式传入 ``cwd``\ ），因此只沿该工作目录的祖先链扫描 ``.codex/config.toml``\ ，不会扫描调用方终端所在目录或仓库目录。若上述任一文件存在以下配置，启动会被拒绝：
+   启动前，RPent 会检查 ``$CODEX_HOME/config.toml``\ 、Codex 后端工作目录及其父目录中的 ``.codex/config.toml``\ 、``/etc/codex/config.toml`` 与 ``/etc/codex/managed_config.toml``\ 。无状态 Codex 使用隔离的临时工作目录，因此只沿该工作目录的祖先链扫描 ``.codex/config.toml``\ ，不会扫描调用方终端所在目录或仓库目录。若上述任一文件存在以下配置，启动会被拒绝：
 
    - 声明了 ``[mcp_servers.rpent]``\ （即使设置了 ``enabled = false``\ ，也会覆盖 RPent 的本地提交服务）。
    - 配置了任何未显式关闭（``enabled = false``）的额外 ``mcp_servers``\ 。

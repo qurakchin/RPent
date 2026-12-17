@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Execute persistent Python cells with a generic proxy to registered tools."""
+"""Execute one-shot sandboxed Python cells with a generic proxy to registered tools."""
 
 from __future__ import annotations
 
@@ -31,18 +31,17 @@ from typing import Any, BinaryIO
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_OUTPUT_BYTES = 24 * 1024
-_RESERVED_NAMESPACE_NAMES = frozenset({"robo"})
+MAX_MEMO_BYTES = 64 * 1024
 
 
-def _collect_namespace_vars(namespace: dict[str, Any]) -> list[str]:
-    """Return sorted user-defined variable names in the persistent cell namespace."""
-    return sorted(
-        name
-        for name in namespace
-        if isinstance(name, str)
-        and not name.startswith("_")
-        and name not in _RESERVED_NAMESPACE_NAMES
-    )
+def _validate_memo(value: Any) -> dict[str, Any]:
+    """Validate and normalize a JSON-serializable memo dictionary."""
+    if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
+        raise TypeError("memo must be a dict with string keys")
+    encoded = json.dumps(value, allow_nan=False, default=_json_value).encode("utf-8")
+    if len(encoded) > MAX_MEMO_BYTES:
+        raise ValueError(f"memo exceeds the {MAX_MEMO_BYTES} byte limit")
+    return json.loads(encoded)
 
 
 class _SeccompComparison(ctypes.Structure):
@@ -205,22 +204,11 @@ class _Channel:
         self.stderr = _Output()
         self._write_lock = threading.Lock()
         self._call_lock = threading.Lock()
-        self._active_cell: int | None = None
-        self._call_in_flight = False
+        self.memo_getter: Callable[[], Any] | None = None
         # Native libraries may write to fd 1. Keep those writes off the protocol.
         self.output = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), sys.stdout.fileno())
-
-    def activate_cell(self, cell: int) -> None:
-        with self._write_lock:
-            self._active_cell = cell
-
-    def deactivate_cell(self, cell: int) -> bool:
-        with self._write_lock:
-            if self._active_cell == cell:
-                self._active_cell = None
-            return self._call_in_flight
 
     def send(self, message: dict[str, Any]) -> None:
         data = encode_message(message, default=_json_value)
@@ -228,33 +216,27 @@ class _Channel:
             self.output.write(data)
             self.output.flush()
 
-    def call(
-        self, name: str, arguments: dict[str, Any], *, cell: int | None = None
-    ) -> dict[str, Any]:
+    def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         with self._call_lock:
-            message = {"kind": "call", "name": name, "arguments": arguments}
+            message: dict[str, Any] = {
+                "kind": "call",
+                "name": name,
+                "arguments": arguments,
+            }
             if name == "finish":
                 message.update(
                     stdout=self.stdout.getvalue(), stderr=self.stderr.getvalue()
                 )
+                if self.memo_getter is not None:
+                    try:
+                        message["memo"] = _validate_memo(self.memo_getter())
+                    except Exception:
+                        pass
             data = encode_message(message, default=_json_value)
             with self._write_lock:
-                if cell is None or cell != self._active_cell:
-                    raise RuntimeError(
-                        f"Ignoring robot tool call {name!r} from inactive cell"
-                    )
-                self._call_in_flight = True
-                try:
-                    self.output.write(data)
-                    self.output.flush()
-                except BaseException:
-                    self._call_in_flight = False
-                    raise
-            try:
-                response = read_message(self.input)
-            finally:
-                with self._write_lock:
-                    self._call_in_flight = False
+                self.output.write(data)
+                self.output.flush()
+            response = read_message(self.input)
         if response.get("kind") != "return":
             raise RuntimeError("Unexpected host response")
         if "error" in response:
@@ -276,17 +258,16 @@ def _json_value(value: Any) -> Any:
 class _Robot:
     """Resolve registered tool names without robot-specific wrappers."""
 
-    def __init__(self, channel: _Channel, names: list[str], *, cell: int) -> None:
+    def __init__(self, channel: _Channel, names: list[str]) -> None:
         self._channel = channel
         self._names = frozenset(names)
-        self._cell = cell
 
     def __getattr__(self, name: str) -> Any:
         if name not in self._names or name.startswith("_"):
             raise AttributeError(f"No Python robot tool {name!r}")
 
         def call(**arguments: Any) -> dict[str, Any]:
-            return self._channel.call(name, arguments, cell=self._cell)
+            return self._channel.call(name, arguments)
 
         return call
 
@@ -295,7 +276,7 @@ class _Robot:
 
 
 def main() -> None:
-    """Serve sequential cells until the host closes its pipe or kills the worker."""
+    """Execute one sandboxed Python cell and exit."""
     if len(sys.argv) != 3:
         raise RuntimeError(
             "Expected the RPent parent process ID and Python package directory"
@@ -304,47 +285,45 @@ def main() -> None:
     sys.path.append(sys.argv[2])
     os.environ["HOME"] = os.getcwd()
     channel = _Channel()
-    channel.send({"kind": "ready"})
-    namespace: dict[str, Any] = {"__name__": "__policy__"}
-    cell_seq = 0
-    while True:
+    message = read_message(channel.input)
+    if message.get("kind") != "execute":
+        raise ValueError("Expected a Python execution request")
+    namespace: dict[str, Any] = {
+        "__name__": "__policy__",
+        "robo": _Robot(channel, message["tools"]),
+        "memo": dict(message.get("memo") or {}),
+    }
+    channel.memo_getter = lambda: namespace.get("memo")
+    result: dict[str, Any] = {"exception": None}
+    with (
+        contextlib.redirect_stdout(channel.stdout),
+        contextlib.redirect_stderr(channel.stderr),
+    ):
         try:
-            message = read_message(channel.input)
-        except EOFError:
-            return
-        if message.get("kind") != "execute":
-            raise ValueError("Expected a Python execution request")
-        cell_seq += 1
-        cell_token = cell_seq
-        channel.stdout, channel.stderr = _Output(), _Output()
-        namespace["robo"] = _Robot(channel, message["tools"], cell=cell_token)
-        result: dict[str, Any] = {"exception": None}
-        channel.activate_cell(cell_token)
-        in_flight = False
+            exec(compile(message["code"], message["filename"], "exec"), namespace)
+        except BaseException as exc:
+            result["exception"] = {
+                "type": type(exc).__name__,
+                "message": str(exc)[:8000],
+                "traceback": traceback.format_exc(limit=12)[-16000:],
+            }
+    if result["exception"] is None:
         try:
-            with (
-                contextlib.redirect_stdout(channel.stdout),
-                contextlib.redirect_stderr(channel.stderr),
-            ):
-                try:
-                    filename = message["filename"]
-                    exec(compile(message["code"], filename, "exec"), namespace)
-                except BaseException as exc:
-                    result["exception"] = {
-                        "type": type(exc).__name__,
-                        "message": str(exc)[:8000],
-                        "traceback": traceback.format_exc(limit=12)[-16000:],
-                    }
-        finally:
-            in_flight = channel.deactivate_cell(cell_token)
-        result.update(
-            stdout=channel.stdout.getvalue(),
-            stderr=channel.stderr.getvalue(),
-            namespace_vars=_collect_namespace_vars(namespace),
-        )
-        channel.send({"kind": "result", "result": result})
-        if in_flight:
-            os._exit(0)
+            validated_memo = _validate_memo(namespace.get("memo"))
+        except (TypeError, ValueError) as exc:
+            result["exception"] = {
+                "type": type(exc).__name__,
+                "message": str(exc)[:8000],
+                "traceback": "",
+            }
+        else:
+            result["memo"] = validated_memo
+    result.update(
+        stdout=channel.stdout.getvalue(),
+        stderr=channel.stderr.getvalue(),
+    )
+    channel.send({"kind": "result", "result": result})
+    os._exit(0)
 
 
 if __name__ == "__main__":

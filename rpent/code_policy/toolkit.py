@@ -21,13 +21,18 @@ import math
 import threading
 import time
 from collections.abc import Collection, Mapping
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import ValidationError
 
-from rpent.code_policy.runtime import _CLOSE_WAIT_TIMEOUT_S, CodeSession
+from rpent.code_policy.runtime import (
+    _CLOSE_WAIT_TIMEOUT_S,
+    CellCancelHandle,
+    CellRunner,
+)
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.session import Payload
 from rpent.session.env_capture import ToolCallCapture, current_tool_call
@@ -54,8 +59,9 @@ class CodePolicyTools(Toolkit):
     Python cells and operator requests are serialized at this boundary. Robot
     calls acquire only the underlying toolkit's scheduler, so each primitive
     retains its own validation, observation capture and cancellation semantics.
-    A worker timeout or crash resumes automatically once the robot drains; an
-    external stop waits for ``resume_calls``.
+    An internal timeout while a robot call is in flight cancels the robot and
+    resumes automatically once the cell finishes; an external stop waits for
+    ``resume_calls``.
     """
 
     # The borrowed toolkit captures observations for each robot call.
@@ -89,8 +95,14 @@ class CodePolicyTools(Toolkit):
         self._max_calls = max_calls
         self._output_dir = Path(output_dir) / "code_policy"
         self._output_dir.mkdir(parents=True, exist_ok=True)
-        self._stop: Literal["internal", "external"] | None = None
+        self._memo: dict[str, Any] = {}
+        self._active_handle: CellCancelHandle | None = None
+        self._in_flight_robot_call: bool = False
+        self._internal_timeout_cancelled_robot: bool = False
+        self._drain_incomplete: bool = False
+        self._toolkit_drained: bool = True
         self._cancel_error: Exception | None = None
+        self._cancel_epoch: int = 0
         self._calls = 0
         self._cell_calls: list[dict[str, Any]] = []
         self._images: list[bytes] = []
@@ -98,21 +110,17 @@ class CodePolicyTools(Toolkit):
         self._finish_result: dict[str, Any] | None = None
         self._turn_lock = threading.Lock()
         self._execution_uncertain: bool = False
-        self._worker_unreaped: bool = False
-        self._active_cell_epoch_before: int = 0
         self._act_call_limit_reached: bool = False
-        self._toolkit_drained: bool = True
-        self._cancel_epoch = 0
         super().__init__(
             dashboard_events=NullDashboardEventSink(),
             state=toolkit.state,
             memory=None,
         )
-        self._session = CodeSession(
+        self._runner = CellRunner(
             tools=[item.name for item in self.robot_tools()],
             dispatch=self._dispatch,
             workspace=self._output_dir,
-            on_interrupt=self._stop_robot,
+            on_timeout=self._on_cell_timeout,
         )
 
     def _register_common_tools(self) -> None:
@@ -181,14 +189,10 @@ class CodePolicyTools(Toolkit):
             return self._finish_result
 
     @property
-    def namespace_epoch(self) -> int:
-        """Return the persistent Python worker's monotonic namespace epoch."""
-        return int(self._session.namespace_epoch)
-
-    @property
-    def namespace_vars(self) -> tuple[str, ...]:
-        """Return sorted user-defined variable names in the active session."""
-        return tuple(sorted(str(name) for name in self._session.namespace_vars))
+    def memo(self) -> dict[str, Any]:
+        """Return a deep copy of the committed cross-cell memo state."""
+        with self._turn_lock:
+            return deepcopy(self._memo)
 
     @property
     def execution_limits(self) -> dict[str, Any]:
@@ -202,19 +206,21 @@ class CodePolicyTools(Toolkit):
     def execution_uncertain(self) -> bool:
         """Return whether a non-readonly robot call failed or was interrupted."""
         with self._turn_lock:
-            return self._execution_uncertain or (self._cancel_error is not None)
+            uncertain = self._execution_uncertain
+        with self._scheduler.condition:
+            cancel_error = self._cancel_error
+        return uncertain or (cancel_error is not None)
 
     @property
-    def worker_unreaped(self) -> bool:
-        """Return whether a cancelled cell worker failed to exit cleanly."""
-        session_unreaped = self._session.worker_unreaped
+    def drain_incomplete(self) -> bool:
+        """Return whether a cancelled cell drain failed to complete in time."""
         with self._turn_lock:
-            return self._worker_unreaped or session_unreaped
+            return self._drain_incomplete
 
-    def mark_worker_unreaped(self) -> None:
-        """Record that an active cell worker did not exit cleanly so close() skips blocking."""
+    def mark_drain_incomplete(self) -> None:
+        """Record that an active cell drain did not complete cleanly."""
         with self._turn_lock:
-            self._worker_unreaped = True
+            self._drain_incomplete = True
 
     def operator_tool_names(self) -> tuple[str, ...]:
         """Return sorted names of operator tools registered on the wrapped toolkit."""
@@ -260,13 +266,12 @@ class CodePolicyTools(Toolkit):
 
     @tool(uncertain_on_error=False)
     def python(self, code: str) -> ToolResult:
-        """Execute Python with the robot API `robo` in a persistent session.
+        """Execute Python with the robot API `robo` in a stateless cell.
 
         Args:
             code: Python source. Prefer bounded loops with explicit feedback checks.
         """
-        cell_before = self._session.cell
-        epoch_before = self.namespace_epoch
+        cell_before = self._runner.cell
         try:
             self._calls = 0
             with self._scheduler.condition:
@@ -275,21 +280,53 @@ class CodePolicyTools(Toolkit):
             self._last_result = None
             with self._turn_lock:
                 self._finish_result = None
-                self._active_cell_epoch_before = epoch_before
-            started = time.perf_counter()
-            result = self._session.execute(code, timeout_s=self._timeout_s)
+            handle = CellCancelHandle()
             with self._scheduler.condition:
-                stop_source = self._stop
+                if self._scheduler.paused or self._scheduler.closed:
+                    handle.cancel("Python execution cancelled")
+                self._active_handle = handle
+            memo_in = self.memo
+            started = time.perf_counter()
+            try:
+                result = self._runner.execute(
+                    code,
+                    memo=memo_in,
+                    timeout_s=self._timeout_s,
+                    cancel_handle=handle,
+                )
+            finally:
+                with self._scheduler.condition:
+                    self._active_handle = None
+                    internal_timeout_robot = self._internal_timeout_cancelled_robot
+                    self._internal_timeout_cancelled_robot = False
+                    can_auto_resume = (
+                        internal_timeout_robot
+                        and not self._scheduler.paused
+                        and not self._scheduler.closed
+                        and self._cancel_error is None
+                    )
+                if can_auto_resume:
+                    resumed = self._toolkit.resume_calls(
+                        timeout_s=_CLOSE_WAIT_TIMEOUT_S
+                    )
+                    if resumed is not False:
+                        with self._scheduler.condition:
+                            self._toolkit_drained = True
             elapsed_s = float(result.get("elapsed_s", time.perf_counter() - started))
             with self._turn_lock:
                 verdict = None if result["interrupted"] else self._finish_result
                 self._finish_result = verdict
+                if verdict is not None or (
+                    not result["interrupted"] and result["exception"] is None
+                ):
+                    if isinstance(result.get("memo"), dict):
+                        self._memo = deepcopy(result["memo"])
             result.update(
+                memo=self.memo,
                 primitive_call_count=self._calls,
                 elapsed_s=elapsed_s,
                 last_tool_result=self._last_result,
                 finished=verdict is not None,
-                stop_source=stop_source,
             )
             result_path = self._output_dir / f"cell_{result['cell']:06d}.json"
             result_path.write_text(
@@ -307,18 +344,10 @@ class CodePolicyTools(Toolkit):
             raise
 
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
-        """Use Toolkit dispatch, resuming after a worker namespace reset."""
+        """Use Toolkit dispatch for python and registered operator tools."""
         if name in OPERATOR_TOOLS and name in self._tools:
             return self._execute_operator_tool(name, input_dict)
-        result = super().execute_tool(name, input_dict)
-        if (
-            name == "python"
-            and result.data.get("namespace_reset")
-            and not self.worker_unreaped
-        ):
-            # Resume only after Toolkit has released the active cell.
-            self._resume(external=False)
-        return result
+        return super().execute_tool(name, input_dict)
 
     def _run_operator_tool(
         self,
@@ -372,13 +401,21 @@ class CodePolicyTools(Toolkit):
         self._calls += 1
         started = time.perf_counter()
         entry: dict[str, Any] = {
-            "cell": self._session.cell,
+            "cell": self._runner.cell,
             "call": self._calls,
             "tool": name,
             "arguments": arguments,
         }
         try:
-            result = self._execute_robot_call(name, arguments)
+            with self._scheduler.condition:
+                if self._scheduler.paused or self._scheduler.closed:
+                    raise RuntimeError("Code-policy execution was cancelled")
+                self._in_flight_robot_call = True
+            try:
+                result = self._execute_robot_call(name, arguments)
+            finally:
+                with self._scheduler.condition:
+                    self._in_flight_robot_call = False
             self._last_result = result.to_dict()
             if verdict := finish_payload(name, result.data, is_error=result.is_error):
                 with self._turn_lock:
@@ -395,10 +432,12 @@ class CodePolicyTools(Toolkit):
                 self._images = images
             if result.data.get("interrupted"):
                 with self._scheduler.condition:
-                    # A robot-side stop is external unless this toolkit paused.
-                    if not self._scheduler.paused:
-                        self._stop = "external"
-                self._session.cancel(drain_timeout_s=_CLOSE_WAIT_TIMEOUT_S)
+                    handle = self._active_handle
+                    is_internal = self._internal_timeout_cancelled_robot
+                if handle is not None:
+                    handle.cancel("Python execution cancelled")
+                if not is_internal:
+                    self._scheduler.cancel()
             with self._turn_lock:
                 finished = self._finish_result is not None
             return None if finished else self._last_result
@@ -457,58 +496,61 @@ class CodePolicyTools(Toolkit):
     def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         return self._execute_robot_call_raw(name, arguments)
 
-    def _stop_robot(self, timeout_s: float | None = None) -> bool:
-        """Pause admission and drain the robot once per worker interruption."""
+    def _on_cell_timeout(self) -> None:
+        """Cancel the underlying robot toolkit only when a robot call is in flight."""
         with self._scheduler.condition:
-            self._stop = self._stop or "internal"
+            if not self._in_flight_robot_call:
+                return
+            self._internal_timeout_cancelled_robot = True
             self._toolkit_drained = False
-            self._cancel_epoch += 1
-        self._scheduler.cancel()
         try:
-            raw_toolkit_drained = self._toolkit.cancel_active_and_wait(
-                timeout_s=timeout_s
-            )
-            drained = True if raw_toolkit_drained is None else bool(raw_toolkit_drained)
-            with self._scheduler.condition:
-                self._toolkit_drained = drained
-            return drained
+            raw = self._toolkit.cancel_active_and_wait(timeout_s=_CLOSE_WAIT_TIMEOUT_S)
         except Exception as exc:
             with self._scheduler.condition:
-                self._toolkit_drained = False
                 self._cancel_error = exc
-            return False
+                self._toolkit_drained = False
+        else:
+            drained = True if raw is None else bool(raw)
+            with self._scheduler.condition:
+                self._toolkit_drained = drained
 
     def cancel_active_and_wait(self, timeout_s: float | None = None) -> bool:
         """Stop Python and drain its callbacks and underlying physical operations."""
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
         with self._scheduler.condition:
-            self._stop = "external"
             self._cancel_epoch += 1
-        session_drained = self._session.cancel(drain_timeout_s=timeout_s)
+            handle = self._active_handle
+        if handle is not None:
+            handle.cancel("Python execution cancelled")
         calls = self._scheduler.cancel()
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        try:
+            raw_toolkit_drained = self._toolkit.cancel_active_and_wait(
+                timeout_s=remaining
+            )
+            toolkit_drained = (
+                True if raw_toolkit_drained is None else bool(raw_toolkit_drained)
+            )
+            with self._scheduler.condition:
+                self._toolkit_drained = toolkit_drained
+        except Exception as exc:
+            with self._scheduler.condition:
+                self._toolkit_drained = False
+                self._cancel_error = exc
         remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
         drained = self._scheduler.wait(calls, timeout_s=remaining)
         with self._scheduler.condition:
             cancel_error = self._cancel_error
             toolkit_drained = self._toolkit_drained
-        if cancel_error is None and not toolkit_drained:
-            rem_tk = None if deadline is None else max(0.0, deadline - time.monotonic())
-            self._stop_robot(timeout_s=rem_tk)
-            with self._scheduler.condition:
-                cancel_error = self._cancel_error
-                toolkit_drained = self._toolkit_drained
         if cancel_error is not None:
             raise RuntimeError("Code-policy robot cancellation failed") from (
                 cancel_error
             )
-        return session_drained and drained and toolkit_drained
+        return drained and toolkit_drained
 
     def resume_calls(self, timeout_s: float | None = None) -> bool:
-        """Resume a drained session; an interrupted worker gets a fresh namespace."""
-        return self._resume(external=True, timeout_s=timeout_s)
-
-    def _resume(self, *, external: bool, timeout_s: float | None = None) -> bool:
-        if self.worker_unreaped:
+        """Resume a drained session."""
+        if self.drain_incomplete:
             return False
         if timeout_s is not None:
             deadline: float | None = time.monotonic() + timeout_s
@@ -517,35 +559,24 @@ class CodePolicyTools(Toolkit):
         else:
             deadline = None
             self.wait_for_calls()
-        if self.worker_unreaped:
+        if self.drain_incomplete:
             return False
         with self._scheduler.condition:
             if self._scheduler.closed:
                 return False
             if self._cancel_error is not None:
                 raise RuntimeError("Robot cancellation failed") from self._cancel_error
-            if self._stop is None:
-                return True
-            if self._stop == "external" and not external:
-                return False
+            was_paused = self._scheduler.paused
             epoch = self._cancel_epoch
-        if self.worker_unreaped:
-            return False
-        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-        if not self._session.resume(timeout_s=remaining):
-            return False
-        try:
-            if deadline is not None:
-                remaining = max(0.0, deadline - time.monotonic())
-                resumed = self._toolkit.resume_calls(timeout_s=remaining)
-            else:
-                resumed = self._toolkit.resume_calls()
-        except BaseException:
-            self._session.cancel(drain_timeout_s=0.0)
-            raise
+        if deadline is not None:
+            remaining = max(0.0, deadline - time.monotonic())
+            resumed = self._toolkit.resume_calls(timeout_s=remaining)
+        else:
+            resumed = self._toolkit.resume_calls()
         if resumed is False:
-            self._session.cancel(drain_timeout_s=0.0)
             return False
+        if not was_paused:
+            return True
         repause = False
         cancel_error: Exception | None = None
         with self._scheduler.condition:
@@ -558,12 +589,10 @@ class CodePolicyTools(Toolkit):
                 repause = True
             else:
                 self._toolkit_drained = True
-                self._stop = None
                 return True
         if repause:
             self._toolkit.cancel_active_and_wait(timeout_s=0.0)
             if cancel_error is not None:
-                self._session.cancel(drain_timeout_s=0.0)
                 raise RuntimeError("Robot cancellation failed") from cancel_error
         return False
 
@@ -571,16 +600,19 @@ class CodePolicyTools(Toolkit):
         """Release code resources, leaving robot finalization to the run owner."""
         with self._scheduler.condition:
             self._cancel_epoch += 1
-        unreaped = self.worker_unreaped
+            handle = self._active_handle
+        if handle is not None:
+            handle.cancel("Python execution cancelled")
+        unreaped = self.drain_incomplete
         self._scheduler.cancel(close=True)
         deadline = time.monotonic() + timeout_s
         try:
             if unreaped:
                 logger.warning(
-                    "Cell worker did not exit cleanly; performing bounded session close "
-                    "without waiting for active calls"
+                    "Cell drain did not complete cleanly; skipping waiting for active "
+                    "calls during close"
                 )
-                with self._turn_lock:
+                with self._scheduler.condition:
                     cancel_error = self._cancel_error
                 if cancel_error is not None:
                     raise RuntimeError(
@@ -589,20 +621,11 @@ class CodePolicyTools(Toolkit):
             else:
                 self.cancel_active_and_wait(timeout_s=timeout_s)
         finally:
-            bounded_unreaped = min(0.5, max(0.0, timeout_s))
-            session_timeout = (
-                bounded_unreaped if unreaped else max(0.0, deadline - time.monotonic())
-            )
-            try:
-                self._session.close(timeout_s=session_timeout)
-            except Exception:
-                logger.warning(
-                    "CodeSession.close() raised during CodePolicyTools.close()",
-                    exc_info=True,
-                )
             # The original toolkit remains available to operator verdict/recipe hooks.
             resume_timeout = (
-                bounded_unreaped if unreaped else max(0.0, deadline - time.monotonic())
+                min(0.5, max(0.0, timeout_s))
+                if unreaped
+                else max(0.0, deadline - time.monotonic())
             )
             try:
                 self._toolkit.resume_calls(timeout_s=resume_timeout)

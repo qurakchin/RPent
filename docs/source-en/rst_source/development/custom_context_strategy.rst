@@ -72,18 +72,20 @@ and ``codex`` via automatic structured item injection).
                return Decision.END_TURN
            return Decision.CONTINUE
 
-.. dropdown:: Example 2: Namespace Variable Inventory Strategy
+.. dropdown:: Example 2: Persisted Memo Summary Strategy
 
-   In long-horizon runs, models often waste a cell running ``dir()`` or
-   ``globals()`` to check which Python variables survived. This strategy injects
-   ``ctx.namespace_epoch`` and ``ctx.namespace_vars`` directly into every turn's
-   request and marks the static task prompt with ``cache_boundary=True``. Using
-   only ``"user"`` text items keeps ``required_capability = Capability.PROMPT_ONLY``,
-   so it runs on both ``api`` and ``codex``.
+   Because each cell runs in a fresh Python process, models store small
+   cross-turn state in ``memo``. This strategy injects ``ctx.memo`` directly
+   into every turn's request and marks the static task prompt with
+   ``cache_boundary=True``. Using only ``"user"`` text items keeps
+   ``required_capability = Capability.PROMPT_ONLY``, so it runs on both
+   ``api`` and ``codex``.
 
    .. code-block:: python
 
       from __future__ import annotations
+
+      import json
 
       from rpent.planner.context import (
           BaseContextStrategy,
@@ -95,24 +97,18 @@ and ``codex`` via automatic structured item injection).
       )
 
 
-      class NamespaceInventoryStrategy(BaseContextStrategy):
-          name = "namespace_inventory"
+      class MemoSummaryStrategy(BaseContextStrategy):
+          name = "memo_summary"
           required_capability = Capability.PROMPT_ONLY
 
           def __init__(self, max_recent_cells: int = 5) -> None:
               self.max_recent_cells = max_recent_cells
 
           def build_request(self, ctx: TurnContext) -> Request:
-              if ctx.namespace_vars is None:
-                  vars_summary = "(unavailable)"
-              elif not ctx.namespace_vars:
-                  vars_summary = "(empty)"
-              else:
-                  vars_summary = ", ".join(ctx.namespace_vars)
-
-              inventory = (
-                  f"Sandbox namespace_epoch={ctx.namespace_epoch}; "
-                  f"live namespace_vars=[{vars_summary}]"
+              memo_summary = (
+                  json.dumps(dict(ctx.memo), ensure_ascii=False, sort_keys=True)
+                  if ctx.memo
+                  else "{}"
               )
               recent = (
                   ctx.events.cells[-self.max_recent_cells :]
@@ -120,12 +116,12 @@ and ``codex`` via automatic structured item injection).
                   else ()
               )
               history_lines = [
-                  f"cell {c.cell_id} (epoch={c.epoch}, error={c.error}): {c.code.strip()}"
+                  f"cell {c.cell_id} (stop={c.stop_reason}, error={c.error}): {c.code.strip()}"
                   for c in recent
               ]
               obs = getattr(ctx.observation, "text", None) or str(ctx.observation)
               sections = [
-                  inventory,
+                  f"Persisted memo: {memo_summary}",
                   "Recent cells:\n" + ("\n".join(history_lines) if history_lines else "(none)"),
                   f"Current observation:\n{obs}",
               ]
@@ -188,8 +184,7 @@ against ``validate_request`` and ``validate_capability``:
            system_prompt="You are a robot planner.",
            events=HistoryStore(),
            observation=ObservationSnapshot(state={"step": 0}),
-           namespace_epoch=0,
-           namespace_vars=(),
+           memo={},
            limits=ExecutionLimits(max_turns=10, code_timeout_s=60.0, code_max_calls=16),
            budget=TokenBudget(window=32000),
            extra_instruction=None,
@@ -270,10 +265,9 @@ via ``Request.system`` instead) and a tuple of immutable ``Part`` objects:
   available).
 - ``observation`` — current ``ObservationSnapshot`` (``state``, ``text``,
   ``images``, ``step_index``).
-- ``namespace_epoch: int`` — monotonic counter incremented whenever the Python
-  sandbox namespace resets.
-- ``namespace_vars: tuple[str, ...] | None`` — sorted user-defined variable
-  names alive in the Python worker, or ``None`` if unavailable.
+- ``memo: Mapping[str, Any]`` — read-only snapshot of the current persisted
+  JSON-serializable ``memo`` dictionary carried across cells (up to 64 KiB
+  serialized; empty ``{}`` when no keys have been committed).
 - ``budget: TokenBudget`` — ``window`` is the per-turn input token limit and
   the source of ``max_input_tokens`` in ``validate_request``.
 - ``limits: ExecutionLimits`` — ``max_turns``, ``code_timeout_s``,
@@ -303,12 +297,6 @@ via ``Request.system`` instead) and a tuple of immutable ``Part`` objects:
       * - ``code``
         - ``str``
         - Python source code submitted in the cell.
-      * - ``epoch``
-        - ``int`` (``0``)
-        - Sandbox namespace epoch when the cell ran.
-      * - ``namespace_reset``
-        - ``bool`` (``False``)
-        - Whether the Python namespace was reset before or during this cell.
       * - ``calls``
         - ``tuple[dict[str, Any], ...]`` (``()``)
         - Structured robot tool calls and return values recorded inside the cell.
@@ -351,7 +339,7 @@ via ``Request.system`` instead) and a tuple of immutable ``Part`` objects:
               snap_dir = ctx.output_dir / "strategy_debug"
               snap_dir.mkdir(parents=True, exist_ok=True)
               (snap_dir / f"turn_{ctx.turn:04d}.txt").write_text(
-                  f"epoch={ctx.namespace_epoch}\n", encoding="utf-8"
+                  f"memo_keys={sorted(ctx.memo)}\n", encoding="utf-8"
               )
           return request
 
@@ -401,8 +389,12 @@ enforce structural and budget invariants before any backend call:
 4. **Trailing user or tool item** — the final item in ``Request.items`` must
    have ``role="user"`` or ``role="tool"``.
 5. **Token budget** — ``estimate_request_tokens(request)`` must not exceed
-   ``max_input_tokens``; otherwise ``InputTokenBudgetExceeded`` is raised and
-   the run halts with ``token_window_exceeded``.
+   ``max_input_tokens``; otherwise ``validate_request`` raises
+   ``InputTokenBudgetExceeded``. The driver then calls
+   ``next_overflow_window(...)`` to retry with a smaller target window if the
+   strategy implements it, and halts with ``token_window_exceeded`` only when
+   ``next_overflow_window`` is omitted, returns ``None``, or retries still
+   exceed the budget.
 
 Troubleshooting
 ---------------

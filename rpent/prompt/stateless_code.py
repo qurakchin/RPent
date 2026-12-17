@@ -71,25 +71,30 @@ Input format (`{FULL_FEEDBACK_LAYOUT}`) and feedback policy (`{FEEDBACK_POLICY}`
 - `TASK`: the task instruction.
 - Prior cells and their complete structured `robo.*` ACT receipts (`act` and
   stripped `result` payloads), in execution order, along with `cell_id`,
-  `act_range`, `elapsed_s`, `stop_reason`, `namespace_reset`, and `error`.
-- `CURRENT_CONTEXT`: the latest environment observation, current
-  `namespace_epoch`, execution `limits`, remaining `budget` (including
+  `act_range`, `elapsed_s`, `stop_reason`, and `error`.
+- `CURRENT_CONTEXT`: the latest environment observation, current `memo`
+  state, execution `limits`, remaining `budget` (including
   `task_cells_remaining`), and attached current camera images when images are
   enabled.
 
 Under `{FEEDBACK_POLICY}`, raw process logs (`stdout` / `stderr`) are NOT
-included in the history. Do NOT rely on `print(...)` to carry state or values
-across turns. Persist intermediate Python state in variables inside the
-persistent Python namespace (while `namespace_epoch` is unchanged), and rely on
-structured `robo.*` calls and their returned receipts for execution feedback.
+included in the history. Do NOT rely on `print(...)` or local variables to
+carry state or values across turns. Store intermediate structured values in
+`memo` (up to 64 KiB serialized, JSON-serializable), and rely on structured
+`robo.*` calls and their returned receipts for execution feedback.
 """.strip()
 
 NAMESPACE_AND_ROBOT_API = """
-Variables, helper functions, and imports persist across turns as long as
-`namespace_epoch` stays the same. Uncaught Python exceptions preserve namespace
-variables. If a cell times out, the Python worker crashes, or it is cancelled,
-`namespace_reset` is set to `true` and `namespace_epoch` increments; always
-inspect the latest observation before recovering.
+Each cell runs in a fresh, isolated one-shot Python process with `robo` and
+`memo` preloaded. Imports, helper functions, and local variables do not persist
+across cells—import needed modules inside each cell.
+
+`memo` is a JSON-serializable `dict[str, Any]` (up to 64 KiB serialized) used to
+carry small structured values across turns. Updates to `memo` are committed
+atomically only when a cell finishes cleanly (or calls `robo.finish(...)`);
+uncaught exceptions, timeouts, crashes, or cancellation roll back any `memo`
+changes from that cell, while physical actions already performed are not rolled
+back. Always inspect the latest observation before recovering.
 
 Call registered robot methods on `robo` using keyword arguments, following the
 exact signatures in the API reference (using `getattr(robo, name)` for method
@@ -213,7 +218,7 @@ def system_prompt(
         "Stateless turn model": (
             TURN_MODEL_WITH_OPERATOR_TOOLS if has_operator_tools else TURN_MODEL
         ),
-        "Persistent namespace and robot API": NAMESPACE_AND_ROBOT_API,
+        "Cell execution, memo state, and robot API": NAMESPACE_AND_ROBOT_API,
         "Completion and verification": (
             COMPLETION_AND_SCORING_WITH_OPERATOR_TOOLS
             if has_operator_tools

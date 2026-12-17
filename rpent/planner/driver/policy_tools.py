@@ -227,8 +227,6 @@ class StatelessCodePolicyTools(CodePolicyTools):
                 cell_id=int(result["cell"]),
                 turn=turn,
                 code=code,
-                epoch=int(result.get("namespace_epoch", self.namespace_epoch)),
-                namespace_reset=bool(result.get("namespace_reset", False)),
                 calls=calls,
                 elapsed_s=float(result.get("elapsed_s", 0.0)),
                 stop_reason=_derive_stop_reason(
@@ -241,11 +239,9 @@ class StatelessCodePolicyTools(CodePolicyTools):
     def _on_python_cell_exception(
         self, code: str, cell_before: int, exc: Exception
     ) -> None:
-        current_cell = self._session.cell
-        epoch = self.namespace_epoch
+        current_cell = self._runner.cell
         calls = tuple(deepcopy(call) for call in self._snapshot_cell_calls())
         with self._turn_lock:
-            namespace_reset = epoch > self._active_cell_epoch_before
             if current_cell > cell_before or calls:
                 self._execution_uncertain = True
             if self._cell_recorded:
@@ -257,8 +253,6 @@ class StatelessCodePolicyTools(CodePolicyTools):
                 cell_id=cell_id,
                 turn=turn,
                 code=code,
-                epoch=epoch,
-                namespace_reset=namespace_reset,
                 calls=calls,
                 elapsed_s=0.0,
                 stop_reason="error",
@@ -372,7 +366,7 @@ async def _execute_python_cell_safely(
     """Execute one ``python`` cell in a worker thread with bounded cancel drain.
 
     On cancellation (including a second ``CancelledError`` during cleanup),
-    drains active robot calls via ``cancel_and_wait``, marks the worker unreaped
+    drains active robot calls via ``cancel_and_wait``, marks drain incomplete
     if drain does not complete, and finishes ``tool_capture`` before re-raising.
     """
 
@@ -418,7 +412,7 @@ async def _execute_python_cell_safely(
                     drained = False
         finally:
             if not drained:
-                policy_tools.mark_worker_unreaped()
+                policy_tools.mark_drain_incomplete()
             if tool_capture is not None and not tool_capture.finished:
                 tool_capture.finish(
                     "cancelled", "Cancelled during Python cell execution."

@@ -1,9 +1,11 @@
 # Copyright 2026 The RPent Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Persistent Python execution and cancellation across a real child process."""
+"""One-shot Python cell execution and cancellation across a real child process."""
 
+import io
 import json
+import os
 import socket
 import sys
 import sysconfig
@@ -18,8 +20,13 @@ import pytest
 
 from rpent.cli.policy import planner_policy
 from rpent.code_policy import runtime, sandbox
-from rpent.code_policy.runtime import CodeSession
+from rpent.code_policy.runtime import (
+    _CLOSE_WAIT_TIMEOUT_S,
+    CellCancelHandle,
+    CellRunner,
+)
 from rpent.code_policy.toolkit import CodePolicyTools
+from rpent.code_policy.worker import _Channel, _Output, encode_message, read_message
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.prompt.code_policy import code_policy_api_reference
@@ -124,7 +131,10 @@ def test_default_code_prompt_and_dispatch_without_model(tmp_path, monkeypatch):
         variables,
     ):
         prompt = bundle.render("system", variables=variables)
-        assert "persistent Python session" in prompt
+        assert "python(code)" in prompt
+        assert "isolated Python process" in prompt
+        assert "memo" in prompt
+        assert "persistent Python session" not in prompt
         assert "robo.native_status" in prompt
         assert "Use direct tools." not in prompt and "robo.use_model" not in prompt
         external_call = "getattr(robo, '3d-dock__read-status')"
@@ -140,16 +150,50 @@ def test_default_code_prompt_and_dispatch_without_model(tmp_path, monkeypatch):
         assert robot.execute_tool("use_model", {}).is_error
 
 
-def test_variables_survive_python_exceptions(policy):
+def test_one_shot_isolation_does_not_persist_locals_imports_functions_or_threads(
+    policy,
+):
     provider, robot = policy
-    failed = _run(provider, "x = 41\nraise ValueError('retry')")
+    failed = _run(
+        provider,
+        "import math, threading, time\n"
+        "x = 41\n"
+        "def helper():\n"
+        "    return x\n"
+        "threading.Thread(target=lambda: time.sleep(5), daemon=True).start()\n"
+        "raise ValueError('retry')",
+    )
     assert failed["exception"]["type"] == "ValueError"
-    assert not failed["namespace_reset"]
-    silent = _run(provider, "x + 1")
+
+    clean = _run(
+        provider,
+        "import math, threading, time\n"
+        "y = 99\n"
+        "def clean_helper():\n"
+        "    return math.sqrt(9)\n"
+        "threading.Thread(target=lambda: time.sleep(5), daemon=True).start()\n",
+    )
+    assert clean["exception"] is None
+
+    silent = _run(provider, "41 + 1")
     assert silent["exception"] is None
     assert silent["stdout"] == ""
     assert "value" not in silent
-    assert _run(provider, "print(x + 1)")["stdout"] == "42\n"
+
+    probe = _run(
+        provider,
+        "import threading\n"
+        "print(\n"
+        "    'x' in globals(),\n"
+        "    'y' in globals(),\n"
+        "    'helper' in globals(),\n"
+        "    'clean_helper' in globals(),\n"
+        "    'math' in globals(),\n"
+        "    threading.active_count(),\n"
+        ")",
+    )
+    assert probe["exception"] is None
+    assert probe["stdout"] == "False False False False False 1\n"
     assert robot.cancel_count == 0
 
 
@@ -268,9 +312,9 @@ def test_worker_failure_or_timeout_allows_a_fresh_cell(policy, code):
     provider, robot = policy
     provider._timeout_s = 0.5
     result = _run(provider, "x = 41\n" + code)
-    assert result["interrupted"] and result["namespace_reset"]
+    assert result["interrupted"]
     assert result["timed_out"] is code.startswith("while")
-    assert robot.cancel_count == 1
+    assert robot.cancel_count == 0
     assert _run(provider, "print('x' in globals())")["stdout"] == "False\n"
     assert _run(provider, "print(6 * 7)")["stdout"] == "42\n"
 
@@ -295,7 +339,7 @@ def test_cancellation_drains_robot_and_external_stop_requires_resume(policy, ext
         result = running.result(timeout=3)
         if stop is not None:
             stop.result(timeout=3)
-    assert result["namespace_reset"]
+    assert result["interrupted"]
     assert result["timed_out"] is not external
     if external:
         provider.cancel_active_and_wait()
@@ -328,11 +372,8 @@ def test_worker_starts_with_symlinked_library_paths(tmp_path, monkeypatch):
             get_config_var=sysconfig.get_config_var,
         ),
     )
-    session = CodeSession(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
-    try:
-        result = session.execute("print(42)", timeout_s=5)
-    finally:
-        session.close()
+    runner = CellRunner(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
+    result = runner.execute("print(42)", timeout_s=5)
 
     assert result["exception"] is None
     assert result["stdout"] == "42\n"
@@ -349,54 +390,83 @@ def test_startup_failure_reports_current_worker_stderr(tmp_path, monkeypatch):
             {},
         ),
     )
-    session = CodeSession(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
-    try:
-        result = session.execute("print(42)", timeout_s=3)
-    finally:
-        session.close()
+    runner = CellRunner(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
+    result = runner.execute("print(42)", timeout_s=3)
 
     message = result["exception"]["message"]
     assert "worker.stderr.log" in message
     assert "Current worker diagnostic" in message
     assert "Previous worker diagnostic" not in message
-    assert result["namespace_reset"] is True
+    assert result["interrupted"] is True
+    assert result["timed_out"] is False
 
 
-def test_cancel_at_cell_completion_keeps_session_stopped(tmp_path, monkeypatch):
-    session = CodeSession(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
-    reached = threading.Event()
-    release = threading.Event()
-    calls = 0
+def test_cell_runner_prepares_worker_command_once(tmp_path, monkeypatch):
+    prepare_calls = 0
 
-    def pause_at_elapsed_time():
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            reached.set()
-            assert release.wait(3)
-        return time.monotonic()
-
-    monkeypatch.setattr(
-        runtime, "time", SimpleNamespace(monotonic=pause_at_elapsed_time)
-    )
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            running = pool.submit(session.execute, "x = 41", timeout_s=5)
-            try:
-                assert reached.wait(3)
-                session.cancel()
-            finally:
-                release.set()
-            running.result(timeout=3)
-        with pytest.raises(RuntimeError, match="resume it first"):
-            session.execute("print(1)", timeout_s=3)
-        session.resume()
-        assert (
-            session.execute("print('x' in globals())", timeout_s=3)["stdout"]
-            == "False\n"
+    def _local_worker_command(scratch: Path) -> tuple[list[str], dict[str, str]]:
+        nonlocal prepare_calls
+        prepare_calls += 1
+        env = dict(os.environ)
+        env["TMPDIR"] = str(scratch)
+        repo_root = Path(runtime.__file__).parents[2].resolve()
+        env["PYTHONPATH"] = str(repo_root)
+        launcher = (
+            "import sys; "
+            "from rpent.code_policy import worker; "
+            "worker._restrict_worker = lambda pid: None; "
+            "sys.argv = ['worker.py', sys.argv[1], sys.argv[2]]; "
+            "worker.main()"
         )
-    finally:
-        session.close()
+        return [
+            sys.executable,
+            "-c",
+            launcher,
+            str(os.getpid()),
+            str(repo_root),
+        ], env
+
+    monkeypatch.setattr(runtime, "worker_command", _local_worker_command)
+    runner = CellRunner(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
+
+    first = runner.execute("print(1)", timeout_s=5)
+    second = runner.execute("print(2)", timeout_s=5)
+
+    assert prepare_calls == 1
+    assert first["exception"] is None and first["stdout"] == "1\n"
+    assert first["cell"] == 1
+    assert second["exception"] is None and second["stdout"] == "2\n"
+    assert second["cell"] == 2
+    assert runner.cell == 2
+
+
+def test_cell_cancel_handle_lifecycle():
+    class _FakeProc:
+        def __init__(self, alive: bool = True) -> None:
+            self.alive = alive
+            self.kill_count = 0
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def kill(self) -> None:
+            self.kill_count += 1
+            self.alive = False
+
+    handle = CellCancelHandle()
+    assert not handle.cancelled
+    assert handle.reason is None
+    assert not handle.timed_out
+
+    assert handle.cancel("timed out", timed_out=True) is True
+    assert handle.cancel("second cancel", timed_out=False) is False
+    assert handle.cancelled is True
+    assert handle.reason == "timed out"
+    assert handle.timed_out is True
+
+    proc = _FakeProc(alive=True)
+    handle.attach(proc)
+    assert proc.kill_count == 1
 
 
 def test_timeout_discards_already_queued_cells(policy):
@@ -556,7 +626,7 @@ def test_concurrent_cancels_wait_on_same_drain_and_report_error(
                 time.sleep(0.05)
                 assert not cancel1.done()
                 assert not cancel2.done()
-                assert robot.cancel_count == 1
+                assert robot.cancel_count == 2
             finally:
                 robot.release.set()
             op.result(timeout=3)
@@ -576,7 +646,7 @@ def test_concurrent_cancels_wait_on_same_drain_and_report_error(
             else:
                 cancel1.result(timeout=3)
                 cancel2.result(timeout=3)
-            assert robot.cancel_count == 1
+            assert robot.cancel_count == 2
     finally:
         try:
             if fail_drain:
@@ -590,42 +660,6 @@ def test_concurrent_cancels_wait_on_same_drain_and_report_error(
             if fail_drain:
                 robot.cancel_active_and_wait = orig_cancel
             robot.close()
-
-
-def test_code_session_concurrent_cancels_wait_and_propagate_drain_error(tmp_path):
-    entered = threading.Event()
-    release = threading.Event()
-    calls = 0
-
-    def on_interrupt() -> None:
-        nonlocal calls
-        calls += 1
-        entered.set()
-        assert release.wait(3)
-        raise RuntimeError("drain boom")
-
-    session = CodeSession(
-        tools=[], dispatch=lambda *_: {}, workspace=tmp_path, on_interrupt=on_interrupt
-    )
-    try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            c1 = pool.submit(session.cancel)
-            assert entered.wait(3)
-            c2 = pool.submit(session.cancel)
-            time.sleep(0.05)
-            assert not c1.done()
-            assert not c2.done()
-            release.set()
-            with pytest.raises(RuntimeError, match="drain boom"):
-                c1.result(timeout=3)
-            with pytest.raises(RuntimeError, match="drain boom"):
-                c2.result(timeout=3)
-        assert calls == 1
-    finally:
-        release.set()
-        with pytest.raises(RuntimeError, match="drain boom"):
-            session.close()
-        assert session._state.value == "closed"
 
 
 def test_timeout_during_finish_keeps_cell_record_and_planner_result_consistent(
@@ -660,7 +694,6 @@ def test_timeout_during_finish_keeps_cell_record_and_planner_result_consistent(
         assert "_finish" not in result.data
         assert result.data["interrupted"] is True
         assert result.data["timed_out"] is True
-        assert result.data["namespace_reset"] is True
         assert result.data["finished"] is False
         assert result.data["exception"]["type"] == "TimeoutError"
 
@@ -693,7 +726,9 @@ def test_resume_during_active_drain_keeps_inner_toolkit_paused(tmp_path, monkeyp
                 assert robot.entered.wait(3)
                 cancel = pool.submit(provider.cancel_active_and_wait)
                 assert robot.stopping.wait(3)
-                with pytest.raises(RuntimeError, match="Cannot resume"):
+                with pytest.raises(
+                    RuntimeError, match="Wait for tool cleanup before resuming"
+                ):
                     provider.resume_calls()
                 assert (
                     robot.execute_tool("move", {"distance": 1}).data["code"]
@@ -713,11 +748,10 @@ def test_resume_during_active_drain_keeps_inner_toolkit_paused(tmp_path, monkeyp
 def test_close_unreaped_and_close_error_still_restore_underlying_toolkit(
     tmp_path, monkeypatch
 ):
-    from rpent.code_policy.runtime import _CLOSE_WAIT_TIMEOUT_S
-
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot_unreaped = _BlockingToolkit(tmp_path / "robot_unreaped")
-    unreaped_resume_timeouts = []
+    unreaped_resume_timeouts: list[float | None] = []
+    cancel_wait_called = False
     orig_unreaped_resume = robot_unreaped.resume_calls
 
     def _track_unreaped_resume(timeout_s=None):
@@ -727,8 +761,20 @@ def test_close_unreaped_and_close_error_still_restore_underlying_toolkit(
     robot_unreaped.resume_calls = _track_unreaped_resume
     provider_unreaped = CodePolicyTools(robot_unreaped, output_dir=tmp_path / "u")
     try:
-        provider_unreaped.mark_worker_unreaped()
+        assert provider_unreaped.cancel_active_and_wait(timeout_s=1.0) is True
+        provider_unreaped.mark_drain_incomplete()
+        assert provider_unreaped.drain_incomplete is True
+        assert provider_unreaped.resume_calls(timeout_s=0.1) is False
+        assert unreaped_resume_timeouts == []
+
+        def _fail_cancel(*_args, **_kwargs):
+            nonlocal cancel_wait_called
+            cancel_wait_called = True
+            return True
+
+        monkeypatch.setattr(provider_unreaped, "cancel_active_and_wait", _fail_cancel)
         provider_unreaped.close()
+        assert cancel_wait_called is False
         assert len(unreaped_resume_timeouts) == 1
         assert unreaped_resume_timeouts[0] == pytest.approx(0.5)
         assert not robot_unreaped._scheduler.paused
@@ -776,66 +822,12 @@ def test_close_unreaped_and_close_error_still_restore_underlying_toolkit(
         provider_err.cancel_active_and_wait = lambda timeout_s=None: (
             _ for _ in ()
         ).throw(RuntimeError("cancel boom"))
-        provider_err._session.close = lambda timeout_s=None: (_ for _ in ()).throw(
-            RuntimeError("session boom")
-        )
         with pytest.raises(RuntimeError, match="cancel boom"):
             provider_err.close()
         assert len(err_resume_waits) == 1
         assert not robot_err._scheduler.paused
     finally:
         robot_err.close()
-
-
-def test_session_worker_unreaped_links_close_and_blocks_resume(tmp_path, monkeypatch):
-    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
-    robot = _BlockingToolkit(tmp_path / "robot")
-    cancel_wait_called = False
-    session_close_timeouts: list[float] = []
-    resume_timeouts: list[float | None] = []
-
-    orig_robot_resume = robot.resume_calls
-
-    def _track_robot_resume(timeout_s=None):
-        resume_timeouts.append(timeout_s)
-        return orig_robot_resume(timeout_s=timeout_s)
-
-    robot.resume_calls = _track_robot_resume
-    provider = CodePolicyTools(robot, output_dir=tmp_path / "cp")
-    try:
-        provider.cancel_active_and_wait(timeout_s=1.0)
-
-        with provider._session._condition:
-            provider._session._worker_unreaped = True
-
-        assert provider.worker_unreaped is True
-        assert provider._resume(external=True) is False
-        assert provider.resume_calls(timeout_s=0.1) is False
-        assert resume_timeouts == []
-
-        def _fail_cancel(*_args, **_kwargs):
-            nonlocal cancel_wait_called
-            cancel_wait_called = True
-            return True
-
-        orig_session_close = provider._session.close
-
-        def _track_session_close(*, timeout_s=5.0):
-            session_close_timeouts.append(timeout_s)
-            return orig_session_close(timeout_s=timeout_s)
-
-        monkeypatch.setattr(provider, "cancel_active_and_wait", _fail_cancel)
-        monkeypatch.setattr(provider._session, "close", _track_session_close)
-        provider.close()
-
-        assert cancel_wait_called is False
-        assert len(session_close_timeouts) == 1
-        assert session_close_timeouts[0] == pytest.approx(0.5)
-        assert len(resume_timeouts) == 1
-        assert resume_timeouts[0] == pytest.approx(0.5)
-        assert not robot._scheduler.paused
-    finally:
-        robot.close()
 
 
 def test_code_policy_api_reference_substitutes_description_and_schema(tmp_path):
@@ -899,85 +891,11 @@ def test_resume_ordering_and_repause_on_cancel_epoch_change(tmp_path, monkeypatc
         assert provider.resume_calls(timeout_s=1.0) is False
         assert lock_free.is_set()
         assert repause_timeouts == [0.0]
-        assert provider._stop == "external"
+        assert provider._scheduler.paused
+        assert robot._scheduler.paused
     finally:
         provider.close()
         robot.close()
-
-
-def test_code_session_resume_closed_timeout_and_drain_error(tmp_path):
-    from rpent.code_policy.runtime import _State
-
-    entered = threading.Event()
-    release = threading.Event()
-    should_fail = [True]
-
-    def _slow_failing_interrupt():
-        entered.set()
-        release.wait(5.0)
-        if should_fail[0]:
-            should_fail[0] = False
-            raise RuntimeError("drain boom")
-
-    session = CodeSession(
-        tools=[],
-        dispatch=lambda *_: {},
-        workspace=tmp_path,
-        on_interrupt=_slow_failing_interrupt,
-    )
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            cancel_fut = pool.submit(session.cancel, drain_timeout_s=0.05)
-            assert entered.wait(2.0)
-            assert session.resume(timeout_s=0.05) is False
-            release.set()
-            with pytest.raises(RuntimeError, match="drain boom"):
-                cancel_fut.result(timeout=2.0)
-            with pytest.raises(RuntimeError, match="drain boom"):
-                session.resume(timeout_s=1.0)
-            # Drain error is preserved and session does not transition to IDLE.
-            assert session._state is _State.STOPPED
-            assert isinstance(session._drain_error, RuntimeError)
-            with pytest.raises(RuntimeError, match="drain boom"):
-                session.resume(timeout_s=1.0)
-            assert session._state is _State.STOPPED
-    finally:
-        release.set()
-        with pytest.raises(RuntimeError, match="drain boom"):
-            session.close()
-        assert session._state is _State.CLOSED
-
-    assert session.resume(timeout_s=0.1) is False
-    with pytest.raises(RuntimeError, match="closed or active"):
-        session.resume()
-
-
-def test_code_session_close_shares_single_deadline_and_joins_drain_thread(tmp_path):
-    entered = threading.Event()
-    release = threading.Event()
-    seen_timeouts: list[float | None] = []
-
-    def _slow_interrupt(timeout_s: float | None = None):
-        seen_timeouts.append(timeout_s)
-        entered.set()
-        release.wait(5.0 if timeout_s is None else timeout_s)
-
-    session = CodeSession(
-        tools=[],
-        dispatch=lambda *_: {},
-        workspace=tmp_path,
-        on_interrupt=_slow_interrupt,
-    )
-    try:
-        started = time.monotonic()
-        session.close(timeout_s=0.15)
-        elapsed = time.monotonic() - started
-        assert entered.is_set()
-        assert seen_timeouts == [0.15]
-        assert elapsed < 2.0
-    finally:
-        release.set()
-        session.close()
 
 
 def test_cancel_active_and_wait_redrains_toolkit_after_timeout(
@@ -1009,23 +927,29 @@ def test_resume_checks_base_scheduler_before_clearing_stop(
     provider = CodePolicyTools(robot, output_dir=tmp_path)
     try:
         assert provider.cancel_active_and_wait(timeout_s=1.0) is True
-        assert provider._stop == "external"
+        assert provider._scheduler.paused
 
-        monkeypatch.setattr(Toolkit, "resume_calls", lambda self, timeout_s=None: False)
+        orig_toolkit_resume = Toolkit.resume_calls
+        monkeypatch.setattr(
+            Toolkit,
+            "resume_calls",
+            lambda self, timeout_s=None: (
+                orig_toolkit_resume(self, timeout_s=timeout_s)
+                if self is robot
+                else False
+            ),
+        )
         cancel_calls_before = robot.cancel_count
-        assert provider._resume(external=True, timeout_s=0.5) is False
-        assert provider._stop == "external"
+        assert provider.resume_calls(timeout_s=0.5) is False
+        assert provider._scheduler.paused
+        assert robot._scheduler.paused
         assert robot.cancel_count == cancel_calls_before + 1
     finally:
         robot.release.set()
         provider.close()
 
 
-def test_worker_channel_thread_safety_and_stale_cell_rejection():
-    import io
-
-    from rpent.code_policy.worker import _Channel, _Output, encode_message, read_message
-
+def test_worker_channel_thread_safety():
     class _SyncBytesIO:
         def __init__(self) -> None:
             self._buf = io.BytesIO()
@@ -1057,26 +981,17 @@ def test_worker_channel_thread_safety_and_stale_cell_rejection():
     channel.stderr = _Output()
     channel._write_lock = threading.Lock()
     channel._call_lock = threading.Lock()
-    channel._active_cell = None
-    channel._call_in_flight = False
+    channel.memo_getter = None
     out_stream = _SyncBytesIO()
     channel.output = out_stream
     channel.input = _ResponderStream(
         [encode_message({"kind": "return", "data": {"idx": idx}}) for idx in range(8)]
     )
 
-    # Inactive or mismatched cell tokens are rejected before touching the wire.
-    with pytest.raises(RuntimeError, match="inactive cell"):
-        channel.call("move", {"dx": 1}, cell=None)
-    channel.activate_cell(1)
-    with pytest.raises(RuntimeError, match="inactive cell"):
-        channel.call("move", {"dx": 1}, cell=2)
-    assert out_stream.getvalue() == b""
-
     # Concurrent calls and stdout writes stay framed and uncorrupted.
     with ThreadPoolExecutor(max_workers=4) as pool:
         call_futs = [
-            pool.submit(channel.call, "move", {"idx": idx}, cell=1) for idx in range(8)
+            pool.submit(channel.call, "move", {"idx": idx}) for idx in range(8)
         ]
         log_futs = [
             pool.submit(channel.stdout.write, f"line-{idx}\n") for idx in range(20)
@@ -1094,77 +1009,5 @@ def test_worker_channel_thread_safety_and_stale_cell_rejection():
     assert len(stdout_lines) == 20
     assert set(stdout_lines) == {f"line-{idx}" for idx in range(20)}
 
-    assert channel.deactivate_cell(1) is False
-    with pytest.raises(RuntimeError, match="inactive cell"):
-        channel.call("move", {"dx": 1}, cell=1)
-
-
-def test_worker_channel_deactivate_cell_reports_in_flight_without_blocking():
-    import io
-
-    from rpent.code_policy.worker import _Channel, _Output, encode_message
-
-    read_entered = threading.Event()
-    read_release = threading.Event()
-
-    class _BlockingInput:
-        def __init__(self, responses: list[bytes]) -> None:
-            self._responses = iter(responses)
-
-        def readline(self, size: int = -1) -> bytes:
-            del size
-            read_entered.set()
-            assert read_release.wait(timeout=3.0)
-            return next(self._responses, b"")
-
-    channel = _Channel.__new__(_Channel)
-    channel.stdout = _Output()
-    channel.stderr = _Output()
-    channel._write_lock = threading.Lock()
-    channel._call_lock = threading.Lock()
-    channel._active_cell = None
-    channel._call_in_flight = False
-    channel.output = io.BytesIO()
-    channel.input = _BlockingInput(
-        [encode_message({"kind": "return", "data": {"ok": True}})]
-    )
-
-    assert channel.deactivate_cell(1) is False
-    channel.activate_cell(1)
-    assert channel.deactivate_cell(999) is False
-    assert channel._active_cell == 1
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        fut = pool.submit(channel.call, "move", {"dx": 1}, cell=1)
-        assert read_entered.wait(timeout=2.0)
-        assert channel._call_lock.locked()
-        assert channel.deactivate_cell(1) is True
-        assert channel._active_cell is None
-        read_release.set()
-        assert fut.result(timeout=2.0) == {"ok": True}
-
-    assert channel.deactivate_cell(1) is False
-
-    # If read_message raises (e.g. EOFError), _call_in_flight is still cleared.
-    channel.activate_cell(2)
     with pytest.raises(EOFError):
-        channel.call("move", {"dx": 1}, cell=2)
-    assert channel.deactivate_cell(2) is False
-
-
-def test_code_session_cancel_returns_false_when_worker_unreaped_after_drain(
-    tmp_path: Path,
-) -> None:
-    session = CodeSession(
-        tools=[],
-        dispatch=lambda *_: {},
-        workspace=tmp_path,
-        on_interrupt=lambda: False,
-    )
-    try:
-        assert session.cancel() is False
-        assert session.worker_unreaped is True
-        assert session._draining is False
-        assert session.cancel() is False
-    finally:
-        session.close()
+        channel.call("move", {"idx": 99})

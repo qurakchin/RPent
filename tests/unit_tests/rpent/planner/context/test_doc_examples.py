@@ -121,12 +121,19 @@ def _make_policy(
     )
     cell_counter = 0
 
-    def _exec(code: str, *, timeout_s: float) -> dict[str, Any]:
+    def _exec(
+        code: str,
+        *,
+        memo: Any = None,
+        timeout_s: float,
+        cancel_handle: Any = None,
+    ) -> dict[str, Any]:
         nonlocal cell_counter
-        del timeout_s
+        del timeout_s, cancel_handle
         cell_counter += 1
+        next_memo = dict(memo or {})
         if on_exec is not None:
-            on_exec(policy, cell_counter, code)
+            on_exec(policy, cell_counter, code, next_memo)
         finished = "robo.finish" in code
         if finished:
             policy._finish_result = {
@@ -137,17 +144,16 @@ def _make_policy(
             }
         return {
             "cell": cell_counter,
-            "namespace_epoch": getattr(policy._session, "namespace_epoch", 0),
+            "memo": next_memo,
             "stdout": "",
             "stderr": "",
             "exception": None,
             "interrupted": False,
             "timed_out": False,
-            "namespace_reset": False,
             "finished": finished,
         }
 
-    policy._session.execute = _exec  # type: ignore[method-assign]
+    policy._runner.execute = _exec  # type: ignore[method-assign]
     return policy
 
 
@@ -237,8 +243,7 @@ def test_sliding_window_doc_example_end_to_end(
         system_prompt="s",
         events=HistoryStore(),
         observation="obs",
-        namespace_epoch=0,
-        namespace_vars=None,
+        memo={},
         limits=ExecutionLimits(max_turns=5, code_timeout_s=30.0, code_max_calls=8),
         budget=TokenBudget(window=8000),
         extra_instruction=None,
@@ -273,32 +278,25 @@ def test_sliding_window_doc_example_end_to_end(
     )
 
 
-def test_namespace_inventory_doc_example_end_to_end(
+def test_memo_summary_doc_example_end_to_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    strategy_cls, _ = _load_doc_strategy("NamespaceInventoryStrategy")
+    strategy_cls, _ = _load_doc_strategy("MemoSummaryStrategy")
     strategy = strategy_cls(max_recent_cells=3)
 
-    ns_state: dict[str, Any] = {"epoch": 0, "vars": ()}
-    monkeypatch.setattr(
-        StatelessCodePolicyTools,
-        "namespace_epoch",
-        property(lambda _self: ns_state["epoch"]),
-    )
-    monkeypatch.setattr(
-        StatelessCodePolicyTools,
-        "namespace_vars",
-        property(lambda _self: ns_state["vars"]),
-    )
-
-    def _on_exec(_policy: StatelessCodePolicyTools, cell_idx: int, _code: str) -> None:
+    def _on_exec(
+        _policy: StatelessCodePolicyTools,
+        cell_idx: int,
+        _code: str,
+        next_memo: dict[str, Any],
+    ) -> None:
         if cell_idx == 1:
-            ns_state["epoch"] = 1
-            ns_state["vars"] = ("grasp_ok", "target_pos")
+            next_memo["grasp_ok"] = True
+            next_memo["target_pos"] = [0.1, 0.2, 0.3]
 
     cell_codes = [
-        "target_pos = [0.1, 0.2, 0.3]\ngrasp_ok = True\n",
+        'memo["target_pos"] = [0.1, 0.2, 0.3]\nmemo["grasp_ok"] = True\n',
         'robo.finish(status="success", summary="done")\n',
     ]
     recorded: list[list[Any]] = []
@@ -312,7 +310,7 @@ def test_namespace_inventory_doc_example_end_to_end(
         )
         res = driver.solve(
             system_prompt="SYS",
-            user_message="Inspect variables and finish.",
+            user_message="Inspect memo and finish.",
             toolkit=policy,
             max_turns=5,
         )
@@ -331,5 +329,5 @@ def test_namespace_inventory_doc_example_end_to_end(
         if isinstance(part, UserPromptPart)
     ]
     joined = "\n".join(turn2_user_texts)
-    assert "namespace_epoch=1" in joined
-    assert "grasp_ok, target_pos" in joined
+    assert 'Persisted memo: {"grasp_ok": true, "target_pos": [0.1, 0.2, 0.3]}' in joined
+    assert "cell 1 (stop=completed, error=None):" in joined

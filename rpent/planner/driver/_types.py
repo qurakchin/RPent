@@ -30,17 +30,6 @@ if TYPE_CHECKING:
     from rpent.planner.driver.retry import _RetryBudget
 
 
-class _NullEventSink:
-    """Lightweight no-op event sink avoiding runtime dashboard imports."""
-
-    @property
-    def enabled(self) -> bool:
-        return False
-
-    def emit(self, event: Any) -> None:
-        return None
-
-
 def uncancel_current_task() -> None:
     """Clear pending cancellation counts on the current asyncio task, if any."""
     if sys.version_info < (3, 11):

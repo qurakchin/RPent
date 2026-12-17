@@ -107,8 +107,15 @@ def _make_policy_tools(
     robot = _DummyRobotToolkit(tmp_path / "robot")
     policy = StatelessCodePolicyTools(robot, output_dir=out_dir)
 
-    def _exec(code: str, *, timeout_s: float) -> dict[str, Any]:
-        del timeout_s
+    def _exec(
+        code: str,
+        *,
+        memo: Any = None,
+        timeout_s: float,
+        cancel_handle: Any = None,
+    ) -> dict[str, Any]:
+        del timeout_s, cancel_handle
+        next_memo = dict(memo or {})
         if "robo.finish" in code:
             policy._finish_result = {
                 "_finish": True,
@@ -118,28 +125,26 @@ def _make_policy_tools(
             }
             return {
                 "cell": 2,
-                "namespace_epoch": 0,
+                "memo": next_memo,
                 "stdout": "",
                 "stderr": "",
                 "exception": None,
                 "interrupted": False,
                 "timed_out": False,
-                "namespace_reset": False,
                 "finished": True,
             }
         return {
             "cell": 1,
-            "namespace_epoch": 0,
+            "memo": next_memo,
             "stdout": "step1\n",
             "stderr": "",
             "exception": None,
             "interrupted": False,
             "timed_out": False,
-            "namespace_reset": False,
             "finished": False,
         }
 
-    policy._session.execute = _exec  # type: ignore[method-assign]
+    policy._runner.execute = _exec  # type: ignore[method-assign]
     return policy
 
 
@@ -461,8 +466,7 @@ def _make_ping_gate(
         system_prompt="SYS",
         events=HistoryStore(),
         observation=None,
-        namespace_epoch=0,
-        namespace_vars=(),
+        memo={},
         limits=ExecutionLimits(max_turns=5, code_timeout_s=60.0, code_max_calls=8),
         budget=TokenBudget(window=100_000),
         extra_instruction=None,

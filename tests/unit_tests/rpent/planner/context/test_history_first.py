@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -55,7 +56,7 @@ def _make_ctx(
     max_turns: int = 20,
     task_prompt: str = "Pick up the red cube.",
     system_prompt: str = "You are a robot planner.",
-    namespace_epoch: int = 0,
+    memo: Mapping[str, Any] | None = None,
     window: int = 100_000,
     code_timeout_s: float = 600.0,
     code_max_calls: int = 32,
@@ -67,8 +68,7 @@ def _make_ctx(
         system_prompt=system_prompt,
         events=history,
         observation=observation,
-        namespace_epoch=namespace_epoch,
-        namespace_vars=None,
+        memo={} if memo is None else memo,
         limits=ExecutionLimits(
             max_turns=max_turns,
             code_timeout_s=code_timeout_s,
@@ -138,7 +138,7 @@ def test_build_request_structure_and_cache_boundary_split() -> None:
         observation=obs,
         turn=2,
         max_turns=25,
-        namespace_epoch=1,
+        memo={"step": 1, "target": "red_cube"},
         extra_instruction="Submit one python cell.",
     )
 
@@ -192,7 +192,7 @@ def test_build_request_structure_and_cache_boundary_split() -> None:
     current_ctx = json.loads(current_json)
     assert current_ctx == {
         "turn": 2,
-        "namespace_epoch": 1,
+        "memo": {"step": 1, "target": "red_cube"},
         "limits": {"max_cells": 25, "timeout_s": 600.0, "max_act_calls": 32},
         "budget": {
             "task_cells_limit": 25,
