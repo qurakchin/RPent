@@ -341,7 +341,11 @@ def test_toolkit_reports_unknown_tools_and_invalid_arguments(
     unknown = toolkit.execute_tool("missing", {"value": 1})
     invalid = toolkit.execute_tool("read_text_file", arguments)
 
-    assert unknown.data == {"error": "unknown tool: missing"}
+    assert unknown.data == {
+        "error": "unknown tool: missing",
+        "code": "unknown_tool",
+        "success": False,
+    }
     assert "bad arguments for read_text_file" in invalid.data["error"]
     assert unknown.is_error and invalid.is_error
     assert {error["type"] for error in invalid.data["errors"]} == error_types
@@ -951,9 +955,9 @@ def test_cancelled_refresh_publishes_completed_capture_and_drains(
         try:
             assert entered.wait(2)
             cancelled = pool.submit(toolkit.cancel_active_and_wait)
-            with toolkit._scheduler.condition:
-                assert toolkit._scheduler.condition.wait_for(
-                    lambda: toolkit._scheduler.paused, timeout=2
+            with toolkit.scheduler.condition:
+                assert toolkit.scheduler.condition.wait_for(
+                    lambda: toolkit.scheduler.paused, timeout=2
                 )
             with pytest.raises(TimeoutError):
                 cancelled.result(timeout=0.05)

@@ -49,9 +49,9 @@ def test_backend_alone_exposes_policy_primitives_geometry_and_memory(
         "read_text_file",
         "list_dir",
     }
-    assert expected <= set(kit._tools)
+    assert expected <= set(kit.tool_names())
     other_policy = "vpp2_act" if backend == "awomo05" else "awomo05_act"
-    assert other_policy not in kit._tools
+    assert not kit.has_tool(other_policy)
     assert other_policy not in prompt
     for name in (policy_tool, "move_to", "sample_world_xyz"):
         assert name in prompt
@@ -265,7 +265,7 @@ def test_environment_only_toolkit_keeps_motion_and_observation_tools(
     policy_toolkit, backend
 ):
     env, policy, kit = policy_toolkit(backend=backend, vla_client=None)
-    assert not {"vpp2_act", "awomo05_act"} & kit._tools.keys()
+    assert not {"vpp2_act", "awomo05_act"} & set(kit.tool_names())
     assert env._execution.policy_observer is None
     assert not kit.execute_tool("view_env_state", {}).is_error
     result = kit.execute_tool("set_gripper", {"arm": "left", "val": 0.5, "steps": 1})
@@ -434,7 +434,7 @@ def test_toolkit_startup_failure_releases_execution(
         closed.append(kit._primitives)
         raise ValueError("initial publication failed")
 
-    monkeypatch.setattr(RoboDojoToolkit, "_publish_step", fail)
+    monkeypatch.setattr(RoboDojoToolkit, "publish_step", fail)
     with pytest.raises(ValueError, match="initial publication failed"):
         policy_toolkit(backend)
     primitive = closed[0]
@@ -502,12 +502,12 @@ def test_cancelled_finish_does_not_close_execution_monitor(policy_toolkit, monke
         try:
             assert entered.wait(3)
             cancel_fut = pool.submit(kit.cancel_active_and_wait)
-            with kit._scheduler.condition:
-                assert kit._scheduler.condition.wait_for(
+            with kit.scheduler.condition:
+                assert kit.scheduler.condition.wait_for(
                     lambda: (
-                        kit._scheduler.paused
+                        kit.scheduler.paused
                         and all(
-                            op.cancel_event.is_set() for op in kit._scheduler.active
+                            op.cancel_event.is_set() for op in kit.scheduler.active
                         )
                     ),
                     timeout=3,

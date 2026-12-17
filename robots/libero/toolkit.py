@@ -118,7 +118,7 @@ class LiberoToolkit(Toolkit):
                 )
                 self.add_tool(self._geometry.geometry)
         if self._require_native_success:
-            finish = self._tools["finish"]
+            finish = self.get_tool("finish")
             self.add_tool(
                 replace(
                     finish.with_handler(partial(self._native_finish, finish)),
@@ -164,7 +164,7 @@ class LiberoToolkit(Toolkit):
             self.add_tool(definition)
         if self._mode == "exploration":
             self.add_tool(self._reset_episode)
-            finish = self._tools["finish"]
+            finish = self.get_tool("finish")
             self.add_tool(
                 finish.with_handler(partial(self._guarded_finish, finish)), replace=True
             )
@@ -316,7 +316,7 @@ class LiberoToolkit(Toolkit):
         self._action_frame_cursor = primitives.recorded_frame_count()
         record = libero_tools.dump_state(primitives, self._state, log=None)
         self._primitives = primitives
-        self._publish_step(record)
+        self.publish_step(record)
 
     def close(self) -> None:
         """Save the episode video on close."""

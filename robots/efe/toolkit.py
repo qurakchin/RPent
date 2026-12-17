@@ -129,9 +129,10 @@ class EfeToolkit(Toolkit):
             self.add_tools(iter_tools(self._skills))
         self.add_tool(self.finish, replace=True)
 
-    def _register_common_tools(self) -> None:
-        super()._register_common_tools()
-        for declaration in list(self._tools.values()):
+    def register_common_tools(self) -> None:
+        super().register_common_tools()
+        for name in self.tool_names():
+            declaration = self.get_tool(name)
             description = _EFE_TOOL_DESCRIPTIONS.get(declaration.name)
             if description is not None:
                 self.add_tool(

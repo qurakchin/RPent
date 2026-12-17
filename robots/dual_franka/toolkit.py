@@ -112,7 +112,7 @@ class DualFrankaToolkit(FrankaToolkit):
         """Seal this attempt immediately; cancel in-flight work at its next boundary."""
         if verdict not in {"success", "failure", "abort"}:
             raise ValueError("verdict must be success, failure or abort")
-        with self._scheduler.condition:
+        with self.scheduler.condition:
             if self._direct_verdict_event.is_set():
                 return self._direct_verdict == verdict
             if self._mode != "exploration" or (
@@ -122,7 +122,7 @@ class DualFrankaToolkit(FrankaToolkit):
                 return False
             self._direct_verdict = verdict
             self._direct_verdict_event.set()
-            self._scheduler.cancel(close=True)
+            self.scheduler.cancel(close=True)
         return True
 
     def raise_if_cancelled(self) -> None:
@@ -168,7 +168,7 @@ class DualFrankaToolkit(FrankaToolkit):
         )
         self._validate_observation()
         record = self.state.latest_record()
-        self._publish_step(record)
+        self.publish_step(record)
         self._scene_ready = True
         self._operator_verdict = self._direct_verdict
         self._operator_notes = f"Operator submitted /{self._direct_verdict}."
@@ -357,7 +357,7 @@ class DualFrankaToolkit(FrankaToolkit):
         )
         self._validate_observation()
         record = self.state.latest_record()
-        self._publish_step(record)
+        self.publish_step(record)
         response = self._ask_operator(
             f"{question}\nAttempt {self._attempt}, observation step {record.step_idx}. "
             "Reply success, failure, continue, or abort; optional notes may follow.",
@@ -584,7 +584,7 @@ class DualFrankaToolkit(FrankaToolkit):
             elif name == "describe_dual_franka_setup":
                 handler = partial(self._describe_setup, handler)
             self.add_tool(definition.with_handler(handler))
-        finish = self._tools["finish"]
+        finish = self.get_tool("finish")
         guard = (
             self._guarded_finish
             if self._mode == "exploration"

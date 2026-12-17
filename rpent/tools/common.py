@@ -19,7 +19,7 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING
 
-from rpent.tools.base import ToolResult, tool
+from rpent.tools.base import ToolResult, error_payload, tool
 from rpent.utils.logging import get_output_dir
 
 if TYPE_CHECKING:
@@ -54,9 +54,13 @@ class CommonTools:
         memory = self._file_memory
         resolved = memory.authorize_read(path)
         if not resolved.exists():
-            return ToolResult(data={"error": f"file not found: {resolved}"})
+            return ToolResult(
+                data=error_payload("file_not_found", f"file not found: {resolved}")
+            )
         if resolved.is_dir():
-            return ToolResult(data={"error": f"is a directory: {resolved}"})
+            return ToolResult(
+                data=error_payload("not_a_file", f"is a directory: {resolved}")
+            )
         with self._file_lock:
             text = resolved.read_text(encoding="utf-8", errors="replace")
         content = text
@@ -92,7 +96,11 @@ class CommonTools:
         """
         resolved, files = self._file_memory.list_directory(path or get_output_dir())
         if files is None:
-            return ToolResult(data={"error": f"directory not found: {resolved}"})
+            return ToolResult(
+                data=error_payload(
+                    "directory_not_found", f"directory not found: {resolved}"
+                )
+            )
         return ToolResult(
             data={"path": str(resolved), "count": len(files), "files": files}
         )

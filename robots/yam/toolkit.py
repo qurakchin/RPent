@@ -112,7 +112,7 @@ class YamToolkit(Toolkit):
         )
         record = self._state.latest_record()
         if record is not None:
-            self._publish_step(record)
+            self.publish_step(record)
         # A stopped diagnostic episode may retain its consumed ready receipt.
         # Only adopting a live, continuable episode spends the first attempt.
         self._session_attempt = int(
@@ -413,14 +413,14 @@ class YamToolkit(Toolkit):
         return captured
 
     def cancel_active_and_wait(self) -> None:
-        with self._scheduler.condition:
-            calls = self._scheduler.cancel()
-            active = bool(self._scheduler.active)
+        with self.scheduler.condition:
+            calls = self.scheduler.cancel()
+            active = bool(self.scheduler.active)
         try:
             if active:
                 self._primitives.env.request_stop()
         finally:
-            self._scheduler.wait(calls)
+            self.scheduler.drain(calls)
 
     @tool
     def render(self) -> ToolResult:

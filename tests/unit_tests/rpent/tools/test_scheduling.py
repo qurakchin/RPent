@@ -21,7 +21,7 @@ import pytest
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.session import EnvState
 from rpent.tools import Toolkit, ToolResult, tool
-from rpent.tools.toolkit import ToolCancelled
+from rpent.tools.toolkit import ToolCancelled, ToolDrainTimeout
 
 
 class ScheduledToolkit(Toolkit):
@@ -40,7 +40,7 @@ class ScheduledToolkit(Toolkit):
         self.order = []
         self.add_tools((self.read, self.write))
 
-    def _register_common_tools(self):
+    def register_common_tools(self):
         pass
 
     @tool(readonly=True)
@@ -86,9 +86,9 @@ def submit(pool, toolkit, label):
 
 def wait_pending(toolkit, count):
     # Observe admission so ordering assertions never rely on thread timing.
-    with toolkit._scheduler.condition:
-        assert toolkit._scheduler.condition.wait_for(
-            lambda: len(toolkit._scheduler.pending) == count, timeout=3
+    with toolkit.scheduler.condition:
+        assert toolkit.scheduler.condition.wait_for(
+            lambda: len(toolkit.scheduler.pending) == count, timeout=3
         )
 
 
@@ -163,9 +163,9 @@ def test_close_waits_for_final_capture(scheduled):
     toolkit.release["write1"].set()
     assert toolkit.captured.wait(3)
     closing = pool.submit(toolkit.close)
-    with toolkit._scheduler.condition:
-        assert toolkit._scheduler.condition.wait_for(
-            lambda: toolkit._scheduler.closed, timeout=3
+    with toolkit.scheduler.condition:
+        assert toolkit.scheduler.condition.wait_for(
+            lambda: toolkit.scheduler.closed, timeout=3
         )
     assert not closing.done()
     toolkit.release_capture.set()
@@ -178,9 +178,9 @@ def test_overlapping_cancellations_wait_for_the_same_call(scheduled):
     active = submit(pool, toolkit, "read1")
     assert toolkit.entered["read1"].wait(3)
     cancellations = [pool.submit(toolkit.cancel_active_and_wait) for _ in range(2)]
-    with toolkit._scheduler.condition:
-        assert toolkit._scheduler.condition.wait_for(
-            lambda: toolkit._scheduler.paused, timeout=3
+    with toolkit.scheduler.condition:
+        assert toolkit.scheduler.condition.wait_for(
+            lambda: toolkit.scheduler.paused, timeout=3
         )
     with pytest.raises(ToolCancelled):
         toolkit.raise_if_cancelled()
@@ -195,8 +195,8 @@ def test_overlapping_cancellations_wait_for_the_same_call(scheduled):
 
 def test_cancel_isolates_callback_failures(scheduled):
     toolkit, _ = scheduled
-    first = toolkit._scheduler.acquire(readonly=True)
-    second = toolkit._scheduler.acquire(readonly=True)
+    first = toolkit.scheduler.acquire(readonly=True)
+    second = toolkit.scheduler.acquire(readonly=True)
     invoked = []
 
     def fail():
@@ -206,23 +206,24 @@ def test_cancel_isolates_callback_failures(scheduled):
     first.on_cancel(fail)
     second.on_cancel(lambda: invoked.append("second"))
     try:
-        toolkit._scheduler.cancel()
+        toolkit.scheduler.cancel()
     finally:
-        toolkit._scheduler.release(first)
-        toolkit._scheduler.release(second)
+        toolkit.scheduler.release(first)
+        toolkit.scheduler.release(second)
     assert sorted(invoked) == ["first", "second"]
     toolkit.resume_calls()
 
 
-def test_bounded_wait_reports_incomplete_drain(scheduled):
+def test_bounded_wait_raises_drain_timeout_on_incomplete_drain(scheduled):
     toolkit, pool = scheduled
     active = submit(pool, toolkit, "read1")
     assert toolkit.entered["read1"].wait(3)
-    cancelled = toolkit._scheduler.cancel()
-    assert toolkit._scheduler.wait(cancelled, timeout=0.01) is False
-    assert toolkit.drain_incomplete is True
-    assert toolkit.wait_for_calls(timeout=0.01) is False
+    cancelled = toolkit.scheduler.cancel()
+    with pytest.raises(ToolDrainTimeout):
+        toolkit.scheduler.drain(cancelled, timeout_s=0.01)
+    with pytest.raises(ToolDrainTimeout):
+        toolkit.wait_for_calls(timeout_s=0.01)
     toolkit.release_all()
-    assert toolkit._scheduler.wait(cancelled, timeout=3) is True
+    toolkit.scheduler.drain(cancelled, timeout_s=3)
     assert active.result(timeout=3).data["code"] == "tool_cancelled"
-    assert toolkit.drain_incomplete is True
+    toolkit.resume_calls()

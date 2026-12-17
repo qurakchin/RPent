@@ -38,7 +38,7 @@ def test_budget_drain_preserves_active_calls_but_timeout_cancels(
     completed = []
 
     class TestToolkit(Toolkit):
-        def _register_common_tools(self):
+        def register_common_tools(self):
             self.add_tool(self.inspect_scene)
 
         @tool(readonly=True)
@@ -116,7 +116,7 @@ def test_cancellation_drains_capture_and_executor_queue_with_full_pool(
     tmp_path, cancel_queued
 ):
     class TestToolkit(Toolkit):
-        def _register_common_tools(self):
+        def register_common_tools(self):
             pass
 
         def get_env_state(self, **kwargs):

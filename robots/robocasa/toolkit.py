@@ -225,7 +225,7 @@ class RoboCasaToolkit(Toolkit):
         except Exception as e:
             logger.warning("failed to save success_criteria.md: %s", e)
         self._primitives = primitives
-        self._publish_step(record)
+        self.publish_step(record)
 
     def close(self) -> None:
         """Flush the agent-side video buffer through ``EnvState``."""

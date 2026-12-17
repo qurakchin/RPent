@@ -64,7 +64,7 @@ class MetaWorldToolkit(Toolkit):
                 )
             )
             self.get_env_state(command={}, result={}, elapsed_s=0)
-            self._publish_step(self._state.latest_record())
+            self.publish_step(self.state.latest_record())
         except BaseException:
             if self._wam is not None:
                 self._wam.close()

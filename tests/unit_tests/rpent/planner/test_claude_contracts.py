@@ -102,7 +102,7 @@ class FakeToolkit(Toolkit):
         self.cancel_calls = 0
         super().__init__(dashboard_events=RecordingSink(), memory=Mock())
 
-    def _register_common_tools(self):
+    def register_common_tools(self):
         self.add_tool(self.inspect_scene)
         self.add_tool(
             CommonTools.finish.with_handler(
@@ -979,7 +979,8 @@ def test_finish_uses_actual_tool_verdict(tmp_path, monkeypatch, verdict, name):
             """Execute a Python cell."""
             return ToolResult(data=verdict)
 
-        toolkit._tools = {"python": python}
+        toolkit.retain_tools(())
+        toolkit.add_tool(python)
         arguments = {"code": "robo.finish(status='success', summary='model claim')"}
     continued = []
 

@@ -51,12 +51,13 @@ def finish_payload(
 
 @dataclass
 class ToolResult:
-    """Tool payload and PNG images; errors stay in the payload's ``error`` key.
+    """Tool payload, PNG images, and side-effect uncertainty.
 
-    ``error`` has two accepted shapes: a plain string from Toolkit dispatch
-    diagnostics, or a structured object from :func:`tool_error`. Consumers must
-    treat any non-None ``error`` as failure (see :attr:`is_error`), and
-    :func:`finish_payload` rejects both when deciding a task verdict.
+    A failed tool sets the payload's ``error`` entry. Toolkit-generated errors
+    use :func:`error_payload` (``error`` message, ``code``, ``success: False``,
+    optional details); handlers may still return a legacy string ``error``.
+    Consumers must treat any non-None ``error`` as failure (see :attr:`is_error`),
+    and :func:`finish_payload` rejects both when deciding a task verdict.
     """
 
     data: dict[str, Any] = field(default_factory=dict)
@@ -87,18 +88,26 @@ class ToolResult:
         return text[: MAX_TOOL_TEXT_BYTES - len(suffix)] + suffix
 
 
-def tool_error(code: str, message: str, **details: Any) -> ToolResult:
-    """Build a structured tool error with a code, message, and optional details.
+def error_payload(code: str, message: str, **details: Any) -> dict[str, Any]:
+    """Build the canonical tool error payload.
 
-    ``ToolResult.error`` also accepts Toolkit's plain diagnostic string; see
-    :class:`ToolResult` for the shared failure contract.
+    Args:
+        code: Stable machine-readable failure code (for example ``tool_limit``).
+        message: Human-readable failure summary stored under ``error``.
+        details: Extra payload fields such as ``traceback`` or ``errors``.
     """
-    return ToolResult(
-        data={
-            "error": {"code": code, "message": message, **details},
-            "success": False,
-        }
-    )
+    payload: dict[str, Any] = {
+        "error": message,
+        "code": code,
+        "success": False,
+    }
+    payload.update(details)
+    return payload
+
+
+def tool_error(code: str, message: str, **details: Any) -> ToolResult:
+    """Return a :class:`ToolResult` carrying :func:`error_payload`."""
+    return ToolResult(data=error_payload(code, message, **details))
 
 
 class _ToolJsonSchema(GenerateJsonSchema):

@@ -159,7 +159,7 @@ class RoboTwinToolkit(Toolkit):
         )
         record = self._state.latest_record()
         if record is not None:
-            self._publish_step(record)
+            self.publish_step(record)
         initial_state = initial.data.get("state")
         if isinstance(initial_state, dict):
             self._latest_status = initial_state.get(

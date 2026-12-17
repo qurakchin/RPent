@@ -26,10 +26,11 @@ def worker_command(scratch: Path) -> tuple[list[str], dict[str, str]]:
     workspace = scratch.parent
     python = Path(sys.executable).resolve()
     worker = Path(__file__).with_name("worker.py").resolve()
+    protocol = Path(__file__).with_name("protocol.py").resolve()
     python_home = workspace / "python"
     packages = workspace / "packages"
     packages.mkdir(exist_ok=True)
-    read = {python, worker, python_home, packages}
+    read = {python, worker, protocol, python_home, packages}
 
     def expose(source: Path, destination: Path) -> None:
         source = source.resolve(strict=True)

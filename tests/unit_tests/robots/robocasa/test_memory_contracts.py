@@ -686,7 +686,9 @@ def test_exploration_can_start_empty_and_keeps_inbox_access(
         inbox_file.parent,
     ):
         assert file_tools.list_dir(path=str(directory)).data == {
-            "error": f"directory not found: {directory}"
+            "error": f"directory not found: {directory}",
+            "code": "directory_not_found",
+            "success": False,
         }
     assert root.exists() is memory_exists
     file_tools.write_text_file(path=str(inbox_file), content="Offline note")

@@ -48,7 +48,7 @@ from rpent.tools.base import MAX_TOOL_TEXT_BYTES, Tool, ToolResult
 from rpent.tools.toolkit import (
     ToolCancelled,
     Toolkit,
-    _ToolOperation,
+    ToolOperation,
     current_tool_operation,
 )
 from rpent.utils.logging import get_logger
@@ -95,9 +95,9 @@ def register_mcp_servers(
         The registered ``<server>__<tool>`` names, in declaration order.
     """
     registered: list[str] = []
-    taken = {name.casefold() for name in toolkit._tools}
+    taken = {name.casefold() for name in toolkit.tool_names()}
     for spec in servers:
-        if spec.name in toolkit._registered_mcp_servers:
+        if toolkit.is_mcp_server_registered(spec.name):
             continue
         registered.extend(
             _register_server(
@@ -151,7 +151,7 @@ def register_mcp_tools(
         )
 
     registered: list[str] = []
-    taken = {name.casefold() for name in toolkit._tools}
+    taken = {name.casefold() for name in toolkit.tool_names()}
     for server_name, names in tools.items():
         spec = by_name[server_name]
         selected = tuple(dict.fromkeys(names))
@@ -218,7 +218,7 @@ def _register_server(
         taken.add(published_name.casefold())
         registered.append(published_name)
 
-    toolkit._registered_mcp_servers.add(spec.name)
+    toolkit.mark_mcp_server_registered(spec.name)
     return registered
 
 
@@ -435,7 +435,7 @@ async def run_remote(
     spec: McpServerSpec,
     action: Callable[[Any], Awaitable[Any]],
     *,
-    operation: _ToolOperation | None = None,
+    operation: ToolOperation | None = None,
 ) -> Any:
     """Run one action on a fresh MCP session with timeout and cancellation.
 
@@ -499,7 +499,7 @@ async def run_remote(
 def _run_remote(spec: McpServerSpec, action: Callable[[Any], Awaitable[Any]]) -> Any:
     """Run :func:`run_remote` to completion from synchronous toolkit code.
 
-    Captures the active :class:`_ToolOperation` before running (including when
+    Captures the active :class:`ToolOperation` before running (including when
     marshalled to a helper thread from an already-running event loop) so
     cancellation interrupts in-flight requests cleanly.
     """

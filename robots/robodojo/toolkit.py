@@ -97,7 +97,7 @@ class RoboDojoToolkit(Toolkit):
         self.init_primitives(primitives_kwargs=primitives_kwargs)
         try:
             self._register_robodojo_tools(primitives_kwargs.get("vla_backend", "vpp2"))
-            self._publish_step(
+            self.publish_step(
                 robodojo_tools.dump_state(self._primitives, self._state, log=None)
             )
         except Exception:
@@ -189,9 +189,7 @@ class RoboDojoToolkit(Toolkit):
                 | {"finish", "render"}
                 | set(POLICY_TOOLS.values())
             )
-            self._tools = {
-                name: entry for name, entry in self._tools.items() if name in allowed
-            }
+            self.retain_tools(allowed)
 
         if self._mode == "exploration":
             self.add_tool(self._reset_episode)

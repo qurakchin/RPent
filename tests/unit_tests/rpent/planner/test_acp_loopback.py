@@ -205,7 +205,7 @@ def test_harness_reuses_acp_tools_probe_and_cleanup(tmp_path, monkeypatch, mode,
             )
 
     class TestToolkit(Toolkit):
-        def _register_common_tools(self):
+        def register_common_tools(self):
             pass
 
     toolkit = TestToolkit(

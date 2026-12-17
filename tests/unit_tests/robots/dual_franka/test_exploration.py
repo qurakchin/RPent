@@ -485,7 +485,7 @@ def test_pr176_added_motion_tools_share_explore_guards(setup, tool, arguments):
         executed.append(kwargs) or {"ok": True}
     )
     env.recover_joint_posture = lambda **kwargs: executed.append(kwargs) or {"ok": True}
-    assert tool in t._tools
+    assert t.has_tool(tool)
     assert "error" in call(t, tool, **arguments)
     assert not executed
     reset(t, replies)
@@ -522,7 +522,7 @@ def test_direct_success_stops_active_tool_and_records_memory(setup, tmp_path):
         t.raise_if_cancelled()
         pytest.fail("motion must not continue after success")
 
-    t.add_tool(t._tools["move_delta"].with_handler(active_motion), replace=True)
+    t.add_tool(t.get_tool("move_delta").with_handler(active_motion), replace=True)
     worker = threading.Thread(
         target=lambda: results.append(
             call(t, "move_delta", arm="right", delta_xyz=[0.01, 0, 0])

@@ -20,15 +20,10 @@ import pytest
 
 from rpent.cli.policy import planner_policy
 from rpent.code_policy import runtime, sandbox
+from rpent.code_policy.protocol import MAX_MESSAGE_BYTES, encode_message, read_message
 from rpent.code_policy.runtime import CodeSession
-from rpent.code_policy.worker import (
-    MAX_MESSAGE_BYTES,
-    MAX_OUTPUT_BYTES,
-    _Output,
-    encode_message,
-    read_message,
-)
 from rpent.code_policy.toolkit import CodePolicyTools
+from rpent.code_policy.worker import MAX_OUTPUT_BYTES, _Output
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.prompt.code_policy import code_policy_api_reference
@@ -340,8 +335,8 @@ def test_worker_starts_with_symlinked_library_paths(tmp_path, monkeypatch):
     finally:
         session.close()
 
-    assert result["exception"] is None
-    assert result["stdout"] == "42\n"
+    assert result.exception is None
+    assert result.stdout == "42\n"
 
 
 def test_startup_failure_reports_current_worker_stderr(tmp_path, monkeypatch):
@@ -361,30 +356,25 @@ def test_startup_failure_reports_current_worker_stderr(tmp_path, monkeypatch):
     finally:
         session.close()
 
-    message = result["exception"]["message"]
+    message = result.exception["message"]
     assert "worker.stderr.log" in message
     assert "Current worker diagnostic" in message
     assert "Previous worker diagnostic" not in message
-    assert result["namespace_reset"] is True
+    assert result.namespace_reset is True
 
 
 def test_cancel_at_cell_completion_keeps_session_stopped(tmp_path, monkeypatch):
-    session = CodeSession(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
     reached = threading.Event()
     release = threading.Event()
-    calls = 0
+    parse_result = runtime.parse_worker_result
 
-    def pause_at_elapsed_time():
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            reached.set()
-            assert release.wait(3)
-        return time.monotonic()
+    def pause_at_parse(message):
+        reached.set()
+        assert release.wait(3)
+        return parse_result(message)
 
-    monkeypatch.setattr(
-        runtime, "time", SimpleNamespace(monotonic=pause_at_elapsed_time)
-    )
+    monkeypatch.setattr(runtime, "parse_worker_result", pause_at_parse)
+    session = CodeSession(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             running = pool.submit(session.execute, "x = 41", timeout_s=5)
@@ -393,12 +383,13 @@ def test_cancel_at_cell_completion_keeps_session_stopped(tmp_path, monkeypatch):
                 session.cancel()
             finally:
                 release.set()
-            running.result(timeout=3)
+            result = running.result(timeout=3)
+        assert result.interrupted is True
         with pytest.raises(RuntimeError, match="resume it first"):
             session.execute("print(1)", timeout_s=3)
         session.resume()
         assert (
-            session.execute("print('x' in globals())", timeout_s=3)["stdout"]
+            session.execute("print('x' in globals())", timeout_s=3).stdout
             == "False\n"
         )
     finally:
@@ -413,9 +404,9 @@ def test_timeout_discards_already_queued_cells(policy):
         try:
             assert robot.entered.wait(3)
             waiting = pool.submit(_run, provider, "stale = True")
-            with provider._scheduler.condition:
-                assert provider._scheduler.condition.wait_for(
-                    lambda: len(provider._scheduler.pending) == 1, timeout=3
+            with provider.scheduler.condition:
+                assert provider.scheduler.condition.wait_for(
+                    lambda: len(provider.scheduler.pending) == 1, timeout=3
                 )
             assert robot.stopping.wait(3)
         finally:
@@ -631,7 +622,7 @@ def test_code_session_concurrent_cancels_wait_and_propagate_drain_error(tmp_path
         release.set()
         with pytest.raises(RuntimeError, match="drain boom"):
             session.close()
-        assert session._state.value == "closed"
+        assert session.state == "closed"
 
 
 def test_timeout_during_finish_keeps_cell_record_and_planner_result_consistent(
@@ -749,21 +740,22 @@ def test_close_resumes_borrowed_robot_after_drain_error(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("worker_result", "expected_exception"),
+    ("worker_result", "expected_error"),
     [
+        ({"stdout": "ok\n", "stderr": "", "exception": None}, None),
         (
-            {"stdout": "ok\n", "stderr": "", "exception": None,
-             "interrupted": True, "cell": 999, "extra": "ignored"},
-            None,
+            {"stdout": "ok\n", "stderr": "", "exception": None, "extra": "ignored"},
+            "unexpected field",
         ),
         (
-            {"stdout": 7, "stderr": "", "exception": None},
-            "ValueError",
+            {"stdout": "ok\n", "stderr": "", "exception": None, "cell": 999},
+            "unexpected field",
         ),
+        ({"stdout": 7, "stderr": "", "exception": None}, "must be a string"),
     ],
 )
-def test_worker_result_only_accepts_known_schema_fields(
-    tmp_path, monkeypatch, worker_result, expected_exception
+def test_worker_result_uses_strict_protocol_schema(
+    tmp_path, monkeypatch, worker_result, expected_error
 ):
     script = (
         "import json, sys\n"
@@ -782,17 +774,16 @@ def test_worker_result_only_accepts_known_schema_fields(
         result = session.execute("print('ok')", timeout_s=3)
     finally:
         session.close()
-    if expected_exception is None:
-        assert result["stdout"] == "ok\n"
-        assert result["stderr"] == ""
-        assert result["exception"] is None
-        assert result["interrupted"] is False
-        assert result["cell"] == 1
-        assert "extra" not in result
+    if expected_error is None:
+        assert result.stdout == "ok\n"
+        assert result.stderr == ""
+        assert result.exception is None
+        assert result.interrupted is False
+        assert result.cell == 1
     else:
-        assert result["interrupted"] is True
-        assert result["exception"]["type"] == expected_exception
-        assert result["exception"]["message"] == "Python worker output fields must be strings"
+        assert result.interrupted is True
+        assert result.exception["type"] == "ProtocolError"
+        assert expected_error in result.exception["message"]
 
 
 def test_operator_tool_call_is_audited(tmp_path, monkeypatch):

@@ -105,7 +105,7 @@ def test_queue_interrupt_and_continuation_share_one_session(
                 memory=MemoryManager(tmp_path / "memory"),
             )
 
-        def _register_common_tools(self):
+        def register_common_tools(self):
             self.add_tool(
                 tool(name="inspect_scene", readonly=True)(lambda: ToolResult(data={}))
             )

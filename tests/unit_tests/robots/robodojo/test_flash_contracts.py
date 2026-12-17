@@ -454,7 +454,11 @@ def test_mode_tools_state_and_prompt_gate(monkeypatch, tmp_path, eval_fair, fake
     assert "reset" not in names
     for name in ("pi0_pick", "stabilize", "place_in_bin"):
         assert name not in names
-        assert toolkit.execute_tool(name, {}).data == {"error": f"unknown tool: {name}"}
+        assert toolkit.execute_tool(name, {}).data == {
+            "error": f"unknown tool: {name}",
+            "code": "unknown_tool",
+            "success": False,
+        }
     state = toolkit.execute_tool("view_env_state", {}).data
     assert "terminated" not in state
     assert "object_world_xyz" not in state["state"]["state"]

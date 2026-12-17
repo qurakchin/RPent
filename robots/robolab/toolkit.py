@@ -55,7 +55,7 @@ class RoboLabToolkit(Toolkit):
         self.add_tool(direct_action_tool(env.action_specs, self._execute_action))
         self.add_tool(self.pi05_act)
         self._capture(command=None, result=None, elapsed_s=None)
-        self._publish_step(self.state.latest_record())
+        self.publish_step(self.state.latest_record())
 
     def _capture(
         self,

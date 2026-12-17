@@ -53,9 +53,9 @@ class PolicyToolkit(RoboDojoToolkit):
 
     def _register_robodojo_tools(self, vla_backend: str) -> None:
         super()._register_robodojo_tools(vla_backend)
-        release = self._tools["release"].with_handler(self._release)
+        release = self.get_tool("release").with_handler(self._release)
         self.add_tool(release, replace=True)
-        gripper = self._tools["set_gripper"].with_handler(self._set_gripper)
+        gripper = self.get_tool("set_gripper").with_handler(self._set_gripper)
         self.add_tool(
             dataclasses.replace(gripper, description=GRIPPER_DESCRIPTION), replace=True
         )

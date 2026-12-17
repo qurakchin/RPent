@@ -74,7 +74,7 @@ class RobotToolkit(Toolkit):
         self.calls = []
         super().__init__(dashboard_events=events, memory=SimpleNamespace(), state=state)
 
-    def _register_common_tools(self):
+    def register_common_tools(self):
         self.add_tool(common.CommonTools.finish.with_handler(self.finish))
         self.register(
             "observe", lambda: ToolResult(data={"position": 1}, images=[b"image"])
@@ -87,7 +87,9 @@ class RobotToolkit(Toolkit):
             result = handler(**kwargs)
             return result if isinstance(result, ToolResult) else ToolResult(data=result)
 
-        self.add_tool(declaration.with_handler(run), replace=name in self._tools)
+        self.add_tool(
+            declaration.with_handler(run), replace=self.has_tool(name)
+        )
 
     def finish(self, status, summary):
         return ToolResult(data={"_finish": True, "status": status, "summary": summary})
@@ -1351,9 +1353,9 @@ def test_dashboard_interrupt_drains_tool_before_followup(
                 state.wait_for_interaction_change(
                     state.interaction_version, timeout=0.05
                 )
-            with toolkit._scheduler.condition:
-                assert toolkit._scheduler.condition.wait_for(
-                    lambda: bool(toolkit._scheduler.pending), timeout=2
+            with toolkit.scheduler.condition:
+                assert toolkit.scheduler.condition.wait_for(
+                    lambda: bool(toolkit.scheduler.pending), timeout=2
                 )
             state.request_interrupt()
             state.submit_input("Continue after stopping the move.")
@@ -1410,9 +1412,9 @@ def test_task_replacement_cancels_and_drains_physical_work(
     stopped = threading.Event()
 
     def move():
-        with toolkit._scheduler.condition:
-            assert toolkit._scheduler.condition.wait_for(
-                lambda: bool(toolkit._scheduler.pending), timeout=2
+        with toolkit.scheduler.condition:
+            assert toolkit.scheduler.condition.wait_for(
+                lambda: bool(toolkit.scheduler.pending), timeout=2
             )
         state.submit_input("/rpent-task 1")
         try:

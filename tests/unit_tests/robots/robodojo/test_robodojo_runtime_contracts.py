@@ -541,7 +541,11 @@ def test_toolkit_exposes_new_primitives_without_legacy_actions(
         "evaluation_metrics",
     ):
         assert name not in names
-        assert toolkit.execute_tool(name, {}).data == {"error": f"unknown tool: {name}"}
+        assert toolkit.execute_tool(name, {}).data == {
+            "error": f"unknown tool: {name}",
+            "code": "unknown_tool",
+            "success": False,
+        }
     result = toolkit.execute_tool(
         "finish", {"status": "stuck", "summary": "Observation only"}
     ).data

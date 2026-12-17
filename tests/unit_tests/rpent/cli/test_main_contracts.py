@@ -538,6 +538,7 @@ def test_shared_cli_validation_stops_before_robot_runtime(
     cli = _cli_module()
     parse_called = False
     executable = None if message == "requires nono" else "/usr/bin/nono"
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
     monkeypatch.setattr(sandbox.shutil, "which", lambda _: executable)
 
     def add_cli_args(parser, use_dashboard: bool) -> None:
@@ -851,7 +852,7 @@ def test_full_cli_exploration_finalizes_memory_without_starting_gpu_runtime(
                 dashboard_events=NullDashboardEventSink(), memory=FakeMemoryManager()
             )
 
-        def _register_common_tools(self):
+        def register_common_tools(self):
             self.add_tool(common.CommonTools.finish.with_handler(self.finish))
 
         def finish(self, **args: Any) -> ToolResult:

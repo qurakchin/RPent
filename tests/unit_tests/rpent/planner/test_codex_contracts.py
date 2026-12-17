@@ -60,7 +60,7 @@ class FakeToolkit(Toolkit):
         super().__init__(dashboard_events=RecordingSink(), memory=Mock(), state=state)
         self.cancel_calls = 0
 
-    def _register_common_tools(self):
+    def register_common_tools(self):
         self.add_tool(
             CommonTools.finish.with_handler(
                 lambda **kwargs: ToolResult(data={"_finish": True, **kwargs})

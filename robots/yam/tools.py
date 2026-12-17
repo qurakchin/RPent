@@ -17,10 +17,7 @@ from pydantic import Field
 
 from rpent.session import EnvState, StepRecord
 from rpent.tools import ToolResult, tool
-
-
-def _tool_error(code: str, message: str, **details: Any) -> dict[str, Any]:
-    return {"success": False, "error": {"code": code, "message": message, **details}}
+from rpent.tools.base import error_payload
 
 
 def _artifact_name(view: str, field: str) -> str:
@@ -41,7 +38,7 @@ def _load_world_xyz(env_state: EnvState, *, view: str, step: int | None):
         return (
             None,
             None,
-            _tool_error(
+            error_payload(
                 "state_not_found",
                 "The requested YAM state does not exist.",
                 step=requested_step,
@@ -54,7 +51,7 @@ def _load_world_xyz(env_state: EnvState, *, view: str, step: int | None):
         return (
             None,
             None,
-            _tool_error(
+            error_payload(
                 "view_not_found",
                 "The requested view is unavailable.",
                 view=view,
@@ -66,7 +63,7 @@ def _load_world_xyz(env_state: EnvState, *, view: str, step: int | None):
         return (
             None,
             None,
-            _tool_error(
+            error_payload(
                 "world_xyz_not_found",
                 "This view has no persisted world map.",
                 view=view,
@@ -79,7 +76,7 @@ def _load_world_xyz(env_state: EnvState, *, view: str, step: int | None):
         return (
             None,
             None,
-            _tool_error(
+            error_payload(
                 "world_xyz_invalid",
                 "The persisted world map cannot be read.",
                 detail=str(error),
@@ -89,7 +86,7 @@ def _load_world_xyz(env_state: EnvState, *, view: str, step: int | None):
         return (
             None,
             None,
-            _tool_error(
+            error_payload(
                 "world_xyz_shape",
                 "A YAM world map must have shape [H,W,3].",
                 actual_shape=list(world.shape),
@@ -120,12 +117,12 @@ def sample_world_xyz(
     assert state is not None and world is not None
     radius = int(neighborhood)
     if radius < 0 or radius > 32:
-        payload = _tool_error(
+        payload = error_payload(
             "invalid_neighborhood", "neighborhood must be 0 through 32."
         )
         return ToolResult(data=payload)
     if not isinstance(pixels, list) or not pixels or len(pixels) > 256:
-        payload = _tool_error(
+        payload = error_payload(
             "invalid_pixels", "pixels must contain 1 to 256 [row,col] pairs."
         )
         return ToolResult(data=payload)
@@ -133,13 +130,13 @@ def sample_world_xyz(
     samples = []
     for pixel in pixels:
         if not isinstance(pixel, (list, tuple)) or len(pixel) != 2:
-            payload = _tool_error(
+            payload = error_payload(
                 "invalid_pixel", "Every pixel must be [row,col].", pixel=pixel
             )
             return ToolResult(data=payload)
         row, col = int(pixel[0]), int(pixel[1])
         if row < 0 or row >= height or col < 0 or col >= width:
-            payload = _tool_error(
+            payload = error_payload(
                 "pixel_out_of_bounds",
                 "The pixel is outside this view's world map.",
                 pixel=[row, col],
@@ -155,7 +152,7 @@ def sample_world_xyz(
         ].reshape(-1, 3)
         finite = np.isfinite(region).all(axis=1)
         if not np.any(finite):
-            payload = _tool_error(
+            payload = error_payload(
                 "no_valid_world_points",
                 "The requested pixel neighborhood has no finite xyz.",
                 pixel=[row, col],
@@ -204,14 +201,14 @@ def query_world_map(
         return ToolResult(data=payload)
     assert state is not None and world is not None
     if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-        payload = _tool_error(
+        payload = error_payload(
             "invalid_bbox", "bbox must be [row_start,col_start,row_end,col_end]."
         )
         return ToolResult(data=payload)
     row_start, col_start, row_end, col_end = map(int, bbox)
     height, width = world.shape[:2]
     if not (0 <= row_start < row_end <= height and 0 <= col_start < col_end <= width):
-        payload = _tool_error(
+        payload = error_payload(
             "bbox_out_of_bounds",
             "bbox must be a non-empty half-open region inside the view.",
             bbox=list(map(int, bbox)),
@@ -220,7 +217,7 @@ def query_world_map(
         return ToolResult(data=payload)
     limit = int(max_points)
     if limit < 1 or limit > 4096:
-        payload = _tool_error(
+        payload = error_payload(
             "invalid_max_points", "max_points must be 1 through 4096."
         )
         return ToolResult(data=payload)
@@ -228,7 +225,7 @@ def query_world_map(
     valid_mask = np.isfinite(region).all(axis=2)
     local_rows, local_cols = np.nonzero(valid_mask)
     if not len(local_rows):
-        payload = _tool_error(
+        payload = error_payload(
             "no_valid_world_points",
             "The requested region contains no finite world coordinates.",
             bbox=list(map(int, bbox)),
@@ -349,8 +346,11 @@ def view_env_state(
     try:
         record = state.get(step)
     except Exception as error:
-        payload = {"error": f"state step not available: {error}"}
-        return ToolResult(data=payload)
+        return ToolResult(
+            data=error_payload(
+                "state_unavailable", f"state step not available: {error}"
+            )
+        )
     result = {
         "step": record.step_idx,
         "terminated": record.terminated,

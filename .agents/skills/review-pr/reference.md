@@ -6,7 +6,7 @@ Checklist for step 5 of [SKILL.md](SKILL.md), ordered by finding category. Desig
 
 - [ ] **Logic**: off-by-one, inverted conditions, wrong defaults, swapped args, mutated shared state, missing locks/drains.
 - [ ] **Edge cases**: empty/`None` inputs, missing optional config, first/last step, timeout/step limit, interruption/cancellation (`ToolCancelled`), real-robot vs. simulator reset semantics.
-- [ ] **Concurrency and RPC**: cancellation of queued/active tool calls (`Toolkit._scheduler`), RPC timeouts/retries, thread safety, event-loop blocking, Dashboard vs. CLI event delivery.
+- [ ] **Concurrency and RPC**: cancellation of queued/active tool calls (`Toolkit.scheduler`), RPC timeouts/retries, thread safety, event-loop blocking, Dashboard vs. CLI event delivery.
 - [ ] **Resources and lifecycle**: orphaned subprocess daemons on startup failure, stopping borrowed external endpoints, leaked file handles/sockets/temp dirs, non-idempotent `stop()`/`close()`.
 - [ ] **Success semantics**: planner `finish` never conflated with native environment `terminated` or verifier reward.
 - [ ] **Error handling**: silent `except`, swallowed original exceptions, missing boundary validation, or over-validating internal state ([code/patterns.md](../code/patterns.md#no-unnecessary-protection-code)).

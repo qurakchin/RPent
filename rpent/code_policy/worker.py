@@ -20,16 +20,61 @@ import contextlib
 import ctypes
 import errno
 import io
-import json
 import os
 import signal
 import sys
 import traceback
-from collections.abc import Callable
 from typing import Any, BinaryIO
 
-MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+try:  # Imported as part of the package during tests and host startup.
+    from .protocol import (
+        MAX_EXCEPTION_MESSAGE_CHARS,
+        MAX_EXCEPTION_TRACEBACK_CHARS,
+        MAX_MESSAGE_BYTES,
+        OutputSnapshot,
+        ReturnError,
+        WorkerException,
+        WorkerResult,
+        encode_call,
+        encode_message,
+        encode_worker_result,
+        parse_execute,
+        parse_return,
+        read_message,
+    )
+except ImportError:  # Executed as a standalone worker script inside the sandbox.
+    from protocol import (  # type: ignore[no-redef]
+        MAX_EXCEPTION_MESSAGE_CHARS,
+        MAX_EXCEPTION_TRACEBACK_CHARS,
+        MAX_MESSAGE_BYTES,
+        OutputSnapshot,
+        ReturnError,
+        WorkerException,
+        WorkerResult,
+        encode_call,
+        encode_message,
+        encode_worker_result,
+        parse_execute,
+        parse_return,
+        read_message,
+    )
+
 MAX_OUTPUT_BYTES = 24 * 1024
+
+__all__ = [
+    "MAX_MESSAGE_BYTES",
+    "MAX_OUTPUT_BYTES",
+    "PolicyAbort",
+    "_Output",
+    "_Robot",
+    "encode_message",
+    "main",
+    "read_message",
+]
+
+
+class PolicyAbort(BaseException):
+    """Fatal host-side abort that terminates the current cell."""
 
 
 class _SeccompComparison(ctypes.Structure):
@@ -150,29 +195,6 @@ def _restrict_worker(parent_pid: int) -> None:
         seccomp.seccomp_release(context)
 
 
-def encode_message(
-    message: dict[str, Any], *, default: Callable[[Any], Any] | None = None
-) -> bytes:
-    """Encode one bounded JSON line for the host or worker."""
-    data = json.dumps(message, allow_nan=False, default=default).encode() + b"\n"
-    if len(data) > MAX_MESSAGE_BYTES:
-        raise ValueError("Code-policy message exceeds the 16 MiB limit")
-    return data
-
-
-def read_message(stream: BinaryIO) -> dict[str, Any]:
-    """Read one bounded JSON object, raising EOFError when the pipe closes."""
-    data = stream.readline(MAX_MESSAGE_BYTES + 1)
-    if not data:
-        raise EOFError("Code-policy peer closed its pipe")
-    if len(data) > MAX_MESSAGE_BYTES or not data.endswith(b"\n"):
-        raise ValueError("Invalid or oversized code-policy message")
-    message = json.loads(data)
-    if not isinstance(message, dict):
-        raise ValueError("Code-policy message must be an object")
-    return message
-
-
 class _Output(io.TextIOBase):
     def __init__(self) -> None:
         self.parts: list[str] = []
@@ -196,7 +218,7 @@ class _Output(io.TextIOBase):
 
 class _Channel:
     def __init__(self) -> None:
-        self.input = sys.stdin.buffer
+        self.input: BinaryIO = sys.stdin.buffer
         self.stdout = _Output()
         self.stderr = _Output()
         # Native libraries may write to fd 1. Keep those writes off the protocol.
@@ -209,16 +231,30 @@ class _Channel:
         self.output.flush()
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        message = {"kind": "call", "name": name, "arguments": arguments}
-        if name == "finish":
-            message.update(stdout=self.stdout.getvalue(), stderr=self.stderr.getvalue())
-        self.send(message)
+        output = (
+            OutputSnapshot(self.stdout.getvalue(), self.stderr.getvalue())
+            if name == "finish"
+            else None
+        )
+        self.output.write(
+            encode_call(name, arguments, output=output, default=_json_value)
+        )
+        self.output.flush()
         response = read_message(self.input)
-        if response.get("kind") != "return":
-            raise RuntimeError("Unexpected host response")
-        if "error" in response:
-            raise RuntimeError(response["error"])
-        return response["data"]
+        reply = parse_return(response)
+        if isinstance(reply, ReturnError):
+            if reply.fatal:
+                abort_type = (
+                    reply.type
+                    if reply.type.isidentifier() and not reply.type.startswith("__")
+                    else "PolicyAbort"
+                )
+                abort_class = type(abort_type, (PolicyAbort,), {})
+                raise abort_class(reply.message)
+            raise RuntimeError(
+                f"{reply.type}: {reply.message}" if reply.type else reply.message
+            )
+        return reply
 
 
 def _json_value(value: Any) -> Any:
@@ -235,7 +271,7 @@ def _json_value(value: Any) -> Any:
 class _Robot:
     """Resolve registered tool names without robot-specific wrappers."""
 
-    def __init__(self, channel: _Channel, names: list[str]) -> None:
+    def __init__(self, channel: _Channel, names: tuple[str, ...]) -> None:
         self._channel = channel
         self._names = frozenset(names)
 
@@ -269,28 +305,31 @@ def main() -> None:
             message = read_message(channel.input)
         except EOFError:
             return
-        if message.get("kind") != "execute":
-            raise ValueError("Expected a Python execution request")
+        request = parse_execute(message)
         channel.stdout, channel.stderr = _Output(), _Output()
-        namespace["robo"] = _Robot(channel, message["tools"])
-        result: dict[str, Any] = {"exception": None}
+        namespace["robo"] = _Robot(channel, request.tools)
+        exception: WorkerException | None = None
         with (
             contextlib.redirect_stdout(channel.stdout),
             contextlib.redirect_stderr(channel.stderr),
         ):
             try:
-                filename = message["filename"]
-                exec(compile(message["code"], filename, "exec"), namespace)
+                exec(compile(request.code, request.filename, "exec"), namespace)
             except BaseException as exc:
-                result["exception"] = {
-                    "type": type(exc).__name__,
-                    "message": str(exc)[:8000],
-                    "traceback": traceback.format_exc(limit=12)[-16000:],
-                }
-        result.update(
-            stdout=channel.stdout.getvalue(), stderr=channel.stderr.getvalue()
+                exception = WorkerException(
+                    type=type(exc).__name__,
+                    message=str(exc)[:MAX_EXCEPTION_MESSAGE_CHARS],
+                    traceback=traceback.format_exc(limit=12)[
+                        -MAX_EXCEPTION_TRACEBACK_CHARS:
+                    ],
+                )
+        result = WorkerResult(
+            stdout=channel.stdout.getvalue(),
+            stderr=channel.stderr.getvalue(),
+            exception=exception,
         )
-        channel.send({"kind": "result", "result": result})
+        channel.output.write(encode_worker_result(result))
+        channel.output.flush()
 
 
 if __name__ == "__main__":

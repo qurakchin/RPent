@@ -291,7 +291,7 @@ def _primitives(env: FakeEnv, *, model=None, check_cancelled=lambda: None):
 
 
 def _tool_names(toolkit: DualFrankaToolkit) -> set[str]:
-    return set(toolkit._tools)
+    return set(toolkit.tool_names())
 
 
 def test_scene_reset_is_required_in_both_modes(

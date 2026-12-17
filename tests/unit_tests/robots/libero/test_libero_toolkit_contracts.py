@@ -238,7 +238,7 @@ def test_generic_localization_is_registered_with_libero_observations(
     assert {"back_project", "segment"} <= _readonly_names(tk)
     if enabled:
         assert "geometry" in _readonly_names(tk)
-        schema = tk._tools["geometry"].input_schema["properties"]
+        schema = tk.get_tool("geometry").input_schema["properties"]
         assert set(schema) == {
             "query",
             "camera",

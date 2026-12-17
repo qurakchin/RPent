@@ -72,7 +72,7 @@ class FrankaToolkit(Toolkit):
             result=None,
             elapsed_s=None,
         )
-        self._publish_step(record)
+        self.publish_step(record)
 
     def _register_tools(self) -> None:
         self.add_tools(iter_tools(self._primitives))
@@ -94,7 +94,7 @@ class FrankaToolkit(Toolkit):
             result={"ok": True},
             elapsed_s=0.0,
         )
-        self._publish_step(record)
+        self.publish_step(record)
 
     def get_env_state(
         self,
