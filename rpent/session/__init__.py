@@ -18,6 +18,7 @@ from rpent.session.base import EnvState, StepRecord
 from rpent.session.records import (
     ActionRecord,
     ArtifactRef,
+    CodeCellRecord,
     DataRef,
     DataValue,
     MissingInfo,
@@ -32,6 +33,7 @@ from rpent.session.records import (
 __all__ = [
     "ActionRecord",
     "ArtifactRef",
+    "CodeCellRecord",
     "DataRef",
     "DataValue",
     "EnvState",

@@ -37,6 +37,7 @@ import numpy as np
 from rpent.session.records import (
     ActionRecord,
     ArtifactRef,
+    CodeCellRecord,
     DataRef,
     MissingInfo,
     ObservationRecord,
@@ -123,7 +124,8 @@ class EnvState:
         self._observations: dict[str, ObservationRecord] = {}
         self._actions: dict[str, ActionRecord] = {}
         self._predictions: dict[str, PredictionRecord] = {}
-        self._id_counters = dict.fromkeys(("P", "T", "O", "A", "V"), 0)
+        self._code_cells: dict[str, CodeCellRecord] = {}
+        self._id_counters = dict.fromkeys(("P", "T", "O", "A", "V", "C"), 0)
         self.reset()
 
     # -- private file resolution -----------------------------------------
@@ -225,7 +227,7 @@ class EnvState:
             raise RuntimeError("task is not running")
         return self._task
 
-    def _new_record_id(self, kind: Literal["P", "T", "O", "A", "V"]) -> str:
+    def _new_record_id(self, kind: Literal["P", "T", "O", "A", "V", "C"]) -> str:
         """Allocate an ID while holding the records lock."""
         self._id_counters[kind] += 1
         return f"{kind}{self._id_counters[kind]}"
@@ -415,6 +417,43 @@ class EnvState:
             )
             self._predictions[record.prediction_id] = record
             return record.prediction_id
+
+    def register_code_cell(
+        self,
+        *,
+        cell: int,
+        tool_call_id: str | None,
+        child_tool_call_ids: list[str],
+        status: Literal["completed", "timed_out", "cancelled", "failed"],
+        source: Payload,
+        outcome: Payload,
+        started_at: datetime,
+        ended_at: datetime,
+        missing: dict[str, MissingInfo] | None = None,
+    ) -> str:
+        """Register one Python cell, linking it to its primitive tool calls.
+
+        The caller must run this while a task is running; the guard below is a
+        contract assertion, not the admission check for taskless callers.
+        """
+        with self._records_lock:
+            self._running_task()
+            record = copy.deepcopy(
+                CodeCellRecord(
+                    cell_id=self._new_record_id("C"),
+                    cell=cell,
+                    tool_call_id=tool_call_id,
+                    child_tool_call_ids=list(child_tool_call_ids),
+                    status=status,
+                    source=source,
+                    outcome=outcome,
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    missing=missing or {},
+                )
+            )
+            self._code_cells[record.cell_id] = record
+            return record.cell_id
 
     # -- task record updates --------------------------------------------
 
@@ -611,6 +650,11 @@ class EnvState:
         with self._records_lock:
             return copy.deepcopy(list(self._predictions.values()))
 
+    def code_cell_records(self) -> list[CodeCellRecord]:
+        """Return Python cell snapshots in registration order."""
+        with self._records_lock:
+            return copy.deepcopy(list(self._code_cells.values()))
+
     # -- trajectory storage ---------------------------------------------
 
     @property
@@ -667,6 +711,7 @@ class EnvState:
         unlinked_tool_calls = [
             call for call in self._tool_calls.values() if call.planner_id is None
         ]
+        code_cells = list(self._code_cells.values())
         reserved_paths: set[Path] = set()
         byte_artifacts: dict[str, ArtifactRef] = {}
         attachment_count = 0
@@ -688,6 +733,7 @@ class EnvState:
         for planner in self._planners.values():
             reserve_artifacts(planner)
         reserve_artifacts(unlinked_tool_calls)
+        reserve_artifacts(code_cells)
         for observation in self._observations.values():
             reserve_artifacts(observation)
         for action in self._actions.values():
@@ -838,6 +884,8 @@ class EnvState:
         ]
         if unlinked_tool_calls:
             record_files.append(("unlinked_tool_calls.jsonl", unlinked_tool_calls, ()))
+        if code_cells:
+            record_files.append(("code_cells.jsonl", code_cells, ()))
         for filename, records, sides in record_files:
             with self._write_trajectory_file(root / filename) as file:
                 for record in records:

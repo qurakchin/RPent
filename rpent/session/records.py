@@ -189,3 +189,23 @@ class PredictionRecord:
     instruction: str
     action_ids: list[str]
     missing: dict[str, MissingInfo] = field(default_factory=dict)
+
+
+@dataclass
+class CodeCellRecord:
+    """One Python cell execution and the primitive tool calls it issued.
+
+    ``child_tool_call_ids`` follows dispatch order within the cell. ``status``
+    is derived once at the code-policy registration point.
+    """
+
+    cell_id: str
+    cell: int
+    tool_call_id: str | None  # The python() call; None without a capture.
+    child_tool_call_ids: list[str]
+    source: Payload
+    outcome: Payload
+    status: Literal["completed", "timed_out", "cancelled", "failed"]
+    started_at: datetime
+    ended_at: datetime
+    missing: dict[str, MissingInfo] = field(default_factory=dict)
