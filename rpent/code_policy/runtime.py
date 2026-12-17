@@ -32,6 +32,20 @@ MAX_SOURCE_BYTES = 64 * 1024
 MAX_STARTUP_DIAGNOSTIC_BYTES = 4096
 
 
+def _copy_result_payload(target: dict[str, Any], payload: Any) -> None:
+    """Copy only known result fields from a worker message into the cell result."""
+    if not isinstance(payload, dict):
+        raise ValueError("Python worker result must be an object")
+    stdout = payload.get("stdout")
+    stderr = payload.get("stderr")
+    exception = payload.get("exception")
+    if not isinstance(stdout, str) or not isinstance(stderr, str):
+        raise ValueError("Python worker output fields must be strings")
+    if exception is not None and not isinstance(exception, dict):
+        raise ValueError("Python worker exception must be an object or null")
+    target.update(stdout=stdout, stderr=stderr, exception=exception)
+
+
 class _State(enum.Enum):
     IDLE = "idle"
     RUNNING = "running"
@@ -224,14 +238,14 @@ class CodeSession:
                 message = read_message(process.stdout)
                 self._raise_if_interrupted()
                 if message.get("kind") == "result":
-                    result.update(message["result"])
+                    _copy_result_payload(result, message.get("result"))
                     break
                 if message.get("kind") != "call":
                     raise ValueError("Unexpected Python worker message")
                 response = self._call(message)
                 if response is None:
                     finished = True
-                    result.update(stdout=message["stdout"], stderr=message["stderr"])
+                    _copy_result_payload(result, message)
                     break
                 process.stdin.write(response)
                 process.stdin.flush()

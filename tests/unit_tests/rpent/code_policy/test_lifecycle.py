@@ -3,7 +3,9 @@
 
 """Persistent Python execution and cancellation across a real child process."""
 
+import io
 import json
+import os
 import socket
 import sys
 import sysconfig
@@ -19,6 +21,13 @@ import pytest
 from rpent.cli.policy import planner_policy
 from rpent.code_policy import runtime, sandbox
 from rpent.code_policy.runtime import CodeSession
+from rpent.code_policy.worker import (
+    MAX_MESSAGE_BYTES,
+    MAX_OUTPUT_BYTES,
+    _Output,
+    encode_message,
+    read_message,
+)
 from rpent.code_policy.toolkit import CodePolicyTools
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
@@ -705,3 +714,141 @@ def test_resume_during_active_drain_keeps_inner_toolkit_paused(tmp_path, monkeyp
     finally:
         provider.close()
         robot.close()
+
+
+def test_close_resumes_borrowed_robot_after_drain_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _BlockingToolkit(tmp_path / "robot")
+    original_cancel = robot.cancel_active_and_wait
+
+    def failing_cancel():
+        original_cancel()
+        raise RuntimeError("robot stop failed")
+
+    robot.cancel_active_and_wait = failing_cancel
+    provider = CodePolicyTools(robot, output_dir=tmp_path)
+
+    class InterruptingSession:
+        def cancel(self):
+            provider._stop_robot()
+
+        def resume(self):
+            pass
+
+        def close(self):
+            pass
+
+    provider._session = InterruptingSession()
+    try:
+        with pytest.raises(RuntimeError, match="Code-policy robot cancellation failed"):
+            provider.close()
+        assert robot.execute_tool("move", {"distance": 1}).data == {"distance": 1}
+    finally:
+        robot.cancel_active_and_wait = original_cancel
+        robot.close()
+
+
+@pytest.mark.parametrize(
+    ("worker_result", "expected_exception"),
+    [
+        (
+            {"stdout": "ok\n", "stderr": "", "exception": None,
+             "interrupted": True, "cell": 999, "extra": "ignored"},
+            None,
+        ),
+        (
+            {"stdout": 7, "stderr": "", "exception": None},
+            "ValueError",
+        ),
+    ],
+)
+def test_worker_result_only_accepts_known_schema_fields(
+    tmp_path, monkeypatch, worker_result, expected_exception
+):
+    script = (
+        "import json, sys\n"
+        "print(json.dumps({'kind': 'ready'}), flush=True)\n"
+        "assert json.loads(sys.stdin.readline())['kind'] == 'execute'\n"
+        f"print(json.dumps({{'kind': 'result', 'result': {worker_result!r}}}), flush=True)\n"
+        "sys.stdin.readline()\n"
+    )
+    monkeypatch.setattr(
+        runtime,
+        "worker_command",
+        lambda scratch: ([sys.executable, "-u", "-c", script], dict(os.environ)),
+    )
+    session = CodeSession(tools=[], dispatch=lambda *_: {}, workspace=tmp_path)
+    try:
+        result = session.execute("print('ok')", timeout_s=3)
+    finally:
+        session.close()
+    if expected_exception is None:
+        assert result["stdout"] == "ok\n"
+        assert result["stderr"] == ""
+        assert result["exception"] is None
+        assert result["interrupted"] is False
+        assert result["cell"] == 1
+        assert "extra" not in result
+    else:
+        assert result["interrupted"] is True
+        assert result["exception"]["type"] == expected_exception
+        assert result["exception"]["message"] == "Python worker output fields must be strings"
+
+
+def test_operator_tool_call_is_audited(tmp_path, monkeypatch):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+
+    class OperatorToolkit(_BlockingToolkit):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.add_tool(self.request_scene_reset)
+
+        @tool
+        def request_scene_reset(self, reason: str = "") -> ToolResult:
+            return ToolResult(data={"ok": True, "reason": reason})
+
+    robot = OperatorToolkit(tmp_path / "robot")
+    provider = CodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        result = provider.execute_tool(
+            "request_scene_reset", {"reason": "audit check"}
+        )
+        assert result.data == {"ok": True, "reason": "audit check"}
+        entries = [
+            json.loads(line)
+            for line in (tmp_path / "code_policy" / "calls.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ]
+        assert len(entries) == 1
+        assert entries[0]["tool"] == "request_scene_reset"
+        assert entries[0]["arguments"] == {"reason": "audit check"}
+        assert entries[0]["result"] == {"ok": True, "reason": "audit check"}
+        assert entries[0]["cell"] == 0
+        assert "elapsed_s" in entries[0]
+    finally:
+        provider.close()
+        robot.close()
+
+
+def test_worker_message_and_output_boundaries():
+    encoded = encode_message({"text": "ok"})
+    assert read_message(io.BytesIO(encoded)) == {"text": "ok"}
+    with pytest.raises(EOFError):
+        read_message(io.BytesIO(b""))
+    with pytest.raises(ValueError, match="Invalid or oversized"):
+        read_message(io.BytesIO(b"{}"))
+    with pytest.raises(ValueError, match="must be an object"):
+        read_message(io.BytesIO(b"[]\n"))
+    with pytest.raises(ValueError, match="16 MiB"):
+        encode_message({"text": "x" * MAX_MESSAGE_BYTES})
+
+    output = _Output()
+    assert output.write("é" * (MAX_OUTPUT_BYTES // 2)) == MAX_OUTPUT_BYTES // 2
+    assert output.getvalue() == "é" * (MAX_OUTPUT_BYTES // 2)
+    assert not output.truncated
+    output.write("x")
+    assert output.truncated
+    text = output.getvalue()
+    assert text.endswith("\n[output truncated]")
+    assert text.count("x") == 0

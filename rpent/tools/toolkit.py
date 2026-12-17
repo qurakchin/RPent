@@ -102,6 +102,7 @@ class _Scheduler:
         self.closed = False
         self.limit: int | None = None
         self.calls = 0
+        self.drain_incomplete = False
 
     def acquire(
         self, *, readonly: bool, count_tool_call: bool = True
@@ -162,12 +163,26 @@ class _Scheduler:
                 call._cancel_callbacks.clear()
             self.condition.notify_all()
         for callback in callbacks:
-            callback()
+            try:
+                callback()
+            except Exception:
+                logger.exception("Cancellation callback failed")
         return calls
 
-    def wait(self, calls: list[_ToolOperation]) -> None:
+    def wait(self, calls: list[_ToolOperation], *, timeout: float | None = None) -> bool:
+        """Wait for cancelled or queued calls to settle; return False on timeout."""
         with self.condition:
-            self.condition.wait_for(lambda: all(call.done for call in calls))
+            drained = self.condition.wait_for(
+                lambda: all(call.done for call in calls), timeout=timeout
+            )
+            if not drained:
+                self.drain_incomplete = True
+        if not drained:
+            logger.warning(
+                "Timed out waiting for %d tool operation(s) to drain",
+                sum(not call.done for call in calls),
+            )
+        return drained
 
     def resume(self) -> None:
         with self.condition:
@@ -230,6 +245,7 @@ class Toolkit:
         if tool._unbound_method:
             raise TypeError("Register an instance's tool method, not an unbound method")
         if tool.requires_action_model and not self._action_model_available:
+            logger.info("Skipping tool %s: action model is unavailable", tool.name)
             return
         if tool.name in self._tools and not replace:
             raise ValueError(f"Tool already registered: {tool.name}")
@@ -359,12 +375,24 @@ class Toolkit:
                 and self._scheduler.calls >= self._scheduler.limit
             )
 
-    def wait_for_calls(self) -> None:
-        """Drain admitted operations without cancelling them."""
+    def wait_for_calls(self, *, timeout: float | None = None) -> bool:
+        """Drain admitted operations without cancelling them; return False on timeout."""
         with self._scheduler.condition:
-            self._scheduler.condition.wait_for(
-                lambda: not self._scheduler.active and not self._scheduler.pending
+            drained = self._scheduler.condition.wait_for(
+                lambda: not self._scheduler.active and not self._scheduler.pending,
+                timeout=timeout,
             )
+            if not drained:
+                self._scheduler.drain_incomplete = True
+        if not drained:
+            logger.warning("Timed out waiting for toolkit operations to drain")
+        return drained
+
+    @property
+    def drain_incomplete(self) -> bool:
+        """Whether a bounded drain wait previously timed out."""
+        with self._scheduler.condition:
+            return self._scheduler.drain_incomplete
 
     @contextmanager
     def tool_operation(self, *, readonly: bool) -> Iterator[None]:

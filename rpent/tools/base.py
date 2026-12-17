@@ -51,7 +51,13 @@ def finish_payload(
 
 @dataclass
 class ToolResult:
-    """Tool payload and PNG images; errors stay in the payload's ``error`` key."""
+    """Tool payload and PNG images; errors stay in the payload's ``error`` key.
+
+    ``error`` has two accepted shapes: a plain string from Toolkit dispatch
+    diagnostics, or a structured object from :func:`tool_error`. Consumers must
+    treat any non-None ``error`` as failure (see :attr:`is_error`), and
+    :func:`finish_payload` rejects both when deciding a task verdict.
+    """
 
     data: dict[str, Any] = field(default_factory=dict)
     images: list[bytes] = field(default_factory=list)
@@ -82,7 +88,11 @@ class ToolResult:
 
 
 def tool_error(code: str, message: str, **details: Any) -> ToolResult:
-    """Build a structured tool error with a code, message, and optional details."""
+    """Build a structured tool error with a code, message, and optional details.
+
+    ``ToolResult.error`` also accepts Toolkit's plain diagnostic string; see
+    :class:`ToolResult` for the shared failure contract.
+    """
     return ToolResult(
         data={
             "error": {"code": code, "message": message, **details},

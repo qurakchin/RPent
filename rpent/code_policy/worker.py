@@ -104,6 +104,20 @@ def _restrict_worker(parent_pid: int) -> None:
             "rt_tgsigqueueinfo",
         ):
             deny(syscall, errno.EPERM)
+        for syscall in (
+            "bpf",
+            "personality",
+            "keyctl",
+            "add_key",
+            "request_key",
+            "mount",
+            "init_module",
+            "delete_module",
+            "kexec_load",
+            "acct",
+            "syslog",
+        ):
+            deny(syscall, errno.EPERM)
         # Landlock does not restrict file metadata changes.
         for syscall in (
             "chmod",

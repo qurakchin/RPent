@@ -191,3 +191,38 @@ def test_overlapping_cancellations_wait_for_the_same_call(scheduled):
         future.result(timeout=3)
     toolkit.resume_calls()
     assert not toolkit.execute_tool("read", {"label": "read1"}).is_error
+
+
+def test_cancel_isolates_callback_failures(scheduled):
+    toolkit, _ = scheduled
+    first = toolkit._scheduler.acquire(readonly=True)
+    second = toolkit._scheduler.acquire(readonly=True)
+    invoked = []
+
+    def fail():
+        invoked.append("first")
+        raise RuntimeError("cancellation hook failed")
+
+    first.on_cancel(fail)
+    second.on_cancel(lambda: invoked.append("second"))
+    try:
+        toolkit._scheduler.cancel()
+    finally:
+        toolkit._scheduler.release(first)
+        toolkit._scheduler.release(second)
+    assert sorted(invoked) == ["first", "second"]
+    toolkit.resume_calls()
+
+
+def test_bounded_wait_reports_incomplete_drain(scheduled):
+    toolkit, pool = scheduled
+    active = submit(pool, toolkit, "read1")
+    assert toolkit.entered["read1"].wait(3)
+    cancelled = toolkit._scheduler.cancel()
+    assert toolkit._scheduler.wait(cancelled, timeout=0.01) is False
+    assert toolkit.drain_incomplete is True
+    assert toolkit.wait_for_calls(timeout=0.01) is False
+    toolkit.release_all()
+    assert toolkit._scheduler.wait(cancelled, timeout=3) is True
+    assert active.result(timeout=3).data["code"] == "tool_cancelled"
+    assert toolkit.drain_incomplete is True

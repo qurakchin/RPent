@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -31,6 +32,9 @@ from rpent.session import Payload
 from rpent.session.env_capture import ToolCallCapture, current_tool_call
 from rpent.tools.base import Tool, ToolResult, finish_payload, tool
 from rpent.tools.toolkit import ToolCancelled, Toolkit, ToolLimitExceeded
+from rpent.utils.logging import get_logger
+
+logger = get_logger("code_policy")
 
 MEMORY_TOOLS = frozenset({"read_text_file", "write_text_file", "list_dir"})
 # Operator requests wait for a person, which can outlast a cell's time limit.
@@ -47,6 +51,15 @@ class CodePolicyTools(Toolkit):
     retains its own validation, observation capture and cancellation semantics.
     A worker timeout or crash resumes automatically once the robot drains; an
     external stop waits for ``resume_calls``.
+
+    Tool declarations are snapshotted when this object is constructed: later
+    ``add_tool`` calls on the borrowed robot toolkit are neither exposed through
+    ``robo`` nor rechecked for collisions with the ``python`` name.
+
+    ``_cancel_error`` is a safety latch: if stopping the borrowed robot raises,
+    it is retained permanently and later resumes fail rather than clearing a
+    stop whose physical effect is unknown. The error message is raised only
+    after the failed stop has been observed.
     """
 
     # The borrowed toolkit captures observations for each robot call.
@@ -130,10 +143,15 @@ class CodePolicyTools(Toolkit):
             finished=verdict is not None,
         )
         result_path = self._output_dir / f"cell_{result['cell']:06d}.json"
-        result_path.write_text(
-            json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n",
-            encoding="utf-8",
-        )
+        temporary = result_path.with_name(f".{result_path.name}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temporary, result_path)
+        finally:
+            temporary.unlink(missing_ok=True)
         if verdict is not None:
             # Planners end on the finish payload; later cells are rejected.
             self._scheduler.cancel(close=True)
@@ -150,28 +168,50 @@ class CodePolicyTools(Toolkit):
             self._resume(external=False)
         return result
 
+    def _append_call_entry(self, entry: dict[str, Any]) -> None:
+        with (self._output_dir / "calls.jsonl").open("a", encoding="utf-8") as file:
+            file.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+
     def _execute_operator_tool(
         self, name: str, input_dict: dict[str, Any]
     ) -> ToolResult:
+        started = time.perf_counter()
+        entry: dict[str, Any] = {
+            "cell": self._session.cell,
+            "call": self._calls,
+            "tool": name,
+            "arguments": input_dict,
+        }
         try:
-            self._tools[name].args_schema.model_validate(input_dict, strict=True)
-        except ValidationError:
-            return self._toolkit.execute_tool(name, input_dict)
-        try:
-            with self.tool_operation(readonly=False):
-                self.raise_if_cancelled()
+            try:
+                self._tools[name].args_schema.model_validate(input_dict, strict=True)
+            except ValidationError:
                 result = self._toolkit.execute_tool(name, input_dict)
-        except ToolLimitExceeded as exc:
-            return ToolResult(data={"error": str(exc), "code": "tool_limit"})
-        except ToolCancelled as exc:
-            return ToolResult(
-                data={
-                    "error": str(exc),
-                    "code": "tool_cancelled",
-                    "interrupted": True,
-                }
-            )
-        return result if self._include_images else replace(result, images=[])
+            else:
+                try:
+                    with self.tool_operation(readonly=False):
+                        self.raise_if_cancelled()
+                        result = self._toolkit.execute_tool(name, input_dict)
+                except ToolLimitExceeded as exc:
+                    result = ToolResult(
+                        data={"error": str(exc), "code": "tool_limit"}
+                    )
+                except ToolCancelled as exc:
+                    result = ToolResult(
+                        data={
+                            "error": str(exc),
+                            "code": "tool_cancelled",
+                            "interrupted": True,
+                        }
+                    )
+            entry["result"] = result.to_dict()
+            return result if self._include_images else replace(result, images=[])
+        except Exception as exc:
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            entry["elapsed_s"] = time.perf_counter() - started
+            self._append_call_entry(entry)
 
     def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
         with self._scheduler.condition:
@@ -216,8 +256,7 @@ class CodePolicyTools(Toolkit):
             raise
         finally:
             entry["elapsed_s"] = time.perf_counter() - started
-            with (self._output_dir / "calls.jsonl").open("a", encoding="utf-8") as file:
-                file.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+            self._append_call_entry(entry)
 
     def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         parent = current_tool_call.get()
@@ -291,6 +330,8 @@ class CodePolicyTools(Toolkit):
             if self._cancel_error is not None:
                 raise RuntimeError("Robot cancellation failed") from self._cancel_error
             self._session.resume()
+            # Defensive repeated check: session.resume must not arm a new
+            # cancellation, but keep the invariant explicit until verified.
             if self._cancel_error is not None:
                 raise RuntimeError("Robot cancellation failed") from self._cancel_error
             self._toolkit.resume_calls()
@@ -303,6 +344,13 @@ class CodePolicyTools(Toolkit):
         try:
             self.cancel_active_and_wait()
         finally:
-            self._session.close()
-        # The original toolkit remains available to operator verdict/recipe hooks.
-        self._toolkit.resume_calls()
+            try:
+                self._session.close()
+            finally:
+                # The original toolkit remains available to operator verdict/recipe hooks.
+                try:
+                    self._toolkit.resume_calls()
+                except Exception:
+                    logger.exception(
+                        "Failed to resume the borrowed robot toolkit during close"
+                    )
