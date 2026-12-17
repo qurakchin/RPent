@@ -3,6 +3,7 @@
 
 """Persistent Python execution and cancellation across a real child process."""
 
+import asyncio
 import json
 import socket
 import sys
@@ -11,6 +12,7 @@ import threading
 import time
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +27,7 @@ from rpent.memory import MemoryManager
 from rpent.prompt.code_policy import code_policy_api_reference
 from rpent.robots.prompt_bundle import PromptBundle
 from rpent.session import EnvState, Payload
-from rpent.session.env_capture import ToolCallCapture
+from rpent.session.env_capture import ToolCallCapture, current_tool_call
 from rpent.tools import Toolkit, ToolResult, tool
 from rpent.utils import logging as logging_module
 
@@ -417,11 +419,11 @@ def test_timeout_discards_already_queued_cells(policy):
 
 
 @pytest.mark.parametrize("include_images", [False, True])
-def test_python_returns_finish_without_closing_borrowed_robot(
-    policy, include_images, tmp_path
-):
+def test_python_returns_finish_without_closing_borrowed_robot(policy, include_images):
     provider, robot = policy
     provider._include_images = include_images
+    state = robot.state
+    state.start_task(instruction="Finish once.", config=Payload("test", {}))
     assert _run(provider, "x = 1")["exception"] is None
     provider._timeout_s = 1
     code = (
@@ -436,10 +438,12 @@ def test_python_returns_finish_without_closing_borrowed_robot(
     assert result.data == {"_finish": True}
     assert result.images == ([b"observation"] if include_images else [])
     assert robot.observations == [{"action": "finish"}]
-    cell_path = tmp_path / "code_policy" / "cell_000002.json"
-    cell = json.loads(cell_path.read_text(encoding="utf-8"))
-    assert cell["finished"] and not cell["timed_out"]
-    assert cell["stdout"] == "before finish\n"
+    # The finish cell keeps its full output in the session record track.
+    cell = state.code_cell_records()[-1]
+    assert cell.status == "completed"
+    assert cell.outcome.data["finished"] is True
+    assert cell.outcome.data["timed_out"] is False
+    assert cell.outcome.data["stdout"] == "before finish\n"
     assert _run(provider, "x = 2")["code"] == "tool_cancelled"
     provider.close()
     assert not robot.execute_tool("move", {"distance": 1}).is_error
@@ -642,6 +646,8 @@ def test_timeout_during_finish_keeps_cell_record_and_planner_result_consistent(
 
     robot.add_tool(slow_finish, replace=True)
     provider = CodePolicyTools(robot, output_dir=tmp_path, timeout_s=0.2)
+    state = robot.state
+    state.start_task(instruction="Finish slowly.", config=Payload("test", {}))
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             running = pool.submit(
@@ -661,13 +667,12 @@ def test_timeout_during_finish_keeps_cell_record_and_planner_result_consistent(
         assert result.data["finished"] is False
         assert result.data["exception"]["type"] == "TimeoutError"
 
-        cell = json.loads(
-            (tmp_path / "code_policy" / "cell_000001.json").read_text(encoding="utf-8")
-        )
-        assert cell["finished"] is False
-        assert cell["interrupted"] is True
-        assert cell["timed_out"] is True
-        assert cell["exception"]["type"] == "TimeoutError"
+        cell = state.code_cell_records()[-1]
+        assert cell.status == "timed_out"
+        assert cell.outcome.data["finished"] is False
+        assert cell.outcome.data["interrupted"] is True
+        assert cell.outcome.data["timed_out"] is True
+        assert cell.outcome.data["exception"]["type"] == "TimeoutError"
 
         follow_up = provider.execute_tool("python", {"code": "print(42)"})
         assert follow_up.data["stdout"] == "42\n"
@@ -705,3 +710,158 @@ def test_resume_during_active_drain_keeps_inner_toolkit_paused(tmp_path, monkeyp
     finally:
         provider.close()
         robot.close()
+
+
+def test_code_cell_records_roundtrip_and_empty_gate(tmp_path):
+    state = EnvState(tmp_path / "state")
+    state.start_task(instruction="Cells.", config=Payload("test", {}))
+    call_id = state.register_tool_call(
+        planner_id=None, name="move", arguments=Payload("test", {})
+    )
+    now = datetime.now(timezone.utc)
+    cell_id = state.register_code_cell(
+        cell=1,
+        tool_call_id=None,
+        child_tool_call_ids=[call_id],
+        status="completed",
+        source=Payload(
+            "rpent.code_cell_source",
+            {"code": "robo.move(distance=1)"},
+            completeness="complete",
+        ),
+        outcome=Payload(
+            "rpent.code_cell_result", {"stdout": ""}, completeness="complete"
+        ),
+        started_at=now,
+        ended_at=now,
+    )
+    assert cell_id == "C1"
+    state.end_task(status="completed", stop_reason="test")
+    root = state.save_planner_trajectory()
+    lines = (root / "code_cells.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    saved = json.loads(lines[0])
+    assert saved["cell_id"] == "C1"
+    assert saved["status"] == "completed"
+    assert saved["source"]["data"]["code"] == "robo.move(distance=1)"
+    assert saved["child_tool_call_ids"] == [call_id]
+
+    empty = EnvState(tmp_path / "empty")
+    empty.start_task(instruction="No cells.", config=Payload("test", {}))
+    empty.end_task(status="completed", stop_reason="test")
+    empty_root = empty.save_planner_trajectory()
+    assert not (empty_root / "code_cells.jsonl").exists()
+
+
+def test_parentless_python_call_records_unlinked_children(policy):
+    provider, robot = policy
+    state = robot.state
+    state.start_task(instruction="Move once.", config=Payload("test", {}))
+    result = _run(provider, "print(robo.move(distance=1))")
+    assert result["exception"] is None
+    cells = state.code_cell_records()
+    assert len(cells) == 1
+    assert cells[0].tool_call_id is None
+    assert cells[0].status == "completed"
+    children = state.tool_call_records()
+    assert children[0].planner_id is None
+    assert [call.tool_call_id for call in children] == cells[0].child_tool_call_ids
+
+
+def test_python_without_task_records_nothing_and_writes_no_private_track(
+    policy, tmp_path
+):
+    provider, robot = policy
+    result = _run(provider, "robo.move(distance=1)")
+    assert result["exception"] is None
+    assert robot.state.code_cell_records() == []
+    assert robot.state.tool_call_records() == []
+    code_dir = tmp_path / "code_policy"
+    assert not list(code_dir.glob("cell_*.json"))
+    assert not (code_dir / "calls.jsonl").exists()
+    # The cell source stays a sandbox runtime file under scratch/.
+    assert (code_dir / "scratch" / "cell_000001.py").exists()
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [("while True: pass", "timed_out"), ("import os; os._exit(2)", "failed")],
+)
+def test_cell_status_derivation_covers_interrupted_outcomes(policy, code, status):
+    provider, _ = policy
+    provider._timeout_s = 0.5
+    provider.state.start_task(instruction="Interrupt.", config=Payload("test", {}))
+    _run(provider, code)
+    cell = provider.state.code_cell_records()[-1]
+    assert cell.status == status
+
+
+def test_robot_side_interrupt_marks_cell_cancelled_and_stop_external(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _BlockingToolkit(tmp_path / "robot")
+
+    @tool
+    def halt() -> ToolResult:
+        return ToolResult(data={"interrupted": True})
+
+    robot.add_tool(halt)
+    provider = CodePolicyTools(robot, output_dir=tmp_path)
+    try:
+        provider.state.start_task(instruction="Halt.", config=Payload("test", {}))
+        result = _run(provider, "robo.halt()")
+        assert result["interrupted"] is True
+        assert provider._stop == "external"
+        cell = provider.state.code_cell_records()[-1]
+        assert cell.status == "cancelled"
+    finally:
+        provider.close()
+        robot.close()
+
+
+def test_internal_stop_yields_to_external_stop_without_auto_resume(policy):
+    provider, _ = policy
+    provider._stop_robot()
+    assert provider._stop == "internal"
+    provider._resume(external=False)
+    assert provider._stop is None
+    provider.cancel_active_and_wait()
+    assert provider._stop == "external"
+    provider._resume(external=False)
+    assert provider._stop == "external"
+    provider.resume_calls()
+    assert provider._stop is None
+
+
+def test_python_result_payload_keys_are_frozen(policy):
+    provider, _ = policy
+    result = _run(provider, "print('x')")
+    assert set(result) == {
+        "stdout",
+        "stderr",
+        "exception",
+        "interrupted",
+        "timed_out",
+        "namespace_reset",
+        "cell",
+        "source_file",
+        "elapsed_s",
+        "primitive_call_count",
+        "last_tool_result",
+        "finished",
+    }
+
+
+def test_capture_context_propagates_through_to_thread(tmp_path):
+    state = EnvState(tmp_path / "state")
+    state.start_task(instruction="Bind.", config=Payload("test", {}))
+    call_id = state.register_tool_call(
+        planner_id=None, name="move", arguments=Payload("test", {})
+    )
+
+    async def scenario():
+        with ToolCallCapture(state, call_id).bind():
+            return await asyncio.to_thread(current_tool_call.get)
+
+    assert asyncio.run(scenario()).tool_call_id == call_id
