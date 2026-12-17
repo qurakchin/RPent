@@ -43,7 +43,7 @@ Code as Policy 模式适用于 RPent 支持的任意仿真环境或真实机器�
 
 先查看 :doc:`../get_started/quickstart` 中的 GPU 要求，按前两步安装 LIBERO-PRO 并下载仿真资源和模型权重；接着在同一个虚拟环境中配置 :ref:`Codex <planner-codex>`\ ，运行 ``rpent-check-llm --planner codex`` 确认连通。
 
-以下命令运行 Object Swap 套件的任务 2（seed 0）。运行后，RPent 会自动启动 LIBERO-PRO、Pi0.5 和 SAM3 服务，并把规划器提交的代码与工具调用记录保存到 ``./runs/code-as-policy/code_policy/``\ 。每次运行请用 ``--output-dir`` 指定新的输出目录。
+以下命令运行 Object Swap 套件的任务 2（seed 0）。运行后，RPent 会自动启动 LIBERO-PRO、Pi0.5 和 SAM3 服务，并把本次运行产物保存到 ``./runs/code-as-policy/``\ 。每次运行请用 ``--output-dir`` 指定新的输出目录。
 
 .. code-block:: bash
 
@@ -60,13 +60,12 @@ Code as Policy 模式适用于 RPent 支持的任意仿真环境或真实机器�
 
 查看输出目录下的 ``transcript_*.json``\ ，其中 ``environment_success`` 为 ``true`` 即表示 LIBERO 判定任务成功。
 
-Python 代码的执行记录存放在 ``code_policy/`` 目录中：
+``code_policy/`` 目录存放沙箱运行文件：
 
-- ``cell_*.py`` 保存规划器提交的源码；``cell_*.json`` 记录对应的输出、异常信息与耗时。
-- ``calls.jsonl`` 记录每次机器人工具调用、返回结果和耗时。
-- ``scratch/`` 存放 Python 代码执行期间写入的文件。
+- ``scratch/`` 存放提交的 ``cell_*.py`` 源码与 Python 代码执行期间写入的文件。
+- 每段代码的输出、异常与耗时，以及每次机器人工具调用，在开启 ``--record-trajectory`` 时记录到 ``trajectories/<task_id>/`` 下的 ``code_cells.jsonl`` 与工具调用记录中。
 
-.. dropdown:: 代码示例（\ ``code_policy/cell_000001.py``\ ）
+.. dropdown:: 代码示例（\ ``code_policy/scratch/cell_000001.py``\ ）
 
    .. code-block:: python
 
@@ -113,7 +112,7 @@ Python 代码的执行记录存放在 ``code_policy/`` 目录中：
 常见问题排查如下：
 
 - **Python 沙箱启动失败。** 查看 ``code_policy/worker.stderr.log`` 中的报错，并在 RPent 主机上执行 ``nono --version``\ ，确认 ``nono`` 已正确安装且在 ``PATH`` 中。
-- **代码执行超时或调用次数超限。** 查看对应的 ``code_policy/cell_*.json``\ 。每段代码默认限时 120 秒（包含工具调用耗时），最多调用 100 次机器人工具，可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
+- **代码执行超时或调用次数超限。** 查看 ``code_policy/worker.stderr.log`` 与 ``trajectories/<task_id>/`` 下的 cell 记录\ 。每段代码默认限时 120 秒（包含工具调用耗时），最多调用 100 次机器人工具，可通过 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整上限。
 
 代码执行超时或被取消后，RPent 会终止 Python 进程、清空所有变量，并等待正在执行中的机器人工具调用返回。已完成的动作仍然生效，继续操作前请先检查机器人当前状态。
 

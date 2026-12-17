@@ -65,9 +65,8 @@ In the same environment, configure :ref:`Codex <planner-codex>` and run
 ``rpent-check-llm --planner codex``.
 
 This command runs Object Swap task 2 with seed 0. RPent starts the
-LIBERO-PRO, Pi0.5, and SAM3 services automatically and writes submitted
-Python cells and tool calls under ``./runs/code-as-policy/code_policy/``. Choose a
-new ``--output-dir`` for each run.
+LIBERO-PRO, Pi0.5, and SAM3 services automatically and saves the run under
+``./runs/code-as-policy/``. Choose a new ``--output-dir`` for each run.
 
 .. code-block:: bash
 
@@ -85,14 +84,15 @@ Inspect a Run
 Open ``transcript_*.json`` in the output directory. LIBERO marks the task
 as successful when ``environment_success`` in that file is ``true``.
 
-The ``code_policy/`` directory contains the Python execution records.
+The ``code_policy/`` directory holds sandbox runtime files.
 
-- ``cell_*.py`` saves the submitted code; ``cell_*.json`` saves its output,
-  exceptions, and timing.
-- ``calls.jsonl`` lists robot calls, results, and durations.
-- ``scratch/`` holds files written by Python cells.
+- ``scratch/`` holds the submitted ``cell_*.py`` sources and the files written
+  by Python cells.
+- Cell outputs, exceptions, and timing, plus every robot call, are recorded
+  in ``trajectories/<task_id>/`` (``code_cells.jsonl`` and the tool-call
+  records) when ``--record-trajectory`` saves the trajectory.
 
-.. dropdown:: Example saved cell (``code_policy/cell_000001.py``)
+.. dropdown:: Example saved cell (``code_policy/scratch/cell_000001.py``)
 
    .. code-block:: python
 
@@ -158,9 +158,11 @@ Troubleshoot a Run
 - **Python sandbox fails to start.** Check ``code_policy/worker.stderr.log`` for
   startup errors and run ``nono --version`` to confirm ``nono`` is installed
   and on ``PATH`` on the RPent host.
-- **A cell times out or exceeds its call limit.** Check ``code_policy/cell_*.json``.
-  The defaults are 120 seconds, including tool calls, and 100 robot calls
-  per cell. Set ``--code-timeout-s`` or ``--code-max-calls`` to adjust them.
+- **A cell times out or exceeds its call limit.** Check
+  ``code_policy/worker.stderr.log`` and the cell record under
+  ``trajectories/<task_id>/``. The defaults are 120 seconds, including tool
+  calls, and 100 robot calls per cell. Set ``--code-timeout-s`` or
+  ``--code-max-calls`` to adjust them.
 
 If a cell times out or is cancelled, RPent stops the Python process,
 clears its variables, and waits for active robot calls to end. Completed

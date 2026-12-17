@@ -235,7 +235,7 @@ RPent CLI 保留原有 ``--cuda-device`` 作为本地服务的共享默认值；
    * - ``transcript_*.json``
      - 规划器对话、工具调用及结束信息。
    * - ``code_policy/``
-     - Code as Policy 模式保存的代码、执行结果和日志。详见 :ref:`code-as-policy-run-records`。
+     - Code as Policy 模式的沙箱运行文件；执行记录随 ``trajectories/<task_id>/`` 保存。详见 :ref:`code-as-policy-run-records`。
    * - ``trajectories/<task_id>/``
      - ``--record-trajectory`` 保存的任务记录及附件。探索模式的记录位于各 ``sessions/session_*/`` 目录下。详见 :doc:`flywheel`。
    * - ``episode.mp4``

@@ -276,7 +276,7 @@ environment, recording settings, and run outcome.
    * - ``transcript_*.json``
      - Planner conversation, tool calls, and completion information.
    * - ``code_policy/``
-     - Submitted Python cells, results, and logs for Code as Policy mode. See :ref:`code-as-policy-run-records`.
+     - Sandbox runtime files for Code as Policy mode; execution records are saved under ``trajectories/<task_id>/``. See :ref:`code-as-policy-run-records`.
    * - ``trajectories/<task_id>/``
      - Task records and attachments saved by ``--record-trajectory``. Exploration records are under each ``sessions/session_*/`` directory. See :doc:`flywheel`.
    * - ``episode.mp4``

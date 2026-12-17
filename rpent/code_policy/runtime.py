@@ -76,7 +76,7 @@ class CodeSession:
 
     @property
     def cell(self) -> int:
-        """Return the current cell number used by source and result artifacts."""
+        """Return the current cell number used for cell source files and records."""
         with self._condition:
             return self._cell
 
@@ -190,7 +190,8 @@ class CodeSession:
         result: dict[str, Any] = {"stdout": "", "stderr": "", "exception": None}
         finished = False
         try:
-            (self._workspace / filename).write_text(code, encoding="utf-8")
+            # Sandbox runtime file only; ``_start`` creates the scratch directory.
+            (self._workspace / "scratch" / filename).write_text(code, encoding="utf-8")
             assert process.stdin is not None and process.stdout is not None
             if startup_offset is not None:
                 try:

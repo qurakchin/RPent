@@ -16,10 +16,9 @@
 
 from __future__ import annotations
 
-import json
 import math
-import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,7 +26,7 @@ from pydantic import ValidationError
 
 from rpent.code_policy.runtime import CodeSession
 from rpent.dashboard.events import NullDashboardEventSink
-from rpent.session import Payload
+from rpent.session import EnvState, Payload
 from rpent.session.env_capture import ToolCallCapture, current_tool_call
 from rpent.tools.base import Tool, ToolResult, finish_payload, tool
 from rpent.tools.toolkit import ToolCancelled, Toolkit, ToolLimitExceeded
@@ -81,6 +80,7 @@ class CodePolicyTools(Toolkit):
         self._stop: Literal["internal", "external"] | None = None
         self._cancel_error: Exception | None = None
         self._calls = 0
+        self._cell_tool_call_ids: list[str] = []
         self._images: list[bytes] = []
         self._last_result: dict[str, Any] | None = None
         self._finish_result: dict[str, Any] | None = None
@@ -118,9 +118,11 @@ class CodePolicyTools(Toolkit):
             code: Python source. Prefer bounded loops with explicit feedback checks.
         """
         self._calls = 0
+        self._cell_tool_call_ids = []
         self._images = []
         self._last_result = None
         self._finish_result = None
+        started_at = datetime.now(timezone.utc)
         result = self._session.execute(code, timeout_s=self._timeout_s)
         verdict = None if result["interrupted"] else self._finish_result
         self._finish_result = verdict
@@ -129,16 +131,69 @@ class CodePolicyTools(Toolkit):
             last_tool_result=self._last_result,
             finished=verdict is not None,
         )
-        result_path = self._output_dir / f"cell_{result['cell']:06d}.json"
-        result_path.write_text(
-            json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n",
-            encoding="utf-8",
-        )
+        self._record_cell(code, result, started_at)
         if verdict is not None:
             # Planners end on the finish payload; later cells are rejected.
             self._scheduler.cancel(close=True)
             return ToolResult(data=verdict, images=self._images)
         return ToolResult(data=result, images=self._images)
+
+    def _record_cell(
+        self, code: str, result: dict[str, Any], started_at: datetime
+    ) -> None:
+        """Store one cell in the session record track.
+
+        Without a running task nothing is recorded, matching the system-wide
+        "no task, no record" semantics. The status mapping below is the single
+        derivation point coupled to the runtime interruption vocabulary.
+        """
+        task = self.state.get_task()
+        if task is None or task.status != "running":
+            return
+        parent = current_tool_call.get()
+        exception = result["exception"] or {}
+        if not result["interrupted"]:
+            status: Literal["completed", "timed_out", "cancelled", "failed"] = (
+                "completed"
+            )
+        elif result["timed_out"]:
+            status = "timed_out"
+        elif exception.get("type") == "InterruptedError":
+            status = "cancelled"
+        else:
+            status = "failed"
+        self.state.register_code_cell(
+            cell=result["cell"],
+            tool_call_id=parent.tool_call_id if parent is not None else None,
+            child_tool_call_ids=list(self._cell_tool_call_ids),
+            status=status,
+            source=Payload(
+                "rpent.code_cell_source",
+                {"code": code, "source_file": result["source_file"]},
+                completeness="complete",
+            ),
+            outcome=Payload(
+                "rpent.code_cell_result",
+                {
+                    key: result[key]
+                    for key in (
+                        "stdout",
+                        "stderr",
+                        "exception",
+                        "interrupted",
+                        "timed_out",
+                        "namespace_reset",
+                        "elapsed_s",
+                        "finished",
+                        "primitive_call_count",
+                        "last_tool_result",
+                    )
+                },
+                completeness="complete",
+            ),
+            started_at=started_at,
+            ended_at=datetime.now(timezone.utc),
+        )
 
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
         """Use Toolkit dispatch, then recover an interrupted Python session."""
@@ -182,49 +237,50 @@ class CodePolicyTools(Toolkit):
         if self._calls >= self._max_calls:
             raise RuntimeError("Primitive call budget exhausted for this cell")
         self._calls += 1
-        started = time.perf_counter()
-        entry: dict[str, Any] = {
-            "cell": self._session.cell,
-            "call": self._calls,
-            "tool": name,
-            "arguments": arguments,
-        }
-        try:
-            result = self._execute_robot_call(name, arguments)
-            self._last_result = result.to_dict()
-            if verdict := finish_payload(name, result.data, is_error=result.is_error):
-                self._finish_result = verdict
-            entry["result"] = self._last_result
-            if self._include_images and result.images:
-                images = []
-                size = 0
-                for image in result.images[:MAX_IMAGES]:
-                    if size + len(image) > MAX_IMAGE_BYTES:
-                        break
-                    images.append(image)
-                    size += len(image)
-                self._images = images
-            if result.data.get("interrupted"):
-                with self._scheduler.condition:
-                    # A robot-side stop is external unless this toolkit paused.
-                    if not self._scheduler.paused:
-                        self._stop = "external"
-                self._session.cancel()
-            return None if self._finish_result is not None else self._last_result
-        except Exception as exc:
-            entry["error"] = f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
-            entry["elapsed_s"] = time.perf_counter() - started
-            with (self._output_dir / "calls.jsonl").open("a", encoding="utf-8") as file:
-                file.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+        result = self._execute_robot_call(name, arguments)
+        self._last_result = result.to_dict()
+        if verdict := finish_payload(name, result.data, is_error=result.is_error):
+            self._finish_result = verdict
+        if self._include_images and result.images:
+            images = []
+            size = 0
+            for image in result.images[:MAX_IMAGES]:
+                if size + len(image) > MAX_IMAGE_BYTES:
+                    break
+                images.append(image)
+                size += len(image)
+            self._images = images
+        if result.data.get("interrupted"):
+            with self._scheduler.condition:
+                # A robot-side stop is external unless this toolkit paused.
+                if not self._scheduler.paused:
+                    self._stop = "external"
+            self._session.cancel()
+        return None if self._finish_result is not None else self._last_result
 
     def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         parent = current_tool_call.get()
-        if parent is None:
-            return self._toolkit.execute_tool(name, arguments)
+        if parent is not None:
+            return self._recorded_robot_call(
+                parent.state,
+                name,
+                arguments,
+                {"rpent.parent_tool_call_id": parent.tool_call_id},
+            )
+        task = self.state.get_task()
+        if task is not None and task.status == "running":
+            # Unlinked while a task runs, so the call stays in the record track.
+            return self._recorded_robot_call(self.state, name, arguments, {})
+        return self._toolkit.execute_tool(name, arguments)
 
-        state = parent.state
+    def _recorded_robot_call(
+        self,
+        state: EnvState,
+        name: str,
+        arguments: dict[str, Any],
+        source_ids: dict[str, str],
+    ) -> ToolResult:
+        """Run one robot call inside a child capture registered in the records."""
         child = ToolCallCapture(
             state,
             state.register_tool_call(
@@ -234,9 +290,10 @@ class CodePolicyTools(Toolkit):
                 arguments=Payload(
                     "rpent.tool_args", arguments, completeness="complete"
                 ),
-                source_ids={"rpent.parent_tool_call_id": parent.tool_call_id},
+                source_ids=source_ids,
             ),
         )
+        self._cell_tool_call_ids.append(child.tool_call_id)
         with child.bind():
             try:
                 result = self._toolkit.execute_tool(name, arguments)
