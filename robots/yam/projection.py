@@ -71,12 +71,13 @@ def _rays(height: int, width: int, k: tuple, model: str, coeffs: tuple) -> np.nd
     return rays
 
 
-def world_from_depth(depth_metric, camera_meta: dict) -> np.ndarray:
-    depth = np.asarray(depth_metric, dtype=np.float32)
+def _validate_camera_meta(
+    depth_shape: tuple[int, ...], camera_meta: dict
+) -> tuple[np.ndarray, np.ndarray]:
     height, width = int(camera_meta["height"]), int(camera_meta["width"])
-    if depth.shape != (height, width):
+    if depth_shape != (height, width):
         raise ValueError(
-            f"depth shape {depth.shape} differs from active profile {(height, width)}"
+            f"depth shape {depth_shape} differs from active profile {(height, width)}"
         )
     transform = np.asarray(camera_meta["cam2world_cv"], dtype=np.float64)
     if transform.shape != (4, 4) or not np.isfinite(transform).all():
@@ -97,6 +98,32 @@ def world_from_depth(depth_metric, camera_meta: dict) -> np.ndarray:
         "distortion_model", "none" if not np.any(coeffs) else "unknown"
     )
     rays = _rays(height, width, tuple(intrinsic.ravel()), str(model), tuple(coeffs))
+    return transform, rays
+
+
+def world_from_depth(depth_metric, camera_meta: dict) -> np.ndarray:
+    depth = np.asarray(depth_metric, dtype=np.float32)
+    transform, rays = _validate_camera_meta(depth.shape, camera_meta)
     world = (rays * depth[..., None]) @ transform[:3, :3].T + transform[:3, 3]
     world[~np.isfinite(depth) | (depth <= 0)] = np.nan
+    return world.astype(np.float32)
+
+
+def world_from_depth_region(
+    depth_metric,
+    camera_meta: dict,
+    row_start: int,
+    col_start: int,
+    row_end: int,
+    col_end: int,
+) -> np.ndarray:
+    """Project a half-open [row_start:row_end, col_start:col_end] region using cached RealSense rays."""
+    depth = np.asarray(depth_metric, dtype=np.float32)
+    transform, rays = _validate_camera_meta(depth.shape, camera_meta)
+    depth_patch = depth[row_start:row_end, col_start:col_end]
+    ray_patch = rays[row_start:row_end, col_start:col_end]
+    world = (ray_patch * depth_patch[..., None]) @ transform[:3, :3].T + transform[
+        :3, 3
+    ]
+    world[~np.isfinite(depth_patch) | (depth_patch <= 0)] = np.nan
     return world.astype(np.float32)

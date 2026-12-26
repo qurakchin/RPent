@@ -63,14 +63,17 @@ class LiberoGeometryObservations:
                         break
         for suffix in suffixes:
             rgb_name = f"{camera}{suffix}.png"
-            world_name = f"{camera}_world{suffix}.npz"
+            depth_name = f"{camera}_depth{suffix}.npy"
             meta_name = f"{camera}_metadata{suffix}.json"
             if meta_name not in record.artifacts:
                 meta_name = f"{camera}_metadata.json"
-            names = [rgb_name, world_name, meta_name]
+            names = [rgb_name, depth_name, meta_name]
             if not set(names).issubset(record.artifacts):
                 continue
             rgb = self.state.load(rgb_name, step=nn)
+            depth = np.asarray(self.state.load(depth_name, step=nn))
+            if depth.ndim == 3 and depth.shape[2] == 1:
+                depth = depth[..., 0]
             meta = self.state.load(meta_name, step=nn)
             h, w = rgb.shape[:2]
             if w * meta["height"] != h * meta["width"]:
@@ -81,9 +84,10 @@ class LiberoGeometryObservations:
                 step=nn,
                 world_frame_id=self.world_frame,
                 rgb=rgb,
-                world_xyz=self.state.load(world_name, step=nn),
+                depth_m=depth,
                 intrinsics=scale @ meta["intrinsic_K"],
                 camera_to_world=meta["extrinsic_cam2world"],
+                valid_mask=np.isfinite(depth) & (depth > 0) & (depth <= 10),
                 up_direction=np.array([0.0, 0.0, 1.0]),
                 source_refs={
                     name: str(self.state.artifact_path(name, step=nn)) for name in names

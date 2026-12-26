@@ -223,13 +223,14 @@ class RoboTwinToolkit(Toolkit):
         )
 
     def _capture_full_observation(self) -> dict[str, Any]:
-        """Assemble the full observation (rgb + depth + camera_meta + world_xyz).
+        """Assemble the full observation (rgb + depth + camera_meta).
 
         This is the dump/recording path consumed by ``tools.dump_observation``
-        and the ``sample_world_xyz`` agent tool. It deliberately fetches depth
-        and camera_meta so ``world_xyz`` can be back-projected and saved as an
-        artifact -- distinct from the rgb-only observation built for LingBot
-        inference in ``RoboTwinPrimitives._build_lingbot_observation``.
+        and the lazy ``sample_world_xyz`` / ``query_world_map`` agent tools.
+        It fetches depth and camera_meta so world coordinates can be
+        back-projected on demand -- distinct from the rgb-only observation
+        built for LingBot inference in
+        ``RoboTwinPrimitives._build_lingbot_observation``.
         """
         env = self._primitives.env
         views: dict[str, dict[str, Any]] = {}
@@ -244,7 +245,6 @@ class RoboTwinToolkit(Toolkit):
             views[camera_name] = {
                 "rgb": np.asarray(rgb),
                 "depth": np.asarray(depth, dtype=np.float32),
-                "world_xyz": _world_from_depth(depth, camera_meta),
                 "camera_meta": camera_meta,
             }
         return {
@@ -277,18 +277,21 @@ class RoboTwinToolkit(Toolkit):
                 "elapsed_s": elapsed_s,
             },
         )
-        self._video.save_action_clip(
+        clip_handle = self._video.save_action_clip(
             frame_start=frame_start,
             action=command["action"],
             step_idx=record.step_idx,
             enabled=self._dashboard_events.enabled,
         )
+        if clip_handle is not None:
+            self._attach_action_video(clip_handle)
         return tools.view_env_state(record.step_idx, state=self._state)
 
     def close(self) -> None:
-        """Flush the per-step frame buffer into ``episode.mp4`` (LIBERO parity)."""
+        """Flush the per-step frame buffer into ``episode.mp4`` and drain encoder."""
         super().close()
         self._video.save_episode_video()
+        self._video.close()
 
     def solved(self) -> bool:
         """Return the native RoboTwin task success flag."""

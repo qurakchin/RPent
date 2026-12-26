@@ -85,6 +85,25 @@ from rpent.utils.mcp_servers import (
 _PLANNER_CORE_MODULE = "pydantic_ai"
 
 
+_EXISTING_RUN_ARTIFACTS = (
+    "states.json",
+    "result.json",
+    "trajectories",
+    "sessions",
+    "run.json",
+)
+
+
+def _find_existing_run_artifacts(output_dir: Path | str) -> list[str]:
+    """Return existing run-artifact names that would be overwritten."""
+    target = Path(output_dir)
+    if not target.is_dir():
+        return []
+    found = [name for name in _EXISTING_RUN_ARTIFACTS if (target / name).exists()]
+    found.extend(sorted(path.name for path in target.glob("transcript_*.json")))
+    return found
+
+
 def _missing_planner_module() -> str | None:
     """Return the planner-layer module this environment lacks, if any.
 
@@ -704,6 +723,18 @@ def main() -> int:
     task_desc = run_config.task_desc
 
     robot_name = args.robot_name
+
+    # Fail fast before creating logs or overwriting prior run artifacts.
+    existing_artifacts = _find_existing_run_artifacts(output_dir)
+    if existing_artifacts:
+        names = ", ".join(existing_artifacts)
+        print(
+            f"refusing to overwrite non-empty output directory {output_dir}: "
+            f"found existing run artifact(s): {names}. "
+            "Pass a fresh --output-dir or remove the existing run directory.",
+            file=sys.stderr,
+        )
+        return 1
 
     # mkdir + logging wiring (robot-side already picked the path).
     output_dir = init_output_dir(output_dir, verbose=args.verbose)

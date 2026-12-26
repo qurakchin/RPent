@@ -23,6 +23,7 @@ state automatically through :meth:`RoboCasaToolkit.get_env_state`.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -31,10 +32,10 @@ from pydantic import Field
 
 from robots.robocasa.primitives import RoboCasaPrimitives
 from rpent.session import EnvState, StepRecord
+from rpent.spatial.projection import back_project_pixels, world_from_depth
 from rpent.tools import ToolResult
 from rpent.tools.base import tool
-from rpent.tools.observation import recorded_image
-from rpent.tools.world_coordinates import validate_world_map
+from rpent.tools.observation import png_shape, recorded_image
 
 # ---- state persistence (dump_state writes through the run's EnvState) ----
 
@@ -42,12 +43,10 @@ from rpent.tools.world_coordinates import validate_world_map
 # agent localizes from the latest frame; old world/depth maps are dead weight
 # that once filled the 100GB root and deadlocked everything).
 _HEAVY_ARTIFACTS = (
-    "agentview_depth.npz",
-    "agentview_world.npz",
-    "wrist_depth.npz",
-    "wrist_world.npz",
-    "agentview_world_high.npz",
-    "navview_world.npz",
+    "agentview_depth.npy",
+    "agentview_depth_high.npy",
+    "navview_depth.npy",
+    "wrist_depth.npy",
 )
 
 # Artifact base names exposed to the agent for each camera (high-res first).
@@ -57,12 +56,146 @@ _CAMERA_IMAGE_ARTIFACTS = {
     "wrist": ("wrist_high.png", "wrist.png"),
 }
 
-# Camera -> (low-res world map artifact, high-res world map artifact or None)
-_CAMERA_WORLD_ARTIFACTS = {
-    "agentview": ("agentview_world.npz", "agentview_world_high.npz"),
-    "navview": ("navview_world.npz", None),
-    "wrist": ("wrist_world.npz", None),
+# Camera -> (low-res depth artifact, high-res depth artifact or None)
+_CAMERA_DEPTH_ARTIFACTS = {
+    "agentview": ("agentview_depth.npy", "agentview_depth_high.npy"),
+    "navview": ("navview_depth.npy", None),
+    "wrist": ("wrist_depth.npy", None),
 }
+
+# Camera -> (low-res metadata artifact, high-res metadata artifact or None)
+_CAMERA_META_ARTIFACTS = {
+    "agentview": ("agentview_metadata.json", "agentview_high_metadata.json"),
+    "navview": ("navview_metadata.json", None),
+    "wrist": ("wrist_metadata.json", None),
+}
+
+# Single-entry in-memory cache for full-image projection, used ONLY by
+# query_world_map(z_min, z_max, ...). Keyed by output_dir, step, camera,
+# resolution, and depth file stat to prevent stale hits across reset/reuse.
+_FULL_WORLD_CACHE_LOCK = threading.Lock()
+_FULL_WORLD_CACHE: dict[tuple[str, int, str, str, int, int], np.ndarray] = {}
+
+
+def _extract_calibration(meta: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Extract (intrinsic, cam2world) from a camera metadata dict.
+
+    Supports both ``"intrinsic"`` and ``"intrinsic_K"`` keys for the 3x3
+    pinhole matrix.
+    """
+    intrinsic = meta.get("intrinsic")
+    if intrinsic is None:
+        intrinsic = meta.get("intrinsic_K")
+    if intrinsic is None:
+        raise ValueError("camera metadata missing 'intrinsic' or 'intrinsic_K'")
+    cam2world = meta.get("extrinsic_cam2world")
+    if cam2world is None:
+        raise ValueError("camera metadata missing 'extrinsic_cam2world'")
+    return np.asarray(intrinsic, dtype=np.float64), np.asarray(
+        cam2world, dtype=np.float64
+    )
+
+
+def _validate_depth_map(
+    state: EnvState, record: StepRecord, image: str, depth: np.ndarray
+) -> None:
+    """Check a 2D metric depth map against the recorded RGB header when available."""
+    if depth.ndim != 2:
+        raise ValueError(f"Expected depth map shape [H,W], got {depth.shape}")
+    if image in record.artifacts:
+        with state.artifact_path(image, step=record.step_idx).open("rb") as file:
+            shape = png_shape(file.read(24))
+        if shape != depth.shape:
+            raise ValueError(
+                f"{image} shape {shape} does not match depth map {depth.shape}"
+            )
+
+
+def _get_cached_full_world(
+    state: EnvState,
+    step_idx: int,
+    camera: str,
+    resolution: str,
+    depth: np.ndarray,
+    intrinsic: np.ndarray,
+    cam2world: np.ndarray,
+) -> np.ndarray:
+    """Return the cached full-image world map for this step (at most 1 entry)."""
+    _, depth_name, _ = _resolve_camera_artifacts(camera, resolution)
+    mtime_ns = 0
+    size = 0
+    if depth_name is not None:
+        try:
+            st = state.artifact_path(depth_name, step=step_idx).stat()
+        except OSError:
+            pass
+        else:
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+    key = (
+        str(getattr(state, "output_dir", "")),
+        step_idx,
+        camera,
+        resolution,
+        mtime_ns,
+        size,
+    )
+    with _FULL_WORLD_CACHE_LOCK:
+        cached = _FULL_WORLD_CACHE.get(key)
+        if cached is not None and cached.shape[:2] == depth.shape:
+            return cached
+    world = world_from_depth(
+        depth,
+        intrinsic,
+        cam2world,
+        camera_axes="opencv",
+        mask_invalid=True,
+    )
+    with _FULL_WORLD_CACHE_LOCK:
+        _FULL_WORLD_CACHE.clear()
+        _FULL_WORLD_CACHE[key] = world
+    return world
+
+
+def _resolve_camera_artifacts(
+    camera: str, resolution: str
+) -> tuple[str | None, str | None, str | None]:
+    """Return (image_name, depth_name, meta_name) for a camera and resolution."""
+    if camera not in _CAMERA_DEPTH_ARTIFACTS:
+        return None, None, None
+    low_d, hi_d = _CAMERA_DEPTH_ARTIFACTS[camera]
+    low_m, hi_m = _CAMERA_META_ARTIFACTS[camera]
+    depth_name = hi_d if resolution == "high" else low_d
+    meta_name = hi_m if resolution == "high" else low_m
+    image_name = f"{camera}_high.png" if resolution == "high" else f"{camera}.png"
+    return image_name, depth_name, meta_name
+
+
+def _load_depth_and_calibration(
+    state: EnvState,
+    record: StepRecord,
+    camera: str,
+    resolution: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load and validate depth map + camera calibration for one step."""
+    image_name, depth_name, meta_name = _resolve_camera_artifacts(camera, resolution)
+    assert image_name is not None and depth_name is not None and meta_name is not None
+    nn = record.step_idx
+    if depth_name not in record.artifacts:
+        raise FileNotFoundError(
+            f"{camera} {resolution}-resolution depth map not recorded for step {nn}"
+        )
+    if meta_name not in record.artifacts:
+        raise FileNotFoundError(
+            f"{camera} {resolution}-resolution camera metadata not recorded for step {nn}"
+        )
+    depth = np.asarray(state.load(depth_name, step=nn))
+    _validate_depth_map(state, record, image_name, depth)
+    meta = state.load(meta_name, step=nn)
+    if not isinstance(meta, dict):
+        raise ValueError(f"{meta_name} must be a JSON object")
+    intrinsic, cam2world = _extract_calibration(meta)
+    return depth, intrinsic, cam2world
 
 
 def dump_state(
@@ -109,47 +242,58 @@ def _save_observation_artifacts(
     env = primitives.env
     hi_res = primitives.hi_res
 
-    # ---- agentview + wrist: rgb, depth, world map, camera meta ----
-    for cam, image_name, depth_name, world_name, meta_name in (
+    # ---- agentview + wrist: rgb, float32 depth .npy, live camera meta ----
+    for cam, image_name, depth_name, meta_name in (
         (
             "agentview",
             "agentview.png",
-            "agentview_depth.npz",
-            "agentview_world.npz",
+            "agentview_depth.npy",
             "agentview_metadata.json",
         ),
         (
             "wrist",
             "wrist.png",
-            "wrist_depth.npz",
-            "wrist_world.npz",
+            "wrist_depth.npy",
             "wrist_metadata.json",
         ),
     ):
         rgb, depth = env.render_camera(cam, depth=True)
         env_state.save(image_name, rgb, step=step_idx)
-        env_state.save(depth_name, depth.astype(np.float32), step=step_idx)
-        env_state.save(world_name, env.world_map(cam).astype(np.float32), step=step_idx)
-        if cam not in primitives._cam_meta_cache or cam == "wrist":
-            primitives._cam_meta_cache[cam] = env.get_camera_meta(cam)
-        env_state.save(meta_name, primitives._cam_meta_cache[cam], step=step_idx)
+        env_state.save(depth_name, np.asarray(depth, dtype=np.float32), step=step_idx)
+        env_state.save(meta_name, env.get_camera_meta(cam), step=step_idx)
 
     # ---- hi-res agentview (SAM grounding / fine localize) ----
     if hi_res:
-        hrgb, _ = env.render_camera("agentview", hi_res, hi_res, depth=True)
+        hrgb, hdepth = env.render_camera("agentview", hi_res, hi_res, depth=True)
         env_state.save("agentview_high.png", hrgb, step=step_idx)
         env_state.save(
-            "agentview_world_high.npz",
-            env.world_map("agentview", hi_res, hi_res).astype(np.float16),
+            "agentview_depth_high.npy",
+            np.asarray(hdepth, dtype=np.float32),
+            step=step_idx,
+        )
+        env_state.save(
+            "agentview_high_metadata.json",
+            env.get_camera_meta("agentview", hi_res, hi_res),
             step=step_idx,
         )
 
     # ---- navview: base-mounted forward-down floor camera (follows the base) ----
-    nrgb, _ = env.render_camera("navview", depth=True)
-    nworld = env.world_map("navview").astype(np.float32)
+    nrgb, ndepth = env.render_camera("navview", depth=True)
+    ndepth_f32 = np.asarray(ndepth, dtype=np.float32)
+    nmeta = env.get_camera_meta("navview")
     env_state.save("navview.png", nrgb, step=step_idx)
-    env_state.save("navview_world.npz", nworld, step=step_idx)
-    floor = (nworld[:, :, 2] < 0.12) & (nworld[:, :, 2] > -0.2)
+    env_state.save("navview_depth.npy", ndepth_f32, step=step_idx)
+    env_state.save("navview_metadata.json", nmeta, step=step_idx)
+    nintrinsic, ncam2world = _extract_calibration(nmeta)
+    nworld = world_from_depth(
+        ndepth_f32,
+        nintrinsic,
+        ncam2world,
+        camera_axes="opencv",
+        mask_invalid=True,
+    )
+    nz = nworld[:, :, 2]
+    floor = np.isfinite(nz) & (nz < 0.12) & (nz > -0.2)
     overlay = nrgb.copy()
     overlay[floor] = [0, 255, 0]
     env_state.save("navview_floor.png", overlay, step=step_idx)
@@ -198,10 +342,12 @@ def view_env_state(step: int | None = None, *, state: EnvState) -> ToolResult:
             except FileNotFoundError:
                 continue
             role = "nav_view" if camera == "navview" else "calibration_frame"
-            low, high = _CAMERA_WORLD_ARTIFACTS[camera]
-            world = high if name.endswith("_high.png") else low
+            low, high = _CAMERA_DEPTH_ARTIFACTS[camera]
+            depth_artifact = high if name.endswith("_high.png") else low
             images.append(
-                recorded_image(raw, record, camera, name, world=world, role=role)
+                recorded_image(
+                    raw, record, camera, name, depth=depth_artifact, role=role
+                )
             )
             out["images"].append({"role": role, "camera": camera, "artifact": name})
             break
@@ -233,15 +379,14 @@ def back_project_batch(
     """
     camera = camera or "agentview"
     resolution = resolution or "low"
-    if camera not in _CAMERA_WORLD_ARTIFACTS:
+    if camera not in _CAMERA_DEPTH_ARTIFACTS:
         return ToolResult(
             data={"error": f"bad camera '{camera}' (use agentview, navview, or wrist)"}
         )
-    low_name, hi_name = _CAMERA_WORLD_ARTIFACTS[camera]
-    source_artifact = hi_name if resolution == "high" else low_name
-    if source_artifact is None:
+    _, depth_artifact, _ = _resolve_camera_artifacts(camera, resolution)
+    if depth_artifact is None:
         return ToolResult(
-            data={"error": f"{camera} has no {resolution}-resolution world map"}
+            data={"error": f"{camera} has no {resolution}-resolution depth map"}
         )
 
     try:
@@ -249,64 +394,67 @@ def back_project_batch(
     except Exception as exc:
         return ToolResult(data={"error": f"state step not available: {exc}"})
     nn = record.step_idx
-    if source_artifact not in record.artifacts:
-        return ToolResult(
-            data={
-                "error": (
-                    f"{camera} {resolution}-resolution world map not recorded for step {nn}"
-                )
-            }
-        )
 
     try:
-        world_map = state.load(source_artifact, step=nn)
-        image = f"{camera}_high.png" if resolution == "high" else f"{camera}.png"
-        validate_world_map(state, record, image, world_map)
+        depth, intrinsic, cam2world = _load_depth_and_calibration(
+            state, record, camera, resolution
+        )
     except ValueError as exc:
         return ToolResult(data={"error": str(exc)})
     except Exception as exc:
-        return ToolResult(
-            data={"error": f"{source_artifact} not found for step {nn}: {exc}"}
-        )
+        return ToolResult(data={"error": str(exc)})
 
-    results = []
-    valid_xyzs = []
-    for pixel in pixels:
+    h, w = depth.shape
+    results: list[dict] = [{} for _ in pixels]
+    valid_indices: list[int] = []
+    valid_rows: list[int] = []
+    valid_cols: list[int] = []
+
+    for idx, pixel in enumerate(pixels):
         if not isinstance(pixel, (list, tuple)) or len(pixel) != 2:
-            results.append(
-                {
-                    "pixel": pixel,
-                    "world_xyz": None,
-                    "valid": False,
-                    "error": "pixel must be [row, col]",
-                }
-            )
+            results[idx] = {
+                "pixel": pixel,
+                "world_xyz": None,
+                "valid": False,
+                "error": "pixel must be [row, col]",
+            }
             continue
         row, col = int(pixel[0]), int(pixel[1])
-        h, w = world_map.shape[:2]
         if row < 0 or row >= h or col < 0 or col >= w:
-            results.append(
-                {
-                    "pixel": pixel,
-                    "world_xyz": None,
-                    "valid": False,
-                    "error": f"pixel ({row},{col}) out of bounds ({h}x{w})",
-                }
-            )
+            results[idx] = {
+                "pixel": pixel,
+                "world_xyz": None,
+                "valid": False,
+                "error": f"pixel ({row},{col}) out of bounds ({h}x{w})",
+            }
             continue
-        xyz = world_map[row, col, :3]
-        if not np.isfinite(xyz).all() or abs(float(xyz.sum())) <= 1e-6:
-            results.append(
-                {
-                    "pixel": pixel,
+        valid_indices.append(idx)
+        valid_rows.append(row)
+        valid_cols.append(col)
+
+    valid_xyzs = []
+    if valid_indices:
+        projected = back_project_pixels(
+            depth,
+            valid_rows,
+            valid_cols,
+            intrinsic,
+            cam2world,
+            camera_axes="opencv",
+            mask_invalid=True,
+        )
+        for idx, row, col, xyz in zip(
+            valid_indices, valid_rows, valid_cols, projected, strict=True
+        ):
+            if not np.isfinite(xyz).all() or abs(float(xyz.sum())) <= 1e-6:
+                results[idx] = {
+                    "pixel": pixels[idx],
                     "world_xyz": None,
                     "valid": False,
                     "error": "invalid world xyz at pixel",
                 }
-            )
-            continue
-        results.append(
-            {
+                continue
+            results[idx] = {
                 "pixel": [row, col],
                 "world_xyz": [
                     round(float(xyz[0]), 4),
@@ -316,8 +464,7 @@ def back_project_batch(
                 "valid": True,
                 "error": None,
             }
-        )
-        valid_xyzs.append([float(xyz[0]), float(xyz[1]), float(xyz[2])])
+            valid_xyzs.append([float(xyz[0]), float(xyz[1]), float(xyz[2])])
 
     summary: dict = {
         "valid_count": len(valid_xyzs),
@@ -370,15 +517,14 @@ def query_world_map(
         resolution: World map resolution (default low).
         min_cluster_size: Minimum pixels per cluster to report (default 10).
     """
-    if camera not in _CAMERA_WORLD_ARTIFACTS:
+    if camera not in _CAMERA_DEPTH_ARTIFACTS:
         return ToolResult(
             data={"error": f"bad camera '{camera}' (use agentview, navview, or wrist)"}
         )
-    low_name, hi_name = _CAMERA_WORLD_ARTIFACTS[camera]
-    source_artifact = hi_name if resolution == "high" else low_name
-    if source_artifact is None:
+    _, depth_artifact, _ = _resolve_camera_artifacts(camera, resolution)
+    if depth_artifact is None:
         return ToolResult(
-            data={"error": f"{camera} has no {resolution}-resolution world map"}
+            data={"error": f"{camera} has no {resolution}-resolution depth map"}
         )
 
     try:
@@ -386,28 +532,18 @@ def query_world_map(
     except Exception:
         return ToolResult(data={"error": "no state trace available"})
     nn = record.step_idx
-    if source_artifact not in record.artifacts:
-        return ToolResult(
-            data={
-                "error": (
-                    f"{camera} {resolution}-resolution world map not found for step {nn}"
-                )
-            }
-        )
     try:
-        world_map = state.load(source_artifact, step=nn)
-        image = f"{camera}_high.png" if resolution == "high" else f"{camera}.png"
-        validate_world_map(state, record, image, world_map)
+        depth, intrinsic, cam2world = _load_depth_and_calibration(
+            state, record, camera, resolution
+        )
     except ValueError as exc:
         return ToolResult(data={"error": str(exc)})
-    except Exception:
-        return ToolResult(
-            data={
-                "error": (
-                    f"{camera} {resolution}-resolution world map not found for step {nn}"
-                )
-            }
-        )
+    except Exception as exc:
+        return ToolResult(data={"error": str(exc)})
+
+    world_map = _get_cached_full_world(
+        state, nn, camera, resolution, depth, intrinsic, cam2world
+    )
 
     z = world_map[:, :, 2]
     mask = (z >= z_min) & (z <= z_max) & np.isfinite(z)

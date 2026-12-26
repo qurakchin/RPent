@@ -20,10 +20,10 @@ from pydantic import Field
 from robots.yam import tools
 from robots.yam.contracts import MODEL_SPEC, YAM_CAMERA_NAMES
 from robots.yam.primitives import YamPrimitives
-from robots.yam.projection import world_from_depth as _world_from_depth_cv
 from robots.yam.tasks import classify_episode
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState
+from rpent.session.video import EpisodeVideoRecorder
 from rpent.tools import Toolkit, ToolResult, tool
 from rpent.tools.exploration import AttemptBudget, exploration_reset_refusal
 from rpent.utils.logging import get_output_dir
@@ -107,6 +107,7 @@ class YamToolkit(Toolkit):
             ),
             **runtime_kwargs,
         )
+        self._video = EpisodeVideoRecorder(None, self._state, fps=MODEL_SPEC.control_hz)
         self._register_yam_tools()
         self.get_env_state(
             command={"action": "observe"},
@@ -326,20 +327,17 @@ class YamToolkit(Toolkit):
                 raise TypeError(
                     f"YAM observe.views[{camera_name!r}] must contain rgb, depth, camera_meta"
                 )
-            projection_error = None
-            try:
-                world = _world_from_depth_cv(depth, camera_meta)
-            except (ValueError, RuntimeError) as error:
-                world = np.full((*np.asarray(depth).shape, 3), np.nan, dtype=np.float32)
-                projection_error = str(error)
             views[camera_name] = {
                 "rgb": np.asarray(rgb),
                 "depth": np.asarray(depth, dtype=np.float32),
-                "world_xyz": world,
                 "camera_meta": camera_meta,
             }
-            if projection_error:
-                views[camera_name]["world_xyz_limitation"] = projection_error
+            if camera_meta.get("projection_valid") is False:
+                views[camera_name]["world_xyz_limitation"] = str(
+                    camera_meta.get(
+                        "projection_limitation", "frame and FK are not aligned"
+                    )
+                )
         return {
             "views": views,
             "robot_state": info["robot_state"],
@@ -509,6 +507,7 @@ class YamToolkit(Toolkit):
         except Exception as error:
             stop_error = error
         self._save_episode_video()
+        self._video.close()
         if stop_error:
             raise RuntimeError(
                 "Could not deliver YAM stop request during toolkit close"
@@ -516,13 +515,10 @@ class YamToolkit(Toolkit):
 
     def _save_episode_video(self) -> None:
         frames = self._primitives.stop_recording()
-        if frames:
-            self._state.save(
-                f"episode_{self._attempt_budget.attempt:03d}.mp4",
-                frames,
-                step=None,
-                fps=MODEL_SPEC.control_hz,
-            )
+        if not frames:
+            return
+        name = f"episode_{self._attempt_budget.attempt:03d}.mp4"
+        self._video.submit_episode_video(frames, name=name)
 
     def solved(self) -> bool:
         return self.status().data.get("eval_success") is True

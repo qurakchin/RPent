@@ -24,6 +24,7 @@ import numpy as np
 from pydantic import Field
 
 from rpent.session import EnvState, StepRecord
+from rpent.spatial.projection import back_project_pixels
 from rpent.tools.base import ToolResult, tool, tool_error
 from rpent.tools.observation import CameraMetadata, png_shape, recorded_image
 
@@ -33,6 +34,7 @@ _ARTIFACT_SUFFIXES = {
     "world_xyz": ".npy",
     "camera_meta": ".json",
 }
+_LAZY_ARTIFACT_FIELDS = ("rgb", "depth", "camera_meta")
 
 
 def artifact_name(view: str, field: str) -> str:
@@ -61,18 +63,14 @@ def prepare_view_artifacts(
     files: list[tuple[str, Any]] = []
     for view_name, view in views.items():
         view_paths = {}
-        for field in _ARTIFACT_SUFFIXES:
+        for field in _LAZY_ARTIFACT_FIELDS:
             if field in view:
                 name = artifact_name(view_name, field)
                 view_paths[field] = str(env_state.artifact_path(name, step=step))
                 files.append((name, view[field]))
         paths[view_name] = view_paths
         shape_source = next(
-            (
-                np.asarray(view[field])
-                for field in ("rgb", "world_xyz", "depth")
-                if field in view
-            ),
+            (np.asarray(view[field]) for field in ("rgb", "depth") if field in view),
             None,
         )
         if shape_source is not None and shape_source.ndim >= 2:
@@ -85,12 +83,122 @@ def prepare_view_artifacts(
 
 
 @dataclass(frozen=True)
+class _DepthWorldSource:
+    """Lazy view over depth.npy + camera_meta.json with zero full-map caching."""
+
+    depth: np.ndarray
+    intrinsic: np.ndarray
+    cam2world: np.ndarray
+    camera_axes: str = "opengl"
+    mask_invalid: bool = True
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return int(self.depth.shape[0]), int(self.depth.shape[1])
+
+    def project_pixels(
+        self, rows: np.ndarray | list[int], cols: np.ndarray | list[int]
+    ) -> np.ndarray:
+        return back_project_pixels(
+            self.depth,
+            rows,
+            cols,
+            self.intrinsic,
+            self.cam2world,
+            camera_axes=self.camera_axes,  # type: ignore[arg-type]
+            mask_invalid=self.mask_invalid,
+        )
+
+    def project_region(
+        self, row_start: int, col_start: int, row_end: int, col_end: int
+    ) -> np.ndarray:
+        rows_grid, cols_grid = np.indices((row_end - row_start, col_end - col_start))
+        return self.project_pixels(
+            (rows_grid + row_start).ravel(),
+            (cols_grid + col_start).ravel(),
+        ).reshape(row_end - row_start, col_end - col_start, 3)
+
+
+def _extract_camera_calibration(
+    camera_meta: Any, shape: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray, str]:
+    if not isinstance(camera_meta, dict):
+        raise ValueError("camera metadata must be a JSON object")
+    raw_k = camera_meta.get("intrinsic_K")
+    if raw_k is None:
+        raw_k = camera_meta.get("intrinsic_matrix")
+    raw_pose = camera_meta.get("cam2world_gl")
+    if raw_pose is None:
+        raw_pose = camera_meta.get("extrinsic_matrix")
+    intrinsic = np.asarray(raw_k, dtype=np.float64)
+    cam2world = np.asarray(raw_pose, dtype=np.float64)
+    if (
+        intrinsic.shape != (3, 3)
+        or not np.isfinite(intrinsic).all()
+        or intrinsic[0, 0] <= 0
+        or intrinsic[1, 1] <= 0
+    ):
+        raise ValueError(
+            "camera intrinsic matrix must be finite (3,3) with positive focal lengths"
+        )
+    if cam2world.shape != (4, 4) or not np.isfinite(cam2world).all():
+        raise ValueError("camera extrinsic matrix must be finite (4,4)")
+    height, width = shape
+    if (
+        "height" in camera_meta
+        and "width" in camera_meta
+        and (camera_meta.get("height") != height or camera_meta.get("width") != width)
+    ):
+        raise ValueError(
+            "depth shape does not match camera metadata: "
+            f"depth={shape}, metadata=({camera_meta.get('height')}, {camera_meta.get('width')})"
+        )
+    camera_axes = camera_meta.get("camera_axes", "opengl")
+    if camera_axes not in {"opencv", "opengl"}:
+        raise ValueError(
+            f"camera_axes must be 'opencv' or 'opengl', got {camera_axes!r}"
+        )
+    return intrinsic, cam2world, camera_axes
+
+
+def _validate_view_spec(
+    state: dict[str, Any],
+    *,
+    view: str,
+    actual_step: int,
+    shape: tuple[int, int],
+) -> ToolResult | None:
+    specs = state.get("view_specs", {})
+    spec = specs.get(view, {}) if isinstance(specs, dict) else None
+    expected = {
+        "coordinate_space": view,
+        "image_shape": list(shape),
+        "pixel_order": "row_col",
+    }
+    if (
+        not isinstance(spec, dict)
+        or type(state.get("step_idx")) is not int
+        or state["step_idx"] != actual_step
+        or any(key in spec and spec[key] != value for key, value in expected.items())
+    ):
+        return tool_error(
+            "world_xyz_mismatch",
+            "Recorded view metadata does not match the world map.",
+            step_idx=actual_step,
+            expected=expected,
+            actual=spec,
+        )
+    return None
+
+
+@dataclass(frozen=True)
 class WorldMapQueries:
     """Read saved world maps with a platform's error messages and sampling policy."""
 
     missing_state_message: str = "The requested state artifact does not exist."
     invalid_shape_message: str = "A world map must have shape [H,W,3]."
     per_axis_median: bool = False
+    mask_invalid: bool = True
 
     @tool(readonly=True, exclude=("env_state",))
     def sample_world_xyz(
@@ -112,14 +220,14 @@ class WorldMapQueries:
         Args:
             view: Artifact view and pixel coordinate space. It must match the RGB image used to choose pixels.
         """
-        state, world, error = load_world_xyz(
+        state, source, error = load_world_source(
             env_state, view=view, step=step, queries=self
         )
         if error is not None:
             return error
-        assert state is not None and world is not None
+        assert state is not None and source is not None
         return _sample_pixels(
-            world, state, view, pixels, neighborhood, per_axis=self.per_axis_median
+            source, state, view, pixels, neighborhood, per_axis=self.per_axis_median
         )
 
     @tool(readonly=True, exclude=("env_state",))
@@ -139,13 +247,13 @@ class WorldMapQueries:
         Args:
             view: Artifact view and bbox coordinate space. It must match the RGB image used to choose the bbox.
         """
-        state, world, error = load_world_xyz(
+        state, source, error = load_world_source(
             env_state, view=view, step=step, queries=self
         )
         if error is not None:
             return error
-        assert state is not None and world is not None
-        return _query_box(world, state, view, bbox, max_points)
+        assert state is not None and source is not None
+        return _query_box(source, state, view, bbox, max_points)
 
 
 _default_queries = WorldMapQueries()
@@ -165,7 +273,12 @@ def view_images(
             except FileNotFoundError:
                 continue
             yield recorded_image(
-                raw, record, view, name, world=artifact_name(view, "world_xyz")
+                raw,
+                record,
+                view,
+                name,
+                world=artifact_name(view, "world_xyz"),
+                depth=artifact_name(view, "depth"),
             )
 
 
@@ -182,6 +295,111 @@ def validate_world_map(
             raise ValueError(
                 f"{image} shape {shape} does not match world map {world.shape[:2]}"
             )
+
+
+def load_world_source(
+    env_state: EnvState,
+    *,
+    view: str,
+    step: int | None,
+    queries: WorldMapQueries = _default_queries,
+) -> tuple[
+    dict[str, Any] | None, _DepthWorldSource | np.ndarray | None, ToolResult | None
+]:
+    """Open a lazy depth+camera_meta source, falling back to legacy world_xyz.npy."""
+    requested_step = -1 if step is None else step
+    if type(requested_step) is not int:
+        return (
+            None,
+            None,
+            tool_error("state_not_found", "Expected an integer step.", step=step),
+        )
+    try:
+        record = env_state.get(requested_step)
+    except Exception:
+        return (
+            None,
+            None,
+            tool_error(
+                "state_not_found",
+                queries.missing_state_message,
+                step=requested_step,
+            ),
+        )
+    state = record.state
+    actual_step = record.step_idx
+    views = state.get("artifacts", {})
+    if view not in views:
+        return (
+            None,
+            None,
+            tool_error(
+                "view_not_found",
+                "The requested view is unavailable in this state.",
+                view=view,
+                available_views=sorted(views) if isinstance(views, dict) else [],
+            ),
+        )
+    depth_name = artifact_name(view, "depth")
+    meta_name = artifact_name(view, "camera_meta")
+    if depth_name in record.artifacts and meta_name in record.artifacts:
+        try:
+            depth = np.load(
+                env_state.artifact_path(depth_name, step=actual_step), mmap_mode="r"
+            )
+            camera_meta = env_state.load(meta_name, step=actual_step)
+        except Exception as error:
+            return (
+                None,
+                None,
+                tool_error(
+                    "world_xyz_invalid",
+                    "The persisted depth or camera metadata cannot be read.",
+                    detail=str(error),
+                ),
+            )
+        if depth.ndim != 2:
+            return (
+                None,
+                None,
+                tool_error(
+                    "world_xyz_shape",
+                    "A depth map must have shape [H,W].",
+                    actual_shape=list(depth.shape),
+                ),
+            )
+        shape = (int(depth.shape[0]), int(depth.shape[1]))
+        try:
+            intrinsic, cam2world, camera_axes = _extract_camera_calibration(
+                camera_meta, shape
+            )
+        except Exception as error:
+            return (
+                None,
+                None,
+                tool_error(
+                    "world_xyz_invalid",
+                    "The persisted camera calibration is invalid.",
+                    detail=str(error),
+                ),
+            )
+        spec_error = _validate_view_spec(
+            state, view=view, actual_step=actual_step, shape=shape
+        )
+        if spec_error is not None:
+            return None, None, spec_error
+        return (
+            state,
+            _DepthWorldSource(
+                depth=depth,
+                intrinsic=intrinsic,
+                cam2world=cam2world,
+                camera_axes=camera_axes,
+                mask_invalid=queries.mask_invalid,
+            ),
+            None,
+        )
+    return load_world_xyz(env_state, view=view, step=step, queries=queries)
 
 
 def load_world_xyz(
@@ -269,30 +487,14 @@ def load_world_xyz(
                 actual_shape=list(world.shape),
             ),
         )
-    specs = state.get("view_specs", {})
-    spec = specs.get(view, {}) if isinstance(specs, dict) else None
-    expected = {
-        "coordinate_space": view,
-        "image_shape": list(world.shape[:2]),
-        "pixel_order": "row_col",
-    }
-    if (
-        not isinstance(spec, dict)
-        or type(state.get("step_idx")) is not int
-        or state["step_idx"] != actual_step
-        or any(key in spec and spec[key] != value for key, value in expected.items())
-    ):
-        return (
-            None,
-            None,
-            tool_error(
-                "world_xyz_mismatch",
-                "Recorded view metadata does not match the world map.",
-                step_idx=actual_step,
-                expected=expected,
-                actual=spec,
-            ),
-        )
+    spec_error = _validate_view_spec(
+        state,
+        view=view,
+        actual_step=actual_step,
+        shape=(int(world.shape[0]), int(world.shape[1])),
+    )
+    if spec_error is not None:
+        return None, None, spec_error
     return state, np.asarray(world), None
 
 
@@ -366,8 +568,20 @@ def box_statistics(
     }
 
 
+def _slice_region(
+    source: _DepthWorldSource | np.ndarray,
+    row_start: int,
+    col_start: int,
+    row_end: int,
+    col_end: int,
+) -> np.ndarray:
+    if isinstance(source, _DepthWorldSource):
+        return source.project_region(row_start, col_start, row_end, col_end)
+    return source[row_start:row_end, col_start:col_end]
+
+
 def _sample_pixels(
-    world: np.ndarray,
+    world: _DepthWorldSource | np.ndarray,
     state: dict[str, Any],
     view: str,
     pixels: list[list[int]],
@@ -413,7 +627,12 @@ def _sample_pixels(
                 valid_row_range=[0, height - 1],
                 valid_col_range=[0, width - 1],
             )
-        stats = pixel_statistics(world, row, col, radius, per_axis=per_axis)
+        r0 = max(0, row - radius)
+        r1 = min(height, row + radius + 1)
+        c0 = max(0, col - radius)
+        c1 = min(width, col + radius + 1)
+        region = _slice_region(world, r0, c0, r1, c1)
+        stats = pixel_statistics(region, 0, 0, max(r1 - r0, c1 - c0), per_axis=per_axis)
         if stats is None:
             return tool_error(
                 "no_valid_world_points",
@@ -449,7 +668,7 @@ def _sample_pixels(
 
 
 def _query_box(
-    world: np.ndarray,
+    world: _DepthWorldSource | np.ndarray,
     state: dict[str, Any],
     view: str,
     bbox: list[int],
@@ -485,7 +704,19 @@ def _query_box(
             "invalid_max_points",
             "max_points must be an integer from 1 through 4096.",
         )
-    stats = box_statistics(world, bounds, limit)
+    if isinstance(world, _DepthWorldSource):
+        region = world.project_region(row_start, col_start, row_end, col_end)
+        stats = box_statistics(
+            region, [0, 0, row_end - row_start, col_end - col_start], limit
+        )
+        if stats is not None:
+            for point in stats["points"]:
+                point["pixel"] = [
+                    point["pixel"][0] + row_start,
+                    point["pixel"][1] + col_start,
+                ]
+    else:
+        stats = box_statistics(world, bounds, limit)
     if stats is None:
         return tool_error(
             "no_valid_world_points",

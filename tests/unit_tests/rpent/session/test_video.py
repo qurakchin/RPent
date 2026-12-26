@@ -12,17 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline unit tests for session episode and action-clip video recording."""
+"""Offline unit tests for async session action-clip and episode video recording."""
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from rpent.session import EnvState
-from rpent.session.video import EpisodeVideoRecorder
+from rpent.session.video import ActionClipHandle, EpisodeVideoRecorder
 
 
 class _FakeRecordingPrimitives:
@@ -51,66 +53,105 @@ class _FakeRecordingPrimitives:
 
 
 @pytest.mark.parametrize("bad_fps", [0, -5, True, 12.5])
-def test_video_recorder_rejects_invalid_fps(bad_fps, tmp_path) -> None:
+def test_video_recorder_rejects_invalid_fps(bad_fps, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="fps must be a positive integer"):
         EpisodeVideoRecorder(
             _FakeRecordingPrimitives(), EnvState(tmp_path), fps=bad_fps
         )
 
 
-def test_video_recorder_slices_action_clips_and_flushes_episode_video() -> None:
+def test_video_recorder_async_clips_and_episode_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    encoded_calls: list[tuple[Path, int, int, str]] = []
+
+    def fake_mimwrite(dest: Path, frames: list[np.ndarray], *, fps: int, codec: str):
+        assert os.environ.get("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT") == "1"
+        encoded_calls.append((Path(dest), len(frames), fps, codec))
+        Path(dest).write_bytes(f"mp4:{len(frames)}".encode())
+
+    monkeypatch.setattr("rpent.session.video.imageio.mimwrite", fake_mimwrite)
     primitives = _FakeRecordingPrimitives()
-    state = Mock()
+    state = EnvState(tmp_path)
     recorder = EpisodeVideoRecorder(primitives, state, fps=20)
     recorder.start()
     assert primitives.started
 
-    # Step 0 with Dashboard disabled still advances the clip cursor.
+    # Disabled clip returns None and does not write.
     primitives.append_frame(1)
     frame_start = recorder.take_clip_start()
-    recorder.save_action_clip(
-        frame_start=frame_start, action="reset", step_idx=0, enabled=False
+    assert (
+        recorder.save_action_clip(
+            frame_start=frame_start, action="reset", step_idx=0, enabled=False
+        )
+        is None
     )
-    state.save.assert_not_called()
 
-    # A failed capture after take_clip_start drops that step's frames from later clips.
+    # Dropped step advances cursor.
     primitives.append_frame(99)
     recorder.take_clip_start()
 
-    # Step 1 with Dashboard enabled saves only frames added after the failed capture.
+    # Enabled clip returns ActionClipHandle immediately and writes under _dashboard_clips.
     primitives.append_frame(2)
     primitives.append_frame(3)
     frame_start = recorder.take_clip_start()
-    recorder.save_action_clip(
+    handle = recorder.save_action_clip(
         frame_start=frame_start, action="move_to", step_idx=1, enabled=True
     )
-    assert state.save.call_count == 1
-    name, saved_frames = state.save.call_args.args
-    assert name == "action_move_to.mp4"
-    assert len(saved_frames) == 2
-    assert saved_frames[0][0, 0, 0] == 2
-    assert saved_frames[1][0, 0, 0] == 3
-    assert state.save.call_args.kwargs == {"step": 1, "fps": 20}
+    assert isinstance(handle, ActionClipHandle)
+    expected_clip = tmp_path / "_dashboard_clips" / "step_01_move_to.mp4"
+    assert handle.path == expected_clip
+    assert handle.wait(timeout=5.0) == expected_clip
+    assert expected_clip.read_bytes() == b"mp4:2"
+    # Action clips must NOT be registered in states.json.
+    assert not (tmp_path / "states.json").exists()
 
-    # Step 2 with no new frames does not write an empty clip.
+    # Empty slice returns None.
     frame_start = recorder.take_clip_start()
-    recorder.save_action_clip(
-        frame_start=frame_start, action="render", step_idx=2, enabled=True
+    assert (
+        recorder.save_action_clip(
+            frame_start=frame_start, action="render", step_idx=2, enabled=True
+        )
+        is None
     )
-    assert state.save.call_count == 1
 
-    # Closing flushes all buffered frames once as episode.mp4.
+    # Episode video encodes asynchronously and registers in EnvState on drain().
     recorder.save_episode_video()
-    assert state.save.call_count == 2
-    ep_name, ep_frames = state.save.call_args.args
-    assert ep_name == "episode.mp4"
-    assert len(ep_frames) == 4
-    assert state.save.call_args.kwargs == {"step": None, "fps": 20}
+    assert state.exists("episode.mp4", step=None)
+    assert state.load_bytes("episode.mp4", step=None) == b"mp4:4"
+    assert not list(tmp_path.rglob(".*.tmp*"))
+    recorder.close()  # idempotent
+
+
+def test_video_recorder_supports_none_primitives_with_submit_episode_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_mimwrite(dest: Path, frames: list[np.ndarray], *, fps: int, codec: str):
+        assert codec == "libx264"
+        assert fps == 15
+        Path(dest).write_bytes(f"frames:{len(frames)}".encode())
+
+    monkeypatch.setattr("rpent.session.video.imageio.mimwrite", fake_mimwrite)
+    state = EnvState(tmp_path)
+    recorder = EpisodeVideoRecorder(None, state, fps=15)
+    assert (
+        recorder.save_action_clip(
+            frame_start=0, action="move", step_idx=0, enabled=True
+        )
+        is None
+    )
+    recorder.submit_episode_video(
+        [np.zeros((2, 2, 3), dtype=np.uint8) for _ in range(3)],
+        name="episode.mp4",
+    )
+    recorder.drain()
+    assert state.load_bytes("episode.mp4", step=None) == b"frames:3"
+    assert not list(tmp_path.rglob(".*.tmp*"))
 
 
 @pytest.mark.parametrize("failure_point", ["clip_slice", "clip_save", "stop", "save"])
 def test_video_recorder_logs_warnings_without_aborting_on_errors(
-    monkeypatch: pytest.MonkeyPatch, failure_point: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
 ) -> None:
     from rpent.session import video as video_mod
 
@@ -120,24 +161,43 @@ def test_video_recorder_logs_warnings_without_aborting_on_errors(
         frame_slice=Mock(return_value=frames),
         stop_recording=Mock(return_value=frames),
     )
-    state = Mock()
+    state = Mock(output_dir=tmp_path)
     logger = Mock()
     monkeypatch.setattr(video_mod, "logger", logger)
+
     if failure_point == "clip_slice":
         primitives.frame_slice.side_effect = RuntimeError("slice error")
     elif failure_point == "clip_save":
-        state.save.side_effect = RuntimeError("clip encode error")
+
+        def fail_clip(dest: Path, *_args, **_kwargs) -> None:
+            Path(dest).write_bytes(b"partial")
+            raise RuntimeError("clip encode error")
+
+        monkeypatch.setattr(video_mod.imageio, "mimwrite", fail_clip)
     elif failure_point == "stop":
         primitives.stop_recording.side_effect = RuntimeError("stop error")
     else:
-        state.save.side_effect = RuntimeError("episode encode error")
+
+        def fail_episode(dest: Path, *_args, **_kwargs) -> None:
+            Path(dest).write_bytes(b"partial")
+            raise RuntimeError("episode encode error")
+
+        monkeypatch.setattr(video_mod.imageio, "mimwrite", fail_episode)
 
     recorder = EpisodeVideoRecorder(primitives, state)
     if failure_point.startswith("clip"):
-        recorder.save_action_clip(
+        handle = recorder.save_action_clip(
             frame_start=0, action="move_to", step_idx=3, enabled=True
         )
+        if failure_point == "clip_slice":
+            assert handle is None
+        else:
+            assert handle is not None
+            assert handle.wait(timeout=5.0) is None
+            assert handle.ready.is_set()
+        recorder.close()
     else:
         recorder.save_episode_video()
 
     assert logger.warning.call_count == 1
+    assert not list(tmp_path.rglob(".*.tmp*"))

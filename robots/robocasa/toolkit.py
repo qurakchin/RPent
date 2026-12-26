@@ -158,12 +158,14 @@ class RoboCasaToolkit(Toolkit):
             self._state,
             log={"command": command, "result": result, "elapsed_s": elapsed_s},
         )
-        self._video.save_action_clip(
+        handle = self._video.save_action_clip(
             frame_start=frame_start,
             action=command["action"],
             step_idx=record.step_idx,
             enabled=self._dashboard_events.enabled,
         )
+        if handle is not None:
+            self._attach_action_video(handle)
         out = robocasa_tools.view_env_state(record.step_idx, state=self._state)
         out.data["agent_elapsed_s"] = elapsed_s
         if result.get("interrupted"):
@@ -215,6 +217,7 @@ class RoboCasaToolkit(Toolkit):
         """Flush the agent-side video buffer through ``EnvState``."""
         super().close()
         self._video.save_episode_video()
+        self._video.close()
 
     def solved(self) -> bool:
         """Return the success value from the final recorded environment state."""

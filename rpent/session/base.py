@@ -46,6 +46,7 @@ from rpent.session.records import (
     TaskRecord,
     ToolCallRecord,
 )
+from rpent.session.trajectory_sink import TrajectorySink
 from rpent.utils.logging import get_logger
 
 logger = get_logger("env_state")
@@ -117,6 +118,7 @@ class EnvState:
         self._output_dir = Path(output_dir)
         self._artifact_lock = threading.Lock()
         self._records_lock = threading.Lock()
+        self._trajectory_sink = TrajectorySink()
         self._task: TaskRecord | None = None
         self._planners: dict[str, PlannerRecord] = {}
         self._tool_calls: dict[str, ToolCallRecord] = {}
@@ -611,6 +613,15 @@ class EnvState:
         with self._records_lock:
             return copy.deepcopy(list(self._predictions.values()))
 
+    @property
+    def output_dir(self) -> Path:
+        """Return the root output directory for this session."""
+        return self._output_dir
+
+    def close_trajectory_sink(self) -> None:
+        """Drain and close the background trajectory artifact writer (idempotent)."""
+        self._trajectory_sink.close()
+
     # -- trajectory storage ---------------------------------------------
 
     @property
@@ -636,13 +647,7 @@ class EnvState:
             raise ValueError(f"trajectory artifact name must end with {suffix}")
         path = f"artifacts/{name}"
         destination = root / path
-        with self._artifact_lock:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with self._write_trajectory_file(destination, binary=True) as file:
-                if is_bytes:
-                    file.write(value)
-                else:
-                    np.save(file, value, allow_pickle=False)
+        self._trajectory_sink.enqueue(destination, value)
         return ArtifactRef(
             path=path,
             kind="bytes" if is_bytes else "ndarray",
@@ -739,7 +744,11 @@ class EnvState:
                 is_bytes = isinstance(value, bytes)
                 digest = sha256(value).hexdigest() if is_bytes else None
                 if digest is not None and digest in byte_artifacts:
-                    return encode(byte_artifacts[digest])
+                    return encode(
+                        byte_artifacts[digest],
+                        missing=missing,
+                        pointer=pointer,
+                    )
                 suffix = ".bin" if is_bytes else ".npy"
                 while True:
                     attachment_count += 1
@@ -764,6 +773,13 @@ class EnvState:
                     return None
                 if digest is not None:
                     byte_artifacts[digest] = value
+            if isinstance(value, ArtifactRef):
+                err = self._trajectory_sink.wait(root / value.path)
+                if err is not None:
+                    if missing is None:
+                        raise OSError(err)
+                    missing[pointer] = MissingInfo("capture_failed", err)
+                    return None
             if is_dataclass(value):
                 is_payload = isinstance(value, Payload)
                 failures = {} if is_payload else None
@@ -866,6 +882,7 @@ class EnvState:
                 allow_nan=False,
                 indent=2,
             )
+        self._trajectory_sink.wait_all()
         return root
 
     @contextmanager
@@ -948,7 +965,10 @@ class EnvState:
                     array = np.asarray(value)
                     if array.dtype != np.uint8:
                         array = array.astype(np.uint8)
-                    imageio.imwrite(temporary, array)
+                    if suffix == ".png":
+                        imageio.imwrite(temporary, array, compress_level=1)
+                    else:
+                        imageio.imwrite(temporary, array)
                 elif suffix == ".npy":
                     np.save(temporary, np.asarray(value))
                 elif suffix == ".npz":

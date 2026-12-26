@@ -101,6 +101,14 @@ def test_tool_declarations_match_pre_refactor_contracts(group: str) -> None:
             "Arm and base calibration are invalidated on reset.",
             "Base calibration is invalidated on reset.",
         )
+    if group == "yam":
+        # Lazy depth-based projection replaces eager world_xyz.npy persistence.
+        expected["sample_world_xyz"]["description"] = (
+            "Project same-frame YAM world xyz around [row,col] pixels on demand."
+        )
+        expected["query_world_map"]["description"] = (
+            "Project deterministic world-xyz samples from a half-open bbox on demand."
+        )
     declarations = TOOL_DECLARATIONS[group]
     actual = {
         item.name: {

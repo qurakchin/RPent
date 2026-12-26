@@ -61,6 +61,7 @@ logger = get_logger("toolkit")
 if TYPE_CHECKING:
     from rpent.memory.manager import MemoryManager
     from rpent.session import EnvState, StepRecord
+    from rpent.session.video import ActionClipHandle
     from rpent.utils.mcp_servers import McpServerSpec
 
 
@@ -307,6 +308,7 @@ class Toolkit:
         self._state = state
         self._memory = memory
         self._action_model_available = action_model_available
+        self._pending_action_video: ActionClipHandle | None = None
         self._scheduler = _Scheduler()
         if include_common_tools:
             self._register_common_tools()
@@ -709,12 +711,14 @@ class Toolkit:
                 command = {"action": name, **input_dict}
                 record: StepRecord | None = None
                 try:
+                    self._pending_action_video = None
                     observed = self.get_env_state(
                         command=command,
                         result=result_dict,
                         elapsed_s=elapsed_s,
                     )
                 except Exception as exc:
+                    self._pending_action_video = None
                     logger.exception("State capture failed after %s", name)
                     native.data["state_capture_error"] = str(exc)
                     if not native.is_error:
@@ -888,12 +892,19 @@ class Toolkit:
         finally:
             self._scheduler.release(operation)
 
+    def _attach_action_video(self, handle: ActionClipHandle | None) -> None:
+        """Attach an async action-clip handle to the next published step event."""
+        self._pending_action_video = handle
+
     def _publish_step(self, record: StepRecord) -> None:
         """Publish one recorded environment step to the dashboard sink."""
+        handle = self._pending_action_video
+        self._pending_action_video = None
         self._dashboard_events.emit(
             StepRecordEvent(
                 record=record,
                 env_state=self._state,
+                action_video=handle,
             )
         )
 
@@ -927,8 +938,12 @@ class Toolkit:
 
     def close(self) -> None:
         """Close admission and drain calls before subclasses release resources."""
-        self._scheduler.cancel(close=True)
-        self.cancel_active_and_wait()
+        try:
+            self._scheduler.cancel(close=True)
+            self.cancel_active_and_wait()
+        finally:
+            if self._state is not None:
+                self._state.close_trajectory_sink()
 
     def exploration_continuation(self, *, explicit: bool = False) -> str | None:
         """Return a rule-checked continuation at an idle planner boundary."""

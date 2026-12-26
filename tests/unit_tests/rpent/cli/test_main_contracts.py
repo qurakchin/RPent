@@ -1992,3 +1992,67 @@ def test_negative_explore_attempts_per_session_rejected_outside_explore_mode(
     assert (
         "--explore-attempts-per-session must be nonnegative" in capsys.readouterr().err
     )
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [
+        "states.json",
+        "result.json",
+        "trajectories",
+        "sessions",
+        "transcript_api.json",
+        "run.json",
+    ],
+)
+def test_main_refuses_non_empty_output_dir_with_existing_artifacts(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    artifact: str,
+) -> None:
+    from rpent.robots.prompt_bundle import PromptBundle
+    from rpent.robots.robot_spec import RobotSpec
+
+    cli = _cli_module()
+    output_dir = tmp_path / "existing_run"
+    target = output_dir / artifact
+    if artifact in {"trajectories", "sessions"}:
+        target.mkdir(parents=True, exist_ok=True)
+    else:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}")
+
+    def _parse_config(args: Any) -> RunConfig:
+        del args
+        return RunConfig(
+            recipe_tag="demo",
+            output_dir=output_dir,
+            prompt_vars={},
+            task_desc={"robot": "libero"},
+        )
+
+    robot_spec = RobotSpec(
+        name="libero",
+        prompts=PromptBundle(system=lambda _: "sys", user=lambda _: "user"),
+        add_cli_args=lambda parser, use_dashboard: None,
+        parse_config=_parse_config,
+        init_runtime=lambda *a, **kw: pytest.fail("init_runtime should not run"),
+    )
+    monkeypatch.setattr(cli, "enumerate_robots", lambda: ("libero",))
+    monkeypatch.setattr(cli, "get_robot_spec", lambda name: robot_spec)
+    monkeypatch.setattr(
+        cli,
+        "init_output_dir",
+        lambda path, **kw: pytest.fail("init_output_dir should not run"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["rpent", "--robot", "libero", "--output-dir", str(output_dir)],
+    )
+
+    assert cli.main() == 1
+    err = capsys.readouterr().err
+    assert "refusing to overwrite non-empty output directory" in err
+    assert artifact in err
