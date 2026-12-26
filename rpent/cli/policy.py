@@ -31,6 +31,7 @@ from rpent.planner.base import (
     CONTEXT_PLANNERS,
     REASONING_EFFORTS,
     resolve_codex_sandbox,
+    resolve_reasoning_effort,
 )
 from rpent.planner.context.strategy import (
     BaseContextStrategy,
@@ -208,7 +209,7 @@ def resolve_policy_options(args: Namespace, robot: RobotSpec) -> ResolvedPolicyC
         if planner != "api" and not (planner == "codex" and strategy is not None):
             raise ValueError(
                 "--context-window is only supported for the 'api' planner or for "
-                "'codex' with --context-strategy reconstructed_history; "
+                "'codex' with a non-default --context-strategy; "
                 f"{planner} uses its own context configuration instead"
             )
     if policy_mode == "code" and getattr(args, "explore", False):
@@ -246,17 +247,7 @@ def resolve_policy_options(args: Namespace, robot: RobotSpec) -> ResolvedPolicyC
                     f"found {monty_version}"
                 )
 
-    defaults = strategy.defaults if strategy is not None else None
-    default_effort = "high" if planner == "api" else "none"
-    reasoning_effort = (
-        raw_reasoning_effort
-        if raw_reasoning_effort is not None
-        else (
-            defaults.reasoning_effort
-            if defaults is not None and defaults.reasoning_effort is not None
-            else default_effort
-        )
-    )
+    reasoning_effort = resolve_reasoning_effort(planner, raw_reasoning_effort, strategy)
     codex_sandbox = resolve_codex_sandbox(planner, raw_codex_sandbox, strategy)
     return ResolvedPolicyConfig(
         context_strategy=context_strategy,

@@ -69,6 +69,8 @@ ERROR_DETAIL_REASONS = frozenset(
         "execution_state_unknown",
         "model_returned_without_code",
         "retry_wall_budget_exhausted",
+        "tool_infrastructure",
+        "service_error",
     }
 )
 NO_NEW_SESSION_REASONS = ERROR_DETAIL_REASONS | {"cancelled"}

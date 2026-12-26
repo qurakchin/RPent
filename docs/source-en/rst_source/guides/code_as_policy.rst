@@ -23,19 +23,21 @@ You can pair ``--policy-mode code`` with ``--context-strategy``:
 - ``--context-strategy default`` (default): planner-managed conversation loop across
   CLI, ``--tui``, and :doc:`Dashboard <dashboard>` with ``api``,
   ``claude_code``, ``codex``, ``gemini_cli``, and ``opencode``.
-- ``--context-strategy reconstructed_history``: one Python cell per turn with each
-  prompt rebuilt from structured execution history across CLI, ``--tui``, and
-  :doc:`Dashboard <dashboard>` with ``api`` and ``codex``
-  (see :ref:`code-as-policy-stateless`).
+- ``--context-strategy reconstructed_history``: one Python cell per turn,
+  rebuilding a fresh structured prompt from full execution history without
+  truncation across CLI, ``--tui``, and :doc:`Dashboard <dashboard>` with
+  ``api`` and ``codex`` (see :ref:`code-as-policy-stateless`).
+- ``--context-strategy prefix_compaction``: one Python cell per turn,
+  retaining the multi-turn conversation prefix and automatically pruning older
+  observation images and earlier turns at 75% of ``--context-window`` across
+  CLI, ``--tui``, and :doc:`Dashboard <dashboard>` with ``api`` and ``codex``
+  (see :ref:`code-as-policy-prefix-compaction`).
 
 ``--policy-mode code`` (with any ``--context-strategy``) does not support task memory, action sequence
 export, ``--explore``, or ``--planner flash``; use the default ``tools`` mode
-when you need those features.
-
-Under ``--context-strategy default``, tool images are returned in cell replies;
-under ``reconstructed_history``, only the latest observation images are
-attached. Pass ``--no-images`` to omit images in either strategy. See the
-:doc:`CLI reference <cli>` for all options.
+when you need those features. See the :doc:`CLI reference <cli>` for all
+options and :ref:`code-as-policy-context-strategies` for strategy defaults and
+image handling.
 
 Run a Task (LIBERO-PRO Example)
 -------------------------------
@@ -122,8 +124,8 @@ such as NumPy.
      - Cumulative ``sleep``: up to ``10 s`` per cell (capped at ``--code-timeout-s`` if shorter)
      - Output capture: ``24 KiB`` per stream (``stdout`` and ``stderr`` each; excess is marked ``\n[output truncated]``)
      - ``memo`` size: ``64 KiB`` (dict with string keys and standard JSON values, no ``NaN``/``Inf``)
-     - Cell timeout: ``--code-timeout-s`` (``120 s`` in ``default``, ``600 s`` in ``reconstructed_history``). RPent enforces a per-cell wall-clock deadline that includes robot tool calls. Pure Python stops at the limit; an already-started robot tool call finishes normally (or via its own timeout or cancellation) before the cell ends as ``outcome: "timed_out"``.
-     - Robot call budget: ``--code-max-calls`` (``100`` in ``default``, ``32`` in ``reconstructed_history``)
+     - Cell timeout: ``--code-timeout-s`` (``120 s`` in ``default`` and ``prefix_compaction``, ``600 s`` in ``reconstructed_history``). RPent enforces a per-cell wall-clock deadline that includes robot tool calls. Pure Python stops at the limit; an already-started robot tool call finishes normally (or via its own timeout or cancellation) before the cell ends as ``outcome: "timed_out"``.
+     - Robot call budget: ``--code-max-calls`` (``100`` in ``default`` and ``prefix_compaction``, ``32`` in ``reconstructed_history``)
 
    - **External interruption**: Pressing ``Esc`` in :doc:`Dashboard <dashboard>` or running ``/interrupt`` in ``--tui`` cancels pure Python immediately and interrupts active robot tool calls.
    - **State rollback**: ``memo`` saves only when a cell finishes cleanly.
@@ -131,6 +133,86 @@ such as NumPy.
      ``--code-max-calls`` (recorded as ``outcome: "call_limit"``), timeouts,
      cancellation, or ``robo.finish(...)`` keep the last saved ``memo``;
      completed robot actions remain in effect.
+
+.. _code-as-policy-context-strategies:
+
+Context Strategy Comparison and Shared Rules
+--------------------------------------------
+
+Choosing a ``--context-strategy``:
+
+- Choose ``default`` when you need ``claude_code``, ``gemini_cli``, or
+  ``opencode``, or when you prefer the planner's native conversation loop
+  with full cell replies.
+- Choose ``reconstructed_history`` for long-horizon ``api`` or ``codex``
+  runs where raw ``stdout``/``stderr`` logs and older tool outputs bloat
+  history and a deterministic, structured prompt rebuild is preferred.
+- Choose ``prefix_compaction`` for multi-turn ``api`` or ``codex`` runs that
+  benefit from preserving multi-turn conversation prefixes for KV cache reuse
+  while bounding context growth via automatic pruning at 75% of
+  ``--context-window``.
+
+Shared rules:
+
+- **Supported planners and interactive modes:** ``reconstructed_history`` and
+  ``prefix_compaction`` are available with ``api`` and ``codex`` (not
+  supported for ``claude_code``, ``gemini_cli``, ``opencode``, ``flash``, or
+  operator-gated real robots). Both work with ``--tui`` and ``--dashboard``
+  for running and interrupting the initial task; in-run and post-run
+  follow-up messages are disabled.
+- **One cell per turn and Codex isolation:** Under ``reconstructed_history``
+  and ``prefix_compaction``, at most one ``python(code=...)`` call is accepted
+  per turn; extra calls in the same turn are rejected. For ``codex``, each
+  turn runs on an ephemeral Codex thread with client-side Codex tools and host
+  skills disabled (see :ref:`planner-codex-isolation`).
+- **Image handling:** Under ``default``, tool images are returned in cell
+  replies. Under ``reconstructed_history``, only the latest observation images
+  are attached (tool images are omitted). Under ``prefix_compaction``, recent
+  per-turn observation images are kept while older observation images are
+  replaced with placeholders during compaction (tool images inside Python
+  cells are not attached to history). Pass ``--no-images`` to omit all
+  observation images (and tool images under ``default``).
+
+.. dropdown:: Default Options by Context Strategy
+
+   Explicit CLI flags always override the defaults below:
+
+   .. list-table:: Context strategy default options
+      :header-rows: 1
+      :widths: 22 24 27 27
+
+      * - Option
+        - ``default``
+        - ``reconstructed_history``
+        - ``prefix_compaction``
+      * - ``--max-turns``
+        - ``100``
+        - ``120``
+        - ``100``
+      * - ``--code-timeout-s``
+        - ``120``
+        - ``600``
+        - ``120``
+      * - ``--code-max-calls``
+        - ``100``
+        - ``32``
+        - ``100``
+      * - ``--planner-timeout-s``
+        - Episode limit: ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``
+        - Same episode limit; per-turn default ``180`` s (``api``) / ``300`` s (``codex``), overridable via ``RPENT_TURN_TIMEOUT_S``
+        - Same episode limit; per-turn default ``180`` s (``api``) / ``300`` s (``codex``), overridable via ``RPENT_TURN_TIMEOUT_S``
+      * - ``--reasoning-effort``
+        - ``high`` (``api``), ``none`` (``codex``)
+        - ``high`` (``api`` and ``codex``)
+        - ``high`` (``api``), ``none`` (``codex``)
+      * - ``--codex-sandbox``
+        - ``full-access``
+        - ``read-only``
+        - ``read-only``
+      * - ``--context-window``
+        - Model length, or 200K fallback (``api`` only)
+        - ``api``: model length or ``300000`` fallback; ``codex``: ``300000``
+        - ``api``: model length or ``300000`` fallback; ``codex``: ``300000``; compacts at 75%
 
 .. _code-as-policy-stateless:
 
@@ -140,28 +222,9 @@ Reconstructed History Context Strategy
 Use ``--policy-mode code --context-strategy reconstructed_history`` for
 long-horizon tasks where raw tool logs and historical images bloat the
 conversation context. On every turn, RPent rebuilds a deterministic prompt from
-structured execution history so the prompt prefix stays stable for KV-cache
+structured execution history so the prompt prefix stays stable for KV cache
 reuse, while each Python cell runs in an isolated sandbox with
 transactional ``memo`` state persisted across turns.
-
-How ``reconstructed_history`` differs from the default planner-managed loop
-(``--context-strategy default``):
-
-- **Supported planners and interactive modes:** Available with ``api`` and
-  ``codex`` (not supported for ``claude_code``, ``gemini_cli``, ``opencode``,
-  ``flash``, or operator-gated real robots). Works with ``--tui`` and
-  ``--dashboard`` for running and interrupting the initial task; in-run and
-  post-run follow-up messages are disabled.
-- **One cell per turn:** At most one ``python(code=...)`` call is accepted per
-  turn; extra calls in the same turn are rejected. For ``codex``, each turn runs
-  on an ephemeral Codex thread with client-side Codex tools and host skills
-  disabled (see :ref:`planner-codex-isolation`).
-- **Structured history rebuild and token budget:** Each turn rebuilds a fresh
-  prompt from the task instructions, prior Python cells with structured
-  tool-call summaries, and the latest observation, omitting raw
-  ``stdout``/``stderr`` logs and historical images. Passing ``--no-images``
-  also skips attaching the current turn's observation images (see *Prompt
-  Structure and Token Budget* below).
 
 Example command on LIBERO-PRO with Codex:
 
@@ -171,40 +234,6 @@ Example command on LIBERO-PRO with Codex:
      --suite libero_object_swap --task 2 --seed 0 \
      --planner codex --policy-mode code --context-strategy reconstructed_history \
      --output-dir ./runs/reconstructed-history
-
-.. dropdown:: ``reconstructed_history`` Default Overrides
-
-   ``--context-strategy reconstructed_history`` adjusts several CLI defaults (explicit user
-   CLI flags always override):
-
-   .. list-table:: ``reconstructed_history`` default overrides
-      :header-rows: 1
-      :widths: 30 25 45
-
-      * - Option
-        - ``default``
-        - ``reconstructed_history``
-      * - ``--max-turns``
-        - ``100``
-        - ``120``
-      * - ``--code-timeout-s``
-        - ``120``
-        - ``600``
-      * - ``--code-max-calls``
-        - ``100``
-        - ``32``
-      * - ``--planner-timeout-s``
-        - Episode limit: ``CODEX_TIMEOUT_S`` (``codex`` only), ``CELL_TIMEOUT_S``, or ``1200``
-        - Same episode wall-clock limit. Per-turn timeouts default to ``180`` s for ``api`` and ``300`` s for ``codex`` (overridable via ``RPENT_TURN_TIMEOUT_S``).
-      * - ``--reasoning-effort``
-        - ``high`` (``api``), ``none`` (``codex``)
-        - ``high`` (``api`` and ``codex``)
-      * - ``--codex-sandbox``
-        - ``full-access``
-        - ``read-only``
-      * - ``--context-window``
-        - Model length, or 200K fallback (``api`` only)
-        - ``api``: detected model context length, or ``300000`` when unavailable; ``codex``: ``300000``
 
 .. dropdown:: Prompt Structure and Token Budget
 
@@ -220,12 +249,44 @@ Example command on LIBERO-PRO with Codex:
      current observation images (unless ``--no-images`` is set).
 
    The ``reconstructed_history`` strategy never truncates prior history. When the
-   rendered prompt exceeds ``--context-window`` (default ``300000`` for
-   ``codex``, or the detected model context length with a ``300000`` fallback
-   for ``api``), the run stops immediately with ``token_window_exceeded`` so
-   the prompt prefix and KV cache stay intact.
+   rendered prompt exceeds ``--context-window``, the run stops immediately with
+   ``token_window_exceeded`` so the prompt prefix and KV cache stay intact. See
+   :ref:`code-as-policy-context-strategies` for default limits.
 
-To implement a custom context or compaction strategy, see :ref:`planner-context`.
+To implement a custom context strategy, see :ref:`planner-context`.
+
+.. _code-as-policy-prefix-compaction:
+
+Prefix Compaction Context Strategy
+----------------------------------
+
+Use ``--policy-mode code --context-strategy prefix_compaction`` to keep
+multi-turn conversation prefixes stable for KV cache reuse while bounding
+context growth. RPent retains the multi-turn conversation prefix across turns
+and compacts older observation images and earlier turns once usage reaches 75%
+of ``--context-window``.
+
+Example command on LIBERO-PRO with Codex:
+
+.. code-block:: bash
+
+   rpent --robot libero --libero-type pro \
+     --suite libero_object_swap --task 2 --seed 0 \
+     --planner codex --policy-mode code --context-strategy prefix_compaction \
+     --output-dir ./runs/prefix-compaction
+
+.. dropdown:: Compaction Behavior and Token Budget
+
+   At 75% of ``--context-window``, RPent compacts the request in two steps.
+   First, it replaces older per-turn observation images with placeholders while
+   keeping recent ones; if the request fits within the budget afterward,
+   compaction stops there. If usage is still over budget, it slides out earlier
+   turns while preserving the opening prompt and keeping tool-call pairing
+   intact.
+
+   On a provider context-overflow error after normal compaction, RPent performs
+   one forced-compaction retry removing remaining observation images before
+   halting with ``token_window_exceeded``.
 
 .. _pyrua-no-am:
 .. _code-as-policy-no-am:
@@ -234,7 +295,7 @@ Run Without an Action Model
 ---------------------------
 
 Pass ``--policy-mode code --no-am`` (optionally with
-``--context-strategy reconstructed_history``) to
+``--context-strategy reconstructed_history`` or ``prefix_compaction``) to
 skip starting the action model and hide action-model tools (such as
 ``pi0_pick`` and ``pi0_doubled`` on LIBERO) while keeping perception and native
 controls available.
@@ -297,20 +358,24 @@ Troubleshoot a Run
   and ``code_policy/calls.jsonl``. Adjust limits with ``--code-timeout-s`` and
   ``--code-max-calls``; see :ref:`code-as-policy-sandbox` for defaults and
   timeout boundary behavior.
-- **Codex refuses to start due to host MCP servers** (``reconstructed_history``).
+- **Codex refuses to start due to host MCP servers** (``reconstructed_history`` or ``prefix_compaction``).
   Remove ``[mcp_servers.rpent]`` and disable or remove any active extra
   ``mcp_servers`` from your Codex config, or isolate user config with a clean
   ``CODEX_HOME``. See :ref:`planner-codex-isolation` for the scanned config
   paths.
 - **Run hits the token-window budget** (``token_window_exceeded``).
-  See *Prompt Structure and Token Budget* under :ref:`code-as-policy-stateless`
-  for how the budget is enforced. Increase ``--context-window`` if your model
-  supports a larger window, or pass ``--no-images`` to reduce per-turn image
-  tokens.
+  Under ``reconstructed_history``, the run stops immediately when the rebuilt
+  prompt exceeds ``--context-window`` (see *Prompt Structure and Token Budget*
+  under :ref:`code-as-policy-stateless`). Under ``prefix_compaction``, RPent
+  compacts older observation images and earlier turns at 75% of ``--context-window``
+  and stops with ``token_window_exceeded`` only if the request still exceeds
+  the limit afterward. Increase ``--context-window`` if your model supports a
+  larger window, or pass ``--no-images`` to reduce per-turn image tokens.
 - **Run ends without code or rejects extra tool calls**
   (``no_code_budget`` / ``model_returned_without_code``). Under
-  ``--context-strategy reconstructed_history``, RPent accepts at most one
-  ``python(code=...)`` call per turn and rejects extra calls in the same turn.
+  ``reconstructed_history`` or ``prefix_compaction``, RPent accepts at most
+  one ``python(code=...)`` call per turn and rejects extra calls in the same
+  turn.
   Inspect ``transcript_*.json`` to see the model replies: exhausting retries on
   invalid submissions ends with ``model_returned_without_code``, while
   consecutive plain-text replies without a tool call end with

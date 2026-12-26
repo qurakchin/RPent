@@ -45,11 +45,11 @@ from rpent.planner.context.types import (
     format_tool_result_content,
     infer_image_media_type,
 )
-from rpent.planner.stateless._types import (
-    BackendTurnResult,
+from rpent.planner.engine import (
     external_cancel_requested,
     uncancel_current_task,
 )
+from rpent.planner.stateless._types import BackendTurnResult
 from rpent.planner.stateless.model_backends._codex_runtime import (
     _CodexTurnState,
     _McpBridge,

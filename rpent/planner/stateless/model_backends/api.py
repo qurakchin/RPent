@@ -34,17 +34,18 @@ from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 
 from rpent.planner.api_loop import build_model_settings
 from rpent.planner.base import REASONING_EFFORTS, _wait_for_cleanup
+from rpent.planner.context import TextPart as CtxTextPart
 from rpent.planner.context.adapters import request_to_pydantic_ai
 from rpent.planner.context.strategy import Request
 from rpent.planner.context.types import (
     PYTHON_TOOL_NAME,
     ToolCallPart,
 )
-from rpent.planner.stateless._types import (
-    BackendTurnResult,
+from rpent.planner.engine import (
     external_cancel_requested,
     uncancel_current_task,
 )
+from rpent.planner.stateless._types import BackendTurnResult
 from rpent.planner.stateless.gate import (
     DEFAULT_MAX_SUBMISSION_RETRIES,
     PYTHON_TOOL_DESCRIPTION,
@@ -78,6 +79,7 @@ class _TurnUsage:
     cached_input_tokens: int = 0
     output_tokens: int = 0
     reasoning_output_tokens: int = 0
+    last_request_tokens: int = 0
     requests: int = 0
     assistant_texts: list[str] = field(default_factory=list)
 
@@ -191,6 +193,15 @@ _GOOGLE_THINKING_BUDGET_MAP: dict[str, int] = {
 }
 
 
+def _request_has_cache_boundary(request: Request) -> bool:
+    return any(
+        isinstance(part, CtxTextPart) and part.cache_boundary
+        for item in request.items
+        if item.role in ("user", "tool")
+        for part in item.parts
+    )
+
+
 def _min_thinking_budget(model: Any, thinking: Any) -> int:
     if not isinstance(thinking, str):
         return 0
@@ -292,8 +303,6 @@ class ApiBackend:
             build_model_settings(self.model, self.max_tokens, self.reasoning_effort)
         )
         base["parallel_tool_calls"] = False
-        if isinstance(self.model, AnthropicModel):
-            base["anthropic_cache_messages"] = False
         thinking = False if self.reasoning_effort == "none" else self.reasoning_effort
         base["thinking"] = thinking
         thinking_budget = _min_thinking_budget(self.model, thinking)
@@ -307,6 +316,13 @@ class ApiBackend:
         )
         base["tool_choice"] = [PYTHON_TOOL_NAME] if tool_choice == "python" else "auto"
         return tool_choice, base
+
+    def _settings_for_request(self, request: Request) -> dict[str, Any]:
+        if self._settings.get(
+            "anthropic_cache_messages"
+        ) and _request_has_cache_boundary(request):
+            return {**self._settings, "anthropic_cache_messages": False}
+        return self._settings
 
     def adapt_system_prompt(self, raw_system_prompt: str) -> str:
         """Adapt the shared stateless system prompt for the API transport."""
@@ -398,7 +414,7 @@ class ApiBackend:
             request, include_images=not self.no_images
         )
         toolset = _ToolGateToolset(gate=tools, capture=self._capture)
-        settings = self._settings
+        settings = self._settings_for_request(request)
 
         # Callable model_settings bypasses pydantic-ai's static tool_choice check.
         capabilities: list[AbstractCapability[None]] = (
@@ -446,14 +462,18 @@ class ApiBackend:
                         usage.requests += 1
                         resp = node.model_response
                         if resp.usage is not None:
-                            usage.input_tokens += int(resp.usage.input_tokens or 0)
+                            req_in = int(resp.usage.input_tokens or 0)
+                            req_out = int(resp.usage.output_tokens or 0)
+                            usage.input_tokens += req_in
                             usage.cached_input_tokens += int(
                                 resp.usage.cache_read_tokens or 0
                             )
-                            usage.output_tokens += int(resp.usage.output_tokens or 0)
+                            usage.output_tokens += req_out
                             usage.reasoning_output_tokens += _extract_reasoning_tokens(
                                 resp.usage
                             )
+                            if req_in > 0:
+                                usage.last_request_tokens = req_in
                         for part in resp.parts:
                             if isinstance(part, PydanticTextPart) and part.content:
                                 usage.assistant_texts.append(part.content)
@@ -564,6 +584,7 @@ class ApiBackend:
             cached_input_tokens=usage.cached_input_tokens,
             output_tokens=usage.output_tokens,
             reasoning_output_tokens=usage.reasoning_output_tokens,
+            last_request_tokens=usage.last_request_tokens,
             requests=usage.requests,
             status=status,
             error=error,

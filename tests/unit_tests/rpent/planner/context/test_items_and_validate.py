@@ -12,29 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for context types, sanitization, history store, loader, and request validation."""
+"""Unit tests for context types, sanitization, conversation history, loader, and request validation."""
 
 from __future__ import annotations
 
 import json
 import math
+from types import MappingProxyType
 
 import numpy as np
 import pytest
 
+import rpent.planner.context as context_pkg
+from rpent.planner.context.history import ConversationHistory
+from rpent.planner.context.prefix_compaction import PrefixCompactionStrategy
 from rpent.planner.context.reconstructed_history import ReconstructedHistoryStrategy
 from rpent.planner.context.strategy import (
-    BaseCompactionStrategy,
+    BUILTIN_CONTEXT_STRATEGIES,
+    BaseContextStrategy,
     Request,
     TokenBudget,
+    TurnContext,
     estimate_request_tokens,
     load_strategy,
     validate_request,
 )
 from rpent.planner.context.types import (
     IMAGE_TOKEN_ESTIMATE,
-    CellRecord,
-    HistoryStore,
     ImagePart,
     InputTokenBudgetExceeded,
     InvalidRequestError,
@@ -98,34 +102,100 @@ def test_infer_image_media_type_and_estimate_tokens() -> None:
     )
 
 
-def test_history_store_tracks_cells_notes_and_act_range() -> None:
-    store = HistoryStore()
-    c1 = CellRecord(
-        cell_id=1, turn=1, code="robo.a()", calls=({"tool": "a"}, {"tool": "b"})
+def test_conversation_history_tracks_cells_notes_turns_and_act_range() -> None:
+    history = ConversationHistory(system_prompt="sys")
+    r1 = history.append_cell(
+        cell_id=1,
+        turn=1,
+        code="robo.a()",
+        calls=({"tool": "a"}, {"tool": "b"}),
     )
-    c2 = CellRecord(cell_id=2, turn=3, code="robo.c()", calls=({"tool": "c"},))
-    store.append_cell(c1)
-    store.append_note(2, "  thinking  ")
-    store.append_note(2, "   ")
-    store.append_cell(c2)
+    history.append_note(2, "  thinking  ")
+    history.append_note(2, "   ")
+    r2 = history.append_cell(
+        cell_id=2,
+        turn=3,
+        code="robo.c()",
+        calls=({"tool": "c"},),
+    )
 
-    assert c1.act_range == (0, 2)
-    assert c2.act_range == (2, 3)
-    assert store.cell_count == 2
-    assert store.total_act_calls == 3
-    assert store.notes == [(2, "thinking")]
-    assert store.entries == (c1, (2, "thinking"), c2)
+    assert r1 == (0, 2)
+    assert r2 == (2, 3)
+    assert history.cell_count == 2
+    assert history.total_act_calls == 3
+    assert [item.role for item in history.items] == [
+        "assistant",
+        "tool",
+        "assistant",
+        "assistant",
+        "tool",
+    ]
+    assert [item.turn for item in history.items] == [1, 1, 2, 3, 3]
+    assert history.items[2].parts == (TextPart("thinking"),)
+    assert history.items[1].parts[0].content["cell"]["act_range"] == [0, 2]  # type: ignore[union-attr]
+    assert history.items[4].parts[0].content["cell"]["act_range"] == [2, 3]  # type: ignore[union-attr]
 
 
 def test_load_strategy_builtins_and_errors() -> None:
+    assert BUILTIN_CONTEXT_STRATEGIES == (
+        "default",
+        "reconstructed_history",
+        "prefix_compaction",
+    )
     assert load_strategy("default") is None
     assert load_strategy(" default ") is None
     loaded = load_strategy("reconstructed_history")
     assert isinstance(loaded, ReconstructedHistoryStrategy)
+    compacting = load_strategy("prefix_compaction")
+    assert isinstance(compacting, PrefixCompactionStrategy)
     with pytest.raises(ValueError, match="non-empty"):
         load_strategy("   ")
     with pytest.raises(ValueError, match="Unsupported context strategy"):
         load_strategy("unknown_strategy")
+
+
+def test_token_budget_and_turn_context_invariants() -> None:
+    assert TokenBudget(window=100).window == 100
+    for bad_window in (True, False, 0, -1):
+        with pytest.raises(ValueError, match="positive integer"):
+            TokenBudget(window=bad_window)  # type: ignore[arg-type]
+
+    nested: dict[str, object] = {"a": [1, 2]}
+    item = Item(role="user", parts=(TextPart("hi"),), turn=1)
+    ctx_none = TurnContext(
+        turn=1,
+        system_prompt="sys",
+        items=[item],  # type: ignore[arg-type]
+        tools=None,
+        memo=nested,
+    )
+    assert isinstance(ctx_none.items, tuple) and ctx_none.items == (item,)
+    assert ctx_none.tools is None
+    assert isinstance(ctx_none.memo, MappingProxyType)
+    nested["a"] = [99]
+    assert ctx_none.memo["a"] == [1, 2]
+    with pytest.raises(TypeError):
+        ctx_none.memo["b"] = 3  # type: ignore[index]
+
+    ctx_empty = TurnContext(turn=1, system_prompt="sys", tools=())
+    assert ctx_empty.tools == ()
+    ctx_list_tools = TurnContext(
+        turn=1,
+        system_prompt="sys",
+        tools=[{"type": "function"}],  # type: ignore[arg-type]
+    )
+    assert ctx_list_tools.tools == ({"type": "function"},)
+
+
+def test_context_package_drops_removed_legacy_exports() -> None:
+    for removed in (
+        "BaseCompactionStrategy",
+        "compact_request",
+        "HistoryStore",
+        "MessageContext",
+        "require_strategy_context",
+    ):
+        assert not hasattr(context_pkg, removed), removed
 
 
 def test_validate_request_accepts_valid_multi_turn_and_enforces_invariants() -> None:
@@ -298,10 +368,9 @@ def test_validate_request_rejects_broken_tool_pairing_and_invalid_parts() -> Non
             validate_request(bad)
 
 
-def test_base_compaction_strategy_requires_override() -> None:
-    req = _req(Item(role="user", parts=(TextPart("hello"),)))
-    with pytest.raises(NotImplementedError):
-        BaseCompactionStrategy().compact_request(req, budget=TokenBudget(window=100))
+def test_base_context_strategy_is_abstract() -> None:
+    with pytest.raises(TypeError, match="build_request"):
+        BaseContextStrategy()  # type: ignore[abstract]
 
 
 def test_validate_request_checks_tool_call_raw_arguments() -> None:
@@ -347,10 +416,237 @@ def test_context_package_import_stays_lightweight() -> None:
 
     code = (
         "import sys; "
-        "from rpent.planner.context import BaseCompactionStrategy, Request; "
+        "from rpent.planner.context import BaseContextStrategy, Request; "
+        "from rpent.planner.context.history import ConversationHistory; "
+        "from rpent.planner.context.reconstructed_history import ReconstructedHistoryStrategy; "
         "assert 'rpent.tools' not in sys.modules and 'imageio' not in sys.modules; "
-        "from rpent.planner.context import ReconstructedHistoryStrategy; "
         "assert ReconstructedHistoryStrategy is not None"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_rollout_frames_leave_label_empty_wire_clean_and_preserve_media_type() -> None:
+    from rpent.planner.context.adapters import request_to_openai_messages
+    from rpent.planner.context.history import _opening_item, _tool_return_item
+    from rpent.planner.context.prefix_compaction import (
+        file_id_for,
+        placeholder_image_url,
+    )
+    from rpent.planner.context.types import ObservationSnapshot
+    from rpent.tools.observation import CameraMetadata
+
+    webp_bytes = b"RIFF\x00\x00\x00\x00WEBPfake"
+    meta = CameraMetadata(
+        camera="wrist", step=0, image_shape=(4, 4), media_type="image/webp"
+    )
+    opening = _opening_item(
+        "Start.",
+        initial_images=(webp_bytes,),
+        initial_image_metadata=(meta,),
+        turn=1,
+    )
+    assert opening is not None
+    open_texts = [p.text for p in opening.parts if isinstance(p, TextPart)]
+    assert any('camera="wrist"' in t for t in open_texts)
+    open_img = next(p for p in opening.parts if isinstance(p, ImagePart))
+    assert open_img.label == ""
+    assert open_img.metadata is None
+    assert open_img.media_type == "image/webp"
+    assert placeholder_image_url(open_img) == f"rpent-image://{file_id_for(webp_bytes)}"
+
+    tool_item = _tool_return_item(
+        tool_name="view_env",
+        tool_call_id="c1",
+        text="ok",
+        images=(webp_bytes,),
+        image_envelope=("", ""),
+        image_metadata=(meta,),
+        turn=1,
+    )
+    expected_tag = (
+        f'<tool_result tool_name="view_env" tool_call_id="c1" '
+        f'file_id="{file_id_for(webp_bytes)}">'
+    )
+    assert any(
+        isinstance(p, TextPart) and p.text == expected_tag for p in tool_item.parts
+    )
+    tool_img = next(p for p in tool_item.parts if isinstance(p, ImagePart))
+    assert tool_img.label == ""
+    assert tool_img.metadata is None
+    assert tool_img.media_type == "image/webp"
+    assert placeholder_image_url(tool_img) == f"rpent-image://{file_id_for(webp_bytes)}"
+
+    req = _req(
+        opening,
+        Item(role="assistant", parts=(ToolCallPart("c1", "view_env", {}),), turn=1),
+        tool_item,
+    )
+    wire = request_to_openai_messages(req)
+    for msg in wire:
+        content = msg.get("content")
+        if isinstance(content, list):
+            assert not any(
+                part.get("type") == "text" and "[Image:" in part.get("text", "")
+                for part in content
+            )
+
+    history = ConversationHistory(system_prompt="sys")
+    history.append_turn_observation(
+        ObservationSnapshot(
+            state={"step": 2},
+            images=(ImagePart(data=webp_bytes, metadata=meta),),
+            step_index=2,
+        ),
+        turn=2,
+    )
+    obs_texts = [p.text for p in history.items[0].parts if isinstance(p, TextPart)]
+    assert any('camera="wrist"' in t for t in obs_texts)
+    assert not any("Current camera:" in t for t in obs_texts)
+    obs_img = next(p for p in history.items[0].parts if isinstance(p, ImagePart))
+    assert obs_img.label == ""
+    assert obs_img.media_type == "image/webp"
+
+
+def test_validate_request_estimated_tokens_override_and_validation() -> None:
+    """validate_request honors valid estimated_tokens overrides and rejects invalid ones."""
+    req = _req(Item(role="user", parts=(TextPart("hello world"),)))
+
+    assert validate_request(req, estimated_tokens=0) == 0
+    assert validate_request(req, max_input_tokens=50, estimated_tokens=42) == 42
+    assert validate_request(req, max_input_tokens=42, estimated_tokens=42) == 42
+
+    with pytest.raises(InputTokenBudgetExceeded) as exc_info:
+        validate_request(req, max_input_tokens=10, estimated_tokens=11)
+    assert exc_info.value.estimated_tokens == 11
+    assert exc_info.value.limit == 10
+
+    for bad_estimate in (True, -1, "x"):
+        with pytest.raises(
+            ValueError, match="estimated_tokens must be a non-negative integer"
+        ):
+            validate_request(req, estimated_tokens=bad_estimate)  # type: ignore[arg-type]
+
+
+def test_append_cell_deduplicates_payload_and_preserves_reconstructed_jsonl() -> None:
+    """append_cell omits duplicate code/note and strips state/images while rendering identically."""
+    raw_call = {
+        "tool": "move",
+        "arguments": {"dx": 0.1},
+        "result": {
+            "result": {"ok": True, "images": [b"huge"], "image": b"huge2"},
+            "state": {"step": 1, "joints": [0.0, 0.1]},
+        },
+    }
+    history = ConversationHistory(system_prompt="sys")
+    history.append_cell(
+        cell_id=1,
+        turn=1,
+        code="robo.move(dx=0.1)",
+        calls=[raw_call],
+        elapsed_s=0.5,
+        stop_reason="completed",
+        assistant_note="stepping forward",
+    )
+
+    tool_item = history.items[1]
+    assert isinstance(tool_item.parts[0], ToolResultPart)
+    cell_payload = tool_item.parts[0].content["cell"]
+    assert "code" not in cell_payload
+    assert "assistant_note" not in cell_payload
+
+    stored_call = tool_item.parts[0].content["calls"][0]
+    assert stored_call == {
+        "tool": "move",
+        "arguments": {"dx": 0.1},
+        "result": {"ok": True},
+    }
+
+    # Verify ReconstructedHistoryStrategy produces byte-identical JSONL vs raw unstripped history.
+    raw_history = ConversationHistory(system_prompt="sys")
+    raw_history.items.append(history.items[0])
+    raw_history.items.append(
+        Item(
+            role="tool",
+            parts=(
+                ToolResultPart(
+                    call_id="cell_000001",
+                    name="python",
+                    content={
+                        "cell": {
+                            **cell_payload,
+                            "code": "robo.move(dx=0.1)",
+                            "assistant_note": "stepping forward",
+                        },
+                        "calls": [raw_call],
+                    },
+                    is_error=False,
+                ),
+            ),
+            turn=1,
+        )
+    )
+    strategy = ReconstructedHistoryStrategy()
+    req_compact = strategy.build_request(
+        TurnContext(turn=2, system_prompt="sys", items=tuple(history.items))
+    )
+    req_raw = strategy.build_request(
+        TurnContext(turn=2, system_prompt="sys", items=tuple(raw_history.items))
+    )
+    assert req_compact.items[0].parts[0].text == req_raw.items[0].parts[0].text  # type: ignore[union-attr]
+
+
+def test_append_turn_observation_replace_trailing_user() -> None:
+    """replace_trailing_user overwrites the trailing user item and resets stale usage anchor."""
+    from rpent.planner.context.types import ObservationSnapshot
+
+    history = ConversationHistory(system_prompt="sys")
+    history.append_opening("first")
+    history.record_usage(123)
+    assert history._last_usage_item_count == 1
+
+    history.append_turn_observation(
+        ObservationSnapshot(state={"step": 2}),
+        turn=2,
+        replace_trailing_user=True,
+    )
+    assert len(history.items) == 1
+    assert history.items[0].turn == 2
+    assert history.last_usage == 0
+    assert history._last_usage_item_count is None
+
+
+def test_default_strategy_is_non_persisting_and_preserves_history() -> None:
+    """Default BaseContextStrategy has persist_history=False and leaves history untouched."""
+
+    class _ViewStrategy(BaseContextStrategy):
+        name = "view"
+
+        def build_request(self, ctx: TurnContext) -> Request:
+            return Request(
+                system=f"view:{ctx.system_prompt}",
+                items=(
+                    Item(role="user", parts=(TextPart("projected"),), turn=ctx.turn),
+                ),
+            )
+
+    strategy = _ViewStrategy()
+    assert BaseContextStrategy.persist_history is False
+    assert strategy.persist_history is False
+
+    history = ConversationHistory(system_prompt="sys", strategy=strategy)
+    history.append_opening("opening")
+    history.append_cell(cell_id=1, turn=1, code="x = 1")
+    snapshot = list(history.items)
+
+    req1, compacted1 = history.build_turn_request(turn=1)
+    assert compacted1 is False
+    assert req1.items[0].parts[0].text == "projected"  # type: ignore[union-attr]
+    assert history.items == snapshot
+    assert history.compaction_count == 0
+
+    req2, compacted2 = history.build_turn_request(turn=2, force=True)
+    assert compacted2 is False
+    assert req2.items[0].parts[0].text == "projected"  # type: ignore[union-attr]
+    assert history.items == snapshot
+    assert history.compaction_count == 0

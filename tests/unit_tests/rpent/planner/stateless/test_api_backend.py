@@ -284,9 +284,9 @@ def test_api_backend_validation_capture_and_finish_reason_errors(
 def test_external_cancel_propagates_on_python_310(
     unsandboxed_worker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rpent.planner.stateless._types import external_cancel_requested
+    from rpent.planner.engine import external_cancel_requested
 
-    monkeypatch.setattr("rpent.planner.stateless._types.sys.version_info", (3, 10, 12))
+    monkeypatch.setattr("rpent.planner.engine.sys.version_info", (3, 10, 12))
     assert external_cancel_requested(cancel_requested=False) is True
     assert external_cancel_requested(cancel_requested=True) is False
 
@@ -385,3 +385,90 @@ def test_external_cancel_propagates_on_python_310(
         assert anthropic_backend._settings["max_tokens"] > 16384
     finally:
         tools.close()
+
+
+def test_api_backend_anthropic_cache_messages_follows_cache_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Anthropic message caching turns off only for requests containing a cache boundary."""
+    from rpent.planner.context.prefix_compaction import (
+        PrefixCompactionConfig,
+        PrefixCompactionStrategy,
+    )
+    from rpent.planner.context.reconstructed_history import (
+        ReconstructedHistoryStrategy,
+    )
+    from rpent.planner.context.strategy import TurnContext
+    from rpent.planner.context.types import (
+        ObservationSnapshot,
+        ToolCallPart,
+        ToolResultPart,
+    )
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    backend = ApiBackend(
+        model=AnthropicModel("claude-sonnet-4-5"),
+        reasoning_effort="none",
+    )
+    assert backend._settings["anthropic_cache_messages"] is True
+    original_settings = dict(backend._settings)
+
+    recon_strategy = ReconstructedHistoryStrategy()
+    recon_req = recon_strategy.build_request(
+        TurnContext(
+            turn=1,
+            system_prompt="System rules.",
+            task_prompt="Do task.",
+            items=(),
+            observation=ObservationSnapshot(state={"ok": True}, text="obs"),
+        )
+    )
+    assert any(
+        isinstance(part, CtxTextPart) and part.cache_boundary
+        for item in recon_req.items
+        if item.role in ("user", "tool")
+        for part in item.parts
+    )
+    recon_settings = backend._settings_for_request(recon_req)
+    assert recon_settings["anthropic_cache_messages"] is False
+
+    prefix_strategy = PrefixCompactionStrategy(
+        PrefixCompactionConfig(
+            max_messages=20,
+            keep_messages=4,
+            keep_recent_images=1,
+            keep_recent_thinking=1,
+        )
+    )
+    prefix_items_turn1 = (Item(role="user", parts=(CtxTextPart("Do task."),)),)
+    prefix_items_turn2 = prefix_items_turn1 + (
+        Item(
+            role="assistant",
+            parts=(
+                ToolCallPart(call_id="c1", name="python", arguments={"code": "x=1"}),
+            ),
+        ),
+        Item(
+            role="tool",
+            parts=(ToolResultPart(call_id="c1", name="python", content="ok"),),
+        ),
+    )
+    for turn, items in ((1, prefix_items_turn1), (2, prefix_items_turn2)):
+        prefix_req = prefix_strategy.build_request(
+            TurnContext(
+                turn=turn,
+                system_prompt="System rules.",
+                task_prompt="Do task.",
+                items=items,
+            )
+        )
+        assert not any(
+            isinstance(part, CtxTextPart) and part.cache_boundary
+            for item in prefix_req.items
+            if item.role in ("user", "tool")
+            for part in item.parts
+        )
+        prefix_settings = backend._settings_for_request(prefix_req)
+        assert prefix_settings["anthropic_cache_messages"] is True
+
+    assert backend._settings == original_settings

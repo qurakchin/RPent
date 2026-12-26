@@ -136,6 +136,7 @@ def test_driver_multi_turn_finish_usage_events_and_stats(
     assert res.stats["input_tokens"] == 250
     assert res.stats["cached_input_tokens"] == 100
     assert res.stats["output_tokens"] == 70
+    assert res.stats["compactions"] == 0
     assert res.stop_info["category"] == "finish"
     assert res.stop_info["execution_certain"] is True
     assert res.stop_info["cleanup_complete"] is True
@@ -246,9 +247,7 @@ def test_driver_handles_native_finish_uncertain_state_and_cancellations(
 
     # 3. Wall budget exhausted halts deterministically without sleeping races.
     now = [100.0]
-    monkeypatch.setattr(
-        "rpent.planner.stateless.planner.time.monotonic", lambda: now[0]
-    )
+    monkeypatch.setattr("rpent.planner.engine.time.monotonic", lambda: now[0])
     monkeypatch.setattr("rpent.planner.stateless.retry.time.monotonic", lambda: now[0])
 
     def _advance_clock(**kwargs: Any) -> BackendTurnResult:
@@ -432,11 +431,11 @@ def test_driver_stats_parity_clean_epoch_gate_capture_and_watcher_prefix(
 
             ext_planner = StatelessPlanner(_SlowCloseBackend([_wait_for_sigint]))
             task = asyncio.create_task(
-                ext_planner._solve(
-                    prompt="Go.",
-                    policy_tools=ext_tools,
-                    max_turns=2,
+                ext_planner.asolve(
                     system_prompt="Rules.",
+                    user_message="Go.",
+                    toolkit=ext_tools,
+                    max_turns=2,
                     input_queue=None,
                     dashboard_interaction=None,
                     cancellation=PlannerCancellation(),
@@ -568,15 +567,31 @@ def test_cleanup_solve_marks_incomplete_when_cancel_active_and_wait_fails(
 
         tools.cancel_active_and_wait = _failing_cancel  # type: ignore[method-assign]
         planner = StatelessPlanner(ScriptedBackend([]))
-        state = planner._prepare_solve(policy_tools=tools, system_prompt="Rules.")
-        state.interrupt_claimed = True
-        asyncio.run(planner._cleanup_solve(state, tools, dash))  # type: ignore[arg-type]
+        state = planner._new_state(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools,
+            max_turns=3,
+            cancellation=PlannerCancellation(),
+            budget_exhausted=None,
+            scene_cache=None,
+        )
+        state.history = asyncio.run(
+            planner.protocol.on_start(
+                state,
+                input_queue=None,
+                dashboard_interaction=dash,
+                tool_guard=None,
+            )
+        )
+        state.protocol_state.interrupt_claimed = True
+        asyncio.run(planner.protocol.on_cleanup(state, dashboard_interaction=dash))
         assert state.cleanup_complete is False
         assert dash_errors == [
             ("interrupt", "RuntimeError: drain boom"),
             ("replacement", "RuntimeError: drain boom"),
         ]
-        res = planner._finalize_result(state, tools)
+        res = planner.protocol.finalize_result(state)
         assert res.stop_info["cleanup_complete"] is False
         assert res.stop_info["allow_new_session"] is False
 
@@ -678,3 +693,1024 @@ def test_readonly_interrupted_cell_halts_immediately_without_extra_turn(
         assert tools.finish_result is None
     finally:
         tools.close()
+
+
+def test_stateless_planner_with_prefix_compaction_strategy_multi_turn(
+    unsandboxed_worker: Path,
+) -> None:
+    """StatelessPlanner runs multi-turn cells with memo, limits, budget, and prefix compaction."""
+    from rpent.planner.context.prefix_compaction import (
+        IMAGE_OMITTED,
+        PrefixCompactionConfig,
+        PrefixCompactionStrategy,
+    )
+    from rpent.planner.context.types import ImagePart, TextPart, ToolResultPart
+
+    def _obs_png(tag: bytes) -> bytes:
+        import struct
+
+        ihdr = struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + ihdr
+            + b"\x00\x00\x00\x00"
+            + tag
+        )
+
+    obs_seq = 0
+
+    def _observe_distinct() -> ToolResult:
+        nonlocal obs_seq
+        obs_seq += 1
+        return ToolResult(
+            data={
+                "pos": obs_seq * 0.1,
+                "step": obs_seq,
+                "images": [{"camera": "front"}],
+            },
+            images=[_obs_png(f"f{obs_seq}".encode())],
+        )
+
+    robot = DummyRobotToolkit(observe_hook=_observe_distinct)
+    tools = make_policy_tools(unsandboxed_worker / "prefix_compaction", robot)
+    strategy = PrefixCompactionStrategy(
+        PrefixCompactionConfig(
+            max_messages=None,
+            keep_messages=8,
+            context_window=64_000,
+            max_fraction=0.5,
+            max_tokens=300,
+            keep_recent_images=1,
+            keep_recent_thinking=1,
+            preserve_opening_images=False,
+        )
+    )
+    backend = ScriptedBackend(
+        [
+            BackendTurnResult(
+                code="memo['step'] = 1\nmemo['tag'] = 'alpha'\nrobo.move(dx=0.1)",
+                assistant_text="Moving forward.",
+                input_tokens=80,
+                output_tokens=20,
+                requests=1,
+            ),
+            BackendTurnResult(
+                code="memo['step'] = 2\nrobo.move(dx=0.2)",
+                assistant_text="Moving again.",
+                # High usage exceeds max_tokens=300 so Turn 3 triggers prefix compaction.
+                input_tokens=500,
+                output_tokens=25,
+                requests=1,
+            ),
+            BackendTurnResult(
+                code="robo.finish(status='done', summary='ok')",
+                assistant_text="Finishing task.",
+                input_tokens=200,
+                output_tokens=20,
+                requests=1,
+            ),
+        ]
+    )
+    try:
+        res = StatelessPlanner(backend, strategy=strategy).solve(
+            system_prompt="Rules.",
+            user_message="Move and finish.",
+            toolkit=tools,
+            max_turns=4,
+        )
+    finally:
+        tools.close()
+
+    assert res.stop_reason == "finish"
+    assert res.finish_result is not None
+    assert res.finish_result["status"] == "done"
+    assert res.stats["cells_executed"] == 3
+    assert res.stats["compactions"] == 2
+    assert len(backend.requests_seen) == 3
+
+    # Turn 1 opening item carries the task prompt, limits/budget, and 1-based turn.
+    req1 = backend.requests_seen[0]
+    assert req1.items
+    assert req1.items[0].role == "user"
+    assert req1.items[0].turn == 1
+    req1_text = "\n".join(
+        p.text for item in req1.items for p in item.parts if isinstance(p, TextPart)
+    )
+    assert "Move and finish." in req1_text
+    assert '"limits"' in req1_text
+    assert '"budget"' in req1_text
+    assert '"task_cells_remaining": 4' in req1_text
+
+    # Turn 2 sees memo state persisted from Turn 1 and paired assistant/tool Items.
+    req2 = backend.requests_seen[1]
+    req2_text = "\n".join(
+        p.text for item in req2.items for p in item.parts if isinstance(p, TextPart)
+    )
+    assert '"memo"' in req2_text
+    assert '"alpha"' in req2_text
+    assistant_items = [item for item in req2.items if item.role == "assistant"]
+    tool_items = [item for item in req2.items if item.role == "tool"]
+    assert len(assistant_items) == 1
+    assert len(tool_items) == 1
+    assert assistant_items[0].turn == 1
+    assert tool_items[0].turn == 1
+
+    call_parts = [p for p in assistant_items[0].parts if isinstance(p, ToolCallPart)]
+    result_parts = [p for p in tool_items[0].parts if isinstance(p, ToolResultPart)]
+    assert len(call_parts) == 1
+    assert len(result_parts) == 1
+    assert call_parts[0].call_id == result_parts[0].call_id
+    assert call_parts[0].name == "python"
+    assert result_parts[0].name == "python"
+    assert isinstance(result_parts[0].content, dict)
+    assert "cell" in result_parts[0].content
+    assert req2.items[-1].role == "user"
+    assert req2.items[-1].turn == 2
+
+    # Turn 3 triggered prefix compaction: older images were replaced with IMAGE_OMITTED.
+    req3 = backend.requests_seen[2]
+    req3_images = [
+        p for item in req3.items for p in item.parts if isinstance(p, ImagePart)
+    ]
+    assert len(req3_images) == 1
+    assert any(
+        isinstance(p, TextPart) and p.text == IMAGE_OMITTED
+        for item in req3.items
+        for p in item.parts
+    )
+    req3_text = "\n".join(
+        p.text for item in req3.items for p in item.parts if isinstance(p, TextPart)
+    )
+    assert '"alpha"' in req3_text
+    assert '"limits"' in req3_text
+    assert '"budget"' in req3_text
+
+
+def test_api_backend_multi_repair_last_request_tokens_uses_final_usage_only(
+    unsandboxed_worker: Path,
+) -> None:
+    from pydantic_ai.messages import ModelResponse
+    from pydantic_ai.messages import ToolCallPart as PydanticToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.usage import RequestUsage
+
+    from rpent.planner.context.strategy import Request
+    from rpent.planner.context.types import Item, TextPart
+    from rpent.planner.stateless.model_backends.api import ApiBackend
+
+    attempts = 0
+    usages = [(100, 20), (180, 30), (260, 40)]
+
+    def _model_fn(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        in_tok, out_tok = usages[attempts]
+        attempts += 1
+        code = (
+            "def broken(:"
+            if attempts == 1
+            else ("if:" if attempts == 2 else "robo.move(dx=0.1)")
+        )
+        return ModelResponse(
+            parts=[
+                PydanticToolCallPart(
+                    tool_name="python", args={"code": code}, tool_call_id=f"c{attempts}"
+                )
+            ],
+            usage=RequestUsage(input_tokens=in_tok, output_tokens=out_tok),
+        )
+
+    tools = make_policy_tools(unsandboxed_worker / "api_multi_repair")
+    try:
+        gate = _ToolGate(tools)
+        gate.begin_turn(turn=1, next_cell_index=1)
+        backend = ApiBackend(model=FunctionModel(_model_fn), reasoning_effort="none")
+        res = asyncio.run(
+            backend.submit_turn(
+                request=Request(
+                    system="Rules.",
+                    items=(Item(role="user", parts=(TextPart("Go."),)),),
+                ),
+                tools=gate,
+            )
+        )
+    finally:
+        tools.close()
+
+    assert attempts == 3
+    assert res.status == "completed"
+    assert res.input_tokens == 540
+    assert res.output_tokens == 90
+    # Must be the final ModelResponse pure input tokens only (260), NOT input+output (300) or summed (630).
+    assert res.last_request_tokens == 260
+
+
+def test_stateless_planner_enforces_wall_timeout_without_retries_or_turn_timeout(
+    unsandboxed_worker: Path,
+) -> None:
+    import time
+
+    async def _slow_turn(**kwargs: Any) -> BackendTurnResult:
+        await asyncio.sleep(2.0)
+        return BackendTurnResult(code="robo.move(dx=0.1)")
+
+    backend = ScriptedBackend([_slow_turn])
+    tools = make_policy_tools(unsandboxed_worker / "wall_timeout_no_retries")
+    started = time.monotonic()
+    try:
+        res = StatelessPlanner(
+            backend,
+            planner_timeout_s=0.15,
+            turn_timeout_s=None,
+            max_turn_retries=0,
+        ).solve(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools,
+            max_turns=3,
+        )
+    finally:
+        tools.close()
+    elapsed = time.monotonic() - started
+
+    assert res.stop_reason == "wall_budget_exhausted"
+    assert elapsed < 1.5
+    assert backend.timeouts_seen
+    assert backend.timeouts_seen[0] is not None
+    assert 0 < backend.timeouts_seen[0] <= 0.15
+
+
+def test_stateless_planner_with_custom_context_strategy_and_token_counters(
+    unsandboxed_worker: Path,
+) -> None:
+    """Custom BaseContextStrategy with persist_history=True and custom token_counters runs cleanly."""
+    from collections.abc import Callable
+    from typing import ClassVar
+
+    from rpent.planner.context.strategy import (
+        BaseContextStrategy,
+        Request,
+        TurnContext,
+    )
+    from rpent.planner.context.types import ToolResultPart
+
+    text_calls: list[str] = []
+    image_calls: list[bytes] = []
+    turns_built: list[tuple[int, int]] = []
+
+    def _count_text(text: str) -> int:
+        text_calls.append(text)
+        return len(text) + 1
+
+    def _count_image(data: bytes) -> int:
+        image_calls.append(data)
+        return 42
+
+    observed_tokens: list[int | None] = []
+
+    class _CustomStrategy(BaseContextStrategy):
+        name: str = "custom_test"
+        persist_history: ClassVar[bool] = True
+
+        def token_counters(
+            self,
+        ) -> tuple[Callable[[str], int] | None, Callable[[bytes], int] | None]:
+            return _count_text, _count_image
+
+        def build_request(self, ctx: TurnContext) -> Request:
+            assert ctx.count_text is _count_text
+            assert ctx.count_image_tokens is _count_image
+            observed_tokens.append(ctx.current_tokens)
+            turns_built.append((ctx.turn, len(ctx.items)))
+            return Request(system=ctx.system_prompt, items=ctx.items)
+
+    robot = DummyRobotToolkit()
+    tools = make_policy_tools(unsandboxed_worker / "custom_strategy", robot)
+    backend = ScriptedBackend(
+        [
+            BackendTurnResult(
+                code="robo.move(dx=0.1)",
+                input_tokens=100,
+                output_tokens=20,
+                requests=1,
+            ),
+            BackendTurnResult(
+                code="robo.finish(status='done', summary='custom ok')",
+                input_tokens=150,
+                output_tokens=25,
+                requests=1,
+            ),
+        ]
+    )
+    try:
+        res = StatelessPlanner(backend, strategy=_CustomStrategy()).solve(
+            system_prompt="Custom rules.",
+            user_message="Run custom strategy.",
+            toolkit=tools,
+            max_turns=3,
+        )
+    finally:
+        tools.close()
+
+    assert res.stop_reason == "finish"
+    assert res.finish_result is not None
+    assert res.finish_result["summary"] == "custom ok"
+    assert len(turns_built) == 2
+    assert turns_built[0][0] == 1
+    assert turns_built[1][0] == 2
+    assert turns_built[1][1] > turns_built[0][1]
+    assert observed_tokens[0] is None
+    assert observed_tokens[1] is not None and observed_tokens[1] > 120
+    assert text_calls, "expected custom count_text callback to be invoked"
+
+    req2 = backend.requests_seen[1]
+    paired_call_ids = {
+        part.call_id
+        for item in req2.items
+        if item.role == "assistant"
+        for part in item.parts
+        if isinstance(part, ToolCallPart)
+    }
+    paired_result_ids = {
+        part.call_id
+        for item in req2.items
+        if item.role == "tool"
+        for part in item.parts
+        if isinstance(part, ToolResultPart)
+    }
+    assert paired_call_ids and paired_call_ids == paired_result_ids
+
+
+def test_record_cell_if_new_records_all_20_turns_after_begin_turn_clears_record(
+    unsandboxed_worker: Path,
+) -> None:
+    """Clearing _last_cell_record between turns must not skip later cells via id reuse."""
+    import gc
+
+    from rpent.planner.stateless.planner import CodePolicyTurnProtocol
+    from rpent.planner.stateless.policy_tools import CellRecord
+
+    tools = make_policy_tools(unsandboxed_worker / "record_20_turns")
+    try:
+        planner = StatelessPlanner(ScriptedBackend([]))
+        state = planner._new_state(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools,
+            max_turns=25,
+            cancellation=PlannerCancellation(),
+            budget_exhausted=None,
+            scene_cache=None,
+        )
+        state.history = asyncio.run(
+            planner.protocol.on_start(
+                state,
+                input_queue=None,
+                dashboard_interaction=None,
+                tool_guard=None,
+            )
+        )
+        ps = state.protocol_state
+        for turn in range(1, 21):
+            tools.begin_turn(turn)
+            gc.collect()
+            state.turn = turn
+            rec = CellRecord(cell_id=turn, turn=turn, code=f"x = {turn}")
+            tools._last_cell_record = rec
+            recorded = CodePolicyTurnProtocol._record_cell_if_new(state, ps)
+            assert recorded is rec
+            assert ps.last_recorded_record is rec
+            # Calling again with the same record in the same turn is a no-op.
+            CodePolicyTurnProtocol._record_cell_if_new(state, ps)
+
+        assert state.history.cell_count == 20
+        summaries = state.history.cell_summary_messages()
+        assert len(summaries) == 20
+        assert [s["cell_id"] for s in summaries] == [
+            f"cell_{i:06d}" for i in range(1, 21)
+        ]
+    finally:
+        tools.close()
+
+
+def test_submit_turn_maps_post_wall_budget_timeout_error_to_wall_budget_exhausted(
+    unsandboxed_worker: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Error returned after wall budget expires maps to wall_budget_exhausted."""
+    from rpent.planner.context.strategy import Request
+    from rpent.planner.context.types import Item, TextPart
+
+    now = [100.0]
+    monkeypatch.setattr("rpent.planner.engine.time.monotonic", lambda: now[0])
+
+    async def _timeout_after_budget(**kwargs: Any) -> BackendTurnResult:
+        now[0] += 0.1
+        return BackendTurnResult(
+            status="error", error="TimeoutError: backend deadline exceeded"
+        )
+
+    tools = make_policy_tools(unsandboxed_worker / "submit_wall_exhausted")
+    try:
+        planner = StatelessPlanner(
+            ScriptedBackend([_timeout_after_budget]),
+            planner_timeout_s=0.05,
+            turn_timeout_s=None,
+            max_turn_retries=0,
+        )
+        state = planner._new_state(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools,
+            max_turns=3,
+            cancellation=PlannerCancellation(),
+            budget_exhausted=None,
+            scene_cache=None,
+        )
+        state.history = asyncio.run(
+            planner.protocol.on_start(
+                state,
+                input_queue=None,
+                dashboard_interaction=None,
+                tool_guard=None,
+            )
+        )
+        req = Request(
+            system="Rules.", items=(Item(role="user", parts=(TextPart("Go."),)),)
+        )
+        outcome = asyncio.run(planner.protocol.submit_turn(state, req))
+        assert outcome.status == "error"
+        assert state.stop_reason == "wall_budget_exhausted"
+    finally:
+        tools.close()
+
+
+def test_api_backend_zero_input_tokens_does_not_pollute_last_request_tokens(
+    unsandboxed_worker: Path,
+) -> None:
+    """input_tokens=0, output_tokens=50 leaves last_request_tokens at 0."""
+    from pydantic_ai.messages import ModelResponse
+    from pydantic_ai.messages import ToolCallPart as PydanticToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.usage import RequestUsage
+
+    from rpent.planner.context.strategy import Request
+    from rpent.planner.context.types import Item, TextPart
+    from rpent.planner.stateless.model_backends.api import ApiBackend
+
+    def _model_fn(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(
+            parts=[
+                PydanticToolCallPart(
+                    tool_name="python", args={"code": "x = 1"}, tool_call_id="c1"
+                )
+            ],
+            usage=RequestUsage(input_tokens=0, output_tokens=50),
+        )
+
+    tools = make_policy_tools(unsandboxed_worker / "api_zero_input_tokens")
+    try:
+        gate = _ToolGate(tools)
+        gate.begin_turn(turn=1, next_cell_index=1)
+        backend = ApiBackend(model=FunctionModel(_model_fn), reasoning_effort="none")
+        res = asyncio.run(
+            backend.submit_turn(
+                request=Request(
+                    system="Rules.",
+                    items=(Item(role="user", parts=(TextPart("Go."),)),),
+                ),
+                tools=gate,
+            )
+        )
+    finally:
+        tools.close()
+
+    assert res.status == "completed"
+    assert res.input_tokens == 0
+    assert res.output_tokens == 50
+    assert res.last_request_tokens == 0
+
+
+def test_mid_run_read_timeout_and_no_wall_timeout_stay_planner_error(
+    unsandboxed_worker: Path,
+) -> None:
+    """Non-wall ReadTimeout / TimeoutError halts with planner_error, not wall_budget_exhausted."""
+    # 1. status="error" with "timed out" while wall budget remains > 0 -> planner_error.
+    tools1 = make_policy_tools(unsandboxed_worker / "read_timeout_mid_run")
+    try:
+        res1 = StatelessPlanner(
+            ScriptedBackend(
+                [
+                    BackendTurnResult(
+                        status="error", error="ReadTimeout: timed out reading response"
+                    )
+                ]
+            ),
+            planner_timeout_s=60.0,
+            turn_timeout_s=None,
+            max_turn_retries=0,
+        ).solve(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools1,
+            max_turns=3,
+        )
+    finally:
+        tools1.close()
+    assert res1.stop_reason == "planner_error"
+
+    # 2. planner_timeout_s=None + raised TimeoutError -> planner_error.
+    async def _raise_timeout(**kwargs: Any) -> BackendTurnResult:
+        del kwargs
+        raise TimeoutError("socket read timed out")
+
+    tools2 = make_policy_tools(unsandboxed_worker / "timeout_no_wall_budget")
+    try:
+        res2 = StatelessPlanner(
+            ScriptedBackend([_raise_timeout]),
+            planner_timeout_s=None,
+            turn_timeout_s=None,
+            max_turn_retries=0,
+        ).solve(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools2,
+            max_turns=3,
+        )
+    finally:
+        tools2.close()
+    assert res2.stop_reason == "planner_error"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_stateless_planner_pre_cancelled_finalizes_cleanup_and_stats(
+    unsandboxed_worker: Path, use_async: bool
+) -> None:
+    """Pre-cancelled solve() and asolve() run cleanup hooks and emit full stats."""
+    events: list[str] = []
+
+    class _FakeSceneCache:
+        def discard(self) -> None:
+            events.append("scene_discard")
+
+    class _FakeDashboardInteraction:
+        planner_activity = "idle"
+        task_replacement_requested = False
+
+        def seal_interaction(self) -> None:
+            events.append("seal_interaction")
+
+    tools = make_policy_tools(
+        unsandboxed_worker / f"pre_cancel_{'async' if use_async else 'sync'}"
+    )
+    backend = ScriptedBackend([])
+    cancellation = PlannerCancellation()
+    cancellation.cancel()
+    scene_cache = _FakeSceneCache()
+    dashboard = _FakeDashboardInteraction()
+    planner = StatelessPlanner(backend)
+    try:
+        if use_async:
+            res = asyncio.run(
+                planner.asolve(
+                    system_prompt="Rules.",
+                    user_message="Go.",
+                    toolkit=tools,
+                    max_turns=3,
+                    cancellation=cancellation,
+                    scene_cache=scene_cache,  # type: ignore[arg-type]
+                    dashboard_interaction=dashboard,  # type: ignore[arg-type]
+                )
+            )
+        else:
+            res = planner.solve(
+                system_prompt="Rules.",
+                user_message="Go.",
+                toolkit=tools,
+                max_turns=3,
+                cancellation=cancellation,
+                scene_cache=scene_cache,  # type: ignore[arg-type]
+                dashboard_interaction=dashboard,  # type: ignore[arg-type]
+            )
+    finally:
+        tools.close()
+
+    assert res.stop_reason == "cancelled"
+    assert res.stop_info is not None
+    assert res.stop_info["process_interrupted"] is True
+    assert res.stop_info["allow_new_session"] is False
+    assert backend.cancelled is True
+    assert backend.closed is True
+    assert backend.requests_seen == []
+    assert "scene_discard" in events
+    assert "seal_interaction" in events
+    assert res.stats
+    for key in (
+        "backend",
+        "model",
+        "turns",
+        "turns_used",
+        "cells_executed",
+        "tool_calls",
+        "act_calls",
+        "requests",
+        "compactions",
+        "total_input_tokens",
+        "total_cached_input_tokens",
+        "total_output_tokens",
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens",
+        "usage_observed",
+        "retries_used",
+        "elapsed_s",
+    ):
+        assert key in res.stats
+
+
+def test_stateless_planner_external_cancel_reraises_without_double_cleanup(
+    unsandboxed_worker: Path,
+) -> None:
+    """External cancel plus cancel.cancel() during cleanup must not re-run finalize."""
+    events: list[str] = []
+    cancellation = PlannerCancellation()
+
+    class _RaceBackend(ScriptedBackend):
+        async def submit_turn(self, **_kwargs: Any) -> BackendTurnResult:
+            raise asyncio.CancelledError
+
+        async def aclose(self) -> None:
+            events.append("aclose")
+            # Simulate concurrent caller cancellation arriving during cleanup.
+            cancellation.cancel()
+            await asyncio.sleep(0)
+
+    backend = _RaceBackend([])
+    tools = make_policy_tools(unsandboxed_worker / "ext_cancel_race")
+    planner = StatelessPlanner(backend)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                planner.asolve(
+                    system_prompt="Sys",
+                    user_message="Task",
+                    toolkit=tools,
+                    cancellation=cancellation,
+                )
+            )
+    finally:
+        tools.close()
+
+    assert events == ["aclose"]
+
+
+def _has_adjacent_user_items(request: Any) -> bool:
+    return any(
+        a.role == "user" and b.role == "user"
+        for a, b in zip(request.items, request.items[1:])
+    )
+
+
+def _item_text(item: Any) -> str:
+    return "\n".join(getattr(p, "text", "") for p in item.parts)
+
+
+def test_stateless_prefix_compaction_no_code_retry_preserves_task_and_alternation(
+    unsandboxed_worker: Path,
+) -> None:
+    """Empty no_code retries keep task prompt in items[0] with no adjacent user items."""
+    from rpent.planner.context.prefix_compaction import PrefixCompactionStrategy
+
+    task_prompt = "Find the red cube and finish."
+
+    # (a) Turn 1 empty no_code -> Turn 2 finish
+    b1 = ScriptedBackend(
+        [
+            BackendTurnResult(code=None, status="no_code", assistant_text=None),
+            BackendTurnResult(
+                code="robo.finish(status='done', summary='ok')",
+                status="completed",
+                requests=1,
+            ),
+        ]
+    )
+    t1 = make_policy_tools(unsandboxed_worker / "pc_nocode_t1")
+    try:
+        res1 = StatelessPlanner(b1, strategy=PrefixCompactionStrategy()).solve(
+            system_prompt="Rules.",
+            user_message=task_prompt,
+            toolkit=t1,
+            max_turns=3,
+        )
+    finally:
+        t1.close()
+    assert res1.stop_reason == "finish"
+    assert len(b1.requests_seen) == 2
+    for req in b1.requests_seen:
+        assert req.items[0].role == "user"
+        assert task_prompt in _item_text(req.items[0])
+        assert not _has_adjacent_user_items(req)
+
+    # (b) Consecutive Turn 1 + Turn 2 empty no_code -> Turn 3 finish
+    b2 = ScriptedBackend(
+        [
+            BackendTurnResult(code=None, status="no_code", assistant_text=None),
+            BackendTurnResult(code=None, status="no_code", assistant_text=None),
+            BackendTurnResult(
+                code="robo.finish(status='done', summary='ok')",
+                status="completed",
+                requests=1,
+            ),
+        ]
+    )
+    t2 = make_policy_tools(unsandboxed_worker / "pc_nocode_t1_t2")
+    try:
+        res2 = StatelessPlanner(b2, strategy=PrefixCompactionStrategy()).solve(
+            system_prompt="Rules.",
+            user_message=task_prompt,
+            toolkit=t2,
+            max_turns=3,
+        )
+    finally:
+        t2.close()
+    assert res2.stop_reason == "finish"
+    assert len(b2.requests_seen) == 3
+    for req in b2.requests_seen:
+        assert req.items[0].role == "user"
+        assert task_prompt in _item_text(req.items[0])
+        assert not _has_adjacent_user_items(req)
+
+    # (c) Turn 1 executes cell, Turn 2 empty no_code -> Turn 3 finish
+    b3 = ScriptedBackend(
+        [
+            BackendTurnResult(code="x = 1", status="completed", requests=1),
+            BackendTurnResult(code=None, status="no_code", assistant_text=None),
+            BackendTurnResult(
+                code="robo.finish(status='done', summary='ok')",
+                status="completed",
+                requests=1,
+            ),
+        ]
+    )
+    t3 = make_policy_tools(unsandboxed_worker / "pc_nocode_t2")
+    try:
+        res3 = StatelessPlanner(b3, strategy=PrefixCompactionStrategy()).solve(
+            system_prompt="Rules.",
+            user_message=task_prompt,
+            toolkit=t3,
+            max_turns=3,
+        )
+    finally:
+        t3.close()
+    assert res3.stop_reason == "finish"
+    assert len(b3.requests_seen) == 3
+    for req in b3.requests_seen:
+        assert req.items[0].role == "user"
+        assert task_prompt in _item_text(req.items[0])
+        assert not _has_adjacent_user_items(req)
+
+
+def test_stateless_prefix_compaction_tier2_preserves_all_cell_summaries(
+    unsandboxed_worker: Path,
+) -> None:
+    """Tier-2 sliding window drops old wire turns but preserves all executed cell summaries."""
+    from rpent.planner.context.prefix_compaction import (
+        PrefixCompactionConfig,
+        PrefixCompactionStrategy,
+    )
+
+    cfg = PrefixCompactionConfig(
+        max_messages=4,
+        keep_messages=1,
+        keep_recent_images=0,
+        keep_recent_thinking=0,
+    )
+    steps = [
+        BackendTurnResult(
+            code=f"x = {i}\nprint('payload-' + 'z' * 400)",
+            status="completed",
+            input_tokens=50,
+            last_request_tokens=50,
+            requests=1,
+        )
+        for i in range(4)
+    ]
+    steps.append(
+        BackendTurnResult(
+            code="robo.finish(status='done', summary='ok')",
+            status="completed",
+            input_tokens=50,
+            last_request_tokens=50,
+            requests=1,
+        )
+    )
+    backend = ScriptedBackend(steps)
+    tools = make_policy_tools(unsandboxed_worker / "pc_tier2_cells")
+    try:
+        res = StatelessPlanner(
+            backend,
+            strategy=PrefixCompactionStrategy(cfg),
+            context_window=20000,
+        ).solve(
+            system_prompt="Rules.",
+            user_message="Run several cells then finish.",
+            toolkit=tools,
+            max_turns=10,
+        )
+    finally:
+        tools.close()
+
+    assert res.stop_reason == "finish"
+    assert res.stats["cells_executed"] == 5
+    assert len(res.messages) == res.stats["cells_executed"]
+
+
+def test_context_planner_system_only_compaction_triggers_overflow_retry(
+    unsandboxed_worker: Path,
+) -> None:
+    """A forced compaction that shrinks only the rendered system prompt triggers overflow retry."""
+    from rpent.planner.context.strategy import (
+        BaseContextStrategy,
+        Request,
+        TurnContext,
+    )
+
+    class _SystemShrinkingStrategy(BaseContextStrategy):
+        name = "sys_shrink_test"
+        persist_history = True
+
+        def __init__(self) -> None:
+            self.forced_calls = 0
+
+        def build_request(self, ctx: TurnContext) -> Request:
+            if ctx.force_compact:
+                self.forced_calls += 1
+                return Request(system="Short.", items=ctx.items)
+            return Request(system=ctx.system_prompt, items=ctx.items)
+
+    strategy = _SystemShrinkingStrategy()
+    backend = ScriptedBackend(
+        [
+            BackendTurnResult(
+                code=None,
+                status="context_length_exceeded",
+                error="prompt too long",
+                requests=1,
+            ),
+            BackendTurnResult(
+                code="robo.finish(status='done', summary='recovered')",
+                status="completed",
+                requests=1,
+            ),
+        ]
+    )
+    tools = make_policy_tools(unsandboxed_worker / "sys_only_overflow_retry")
+    try:
+        res = StatelessPlanner(
+            backend,
+            strategy=strategy,
+            context_window=20000,
+        ).solve(
+            system_prompt="Very long system prompt " * 20,
+            user_message="Finish task.",
+            toolkit=tools,
+            max_turns=3,
+        )
+    finally:
+        tools.close()
+
+    assert strategy.forced_calls == 1
+    assert len(backend.requests_seen) == 2
+    assert len(backend.requests_seen[1].system) < len(backend.requests_seen[0].system)
+    assert res.stop_reason == "finish"
+    assert res.finish_result is not None
+    assert res.finish_result["summary"] == "recovered"
+
+
+def test_stateless_planner_default_non_persisting_strategy_and_overflow_retry(
+    unsandboxed_worker: Path,
+) -> None:
+    """Non-persisting strategies receive items+python tool and support overflow retry."""
+    from rpent.planner.context.strategy import (
+        BaseContextStrategy,
+        Request,
+        TurnContext,
+    )
+    from rpent.planner.context.types import Item, TextPart
+
+    # (a) Minimal custom BaseContextStrategy (default persist_history=False) runs multi-turn.
+    seen_items: list[int] = []
+    seen_tool_names: list[list[str]] = []
+
+    class _MinimalViewStrategy(BaseContextStrategy):
+        name = "minimal_view"
+
+        def build_request(self, ctx: TurnContext) -> Request:
+            seen_items.append(len(ctx.items))
+            seen_tool_names.append(
+                [
+                    str(t["function"]["name"])
+                    for t in (ctx.tools or ())
+                    if isinstance(t, dict) and isinstance(t.get("function"), dict)
+                ]
+            )
+            return Request(system=ctx.system_prompt, items=ctx.items)
+
+    assert _MinimalViewStrategy.persist_history is False
+    backend_a = ScriptedBackend(
+        [
+            BackendTurnResult(code="robo.move(dx=0.1)", requests=1),
+            BackendTurnResult(
+                code="robo.finish(status='done', summary='view ok')",
+                requests=1,
+            ),
+        ]
+    )
+    tools_a = make_policy_tools(unsandboxed_worker / "non_persist_multi_turn")
+    try:
+        res_a = StatelessPlanner(
+            backend_a,
+            strategy=_MinimalViewStrategy(),
+        ).solve(
+            system_prompt="Rules.",
+            user_message="Do task.",
+            toolkit=tools_a,
+            max_turns=3,
+        )
+    finally:
+        tools_a.close()
+
+    assert res_a.stop_reason == "finish"
+    assert res_a.stats["compactions"] == 0
+    assert seen_items and all(n > 0 for n in seen_items)
+    assert seen_items[1] > seen_items[0]
+    assert all("python" in names for names in seen_tool_names)
+
+    # (b) Non-persisting strategy honoring force_compact recovers from one overflow retry
+    # without mutating next-turn ctx.items.
+    turn_items_seen: dict[int, int] = {}
+    forced_calls = 0
+
+    class _ForceShrinkViewStrategy(BaseContextStrategy):
+        name = "force_shrink_view"
+
+        def build_request(self, ctx: TurnContext) -> Request:
+            nonlocal forced_calls
+            if ctx.force_compact:
+                forced_calls += 1
+                return Request(
+                    system=ctx.system_prompt,
+                    items=(
+                        Item(role="user", parts=(TextPart("shrunk"),), turn=ctx.turn),
+                    ),
+                )
+            turn_items_seen[ctx.turn] = len(ctx.items)
+            return Request(
+                system=ctx.system_prompt,
+                items=(
+                    Item(
+                        role="user",
+                        parts=(TextPart(f"full-turn-{ctx.turn} " + "x" * 200),),
+                        turn=ctx.turn,
+                    ),
+                ),
+            )
+
+    backend_b = ScriptedBackend(
+        [
+            BackendTurnResult(
+                code=None,
+                status="context_length_exceeded",
+                error="prompt too long",
+                requests=1,
+            ),
+            BackendTurnResult(code="robo.move(dx=0.1)", requests=1),
+            BackendTurnResult(
+                code="robo.finish(status='done', summary='retry ok')",
+                requests=1,
+            ),
+        ]
+    )
+    tools_b = make_policy_tools(unsandboxed_worker / "non_persist_overflow_retry")
+    try:
+        res_b = StatelessPlanner(
+            backend_b,
+            strategy=_ForceShrinkViewStrategy(),
+            context_window=20000,
+        ).solve(
+            system_prompt="Rules.",
+            user_message="Do task.",
+            toolkit=tools_b,
+            max_turns=3,
+        )
+    finally:
+        tools_b.close()
+
+    assert res_b.stop_reason == "finish"
+    assert res_b.stats["compactions"] == 0
+    assert forced_calls == 1
+    assert backend_b.requests_seen[1].items[0].parts[0].text == "shrunk"  # type: ignore[union-attr]
+    # Next turn still sees the uncorrupted, growing underlying ConversationHistory.
+    assert turn_items_seen[2] > turn_items_seen[1]

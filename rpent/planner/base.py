@@ -82,6 +82,19 @@ def resolve_codex_sandbox(
     return "read-only"
 
 
+def resolve_reasoning_effort(
+    planner: str | None,
+    raw_reasoning_effort: str | None,
+    strategy: BaseContextStrategy | None,
+) -> str:
+    """Resolve the effective reasoning effort for ``planner`` and ``strategy``."""
+    if raw_reasoning_effort is not None:
+        return raw_reasoning_effort
+    if strategy is not None and strategy.defaults.reasoning_effort is not None:
+        return strategy.defaults.reasoning_effort
+    return "high" if planner == "api" else "none"
+
+
 def add_mcp_prefix(name: str) -> str:
     """Return the namespaced MCP tool name for a bare tool name."""
     if name.startswith(MCP_TOOL_PREFIX):
@@ -561,10 +574,8 @@ def build_context_planner(
         )
 
     effective_turn_timeout = _resolve_context_turn_timeout(planner_type)
-    effective_reasoning = (
-        strategy.defaults.reasoning_effort
-        if reasoning_effort is None and strategy.defaults.reasoning_effort is not None
-        else ("high" if reasoning_effort is None else reasoning_effort)
+    effective_reasoning = resolve_reasoning_effort(
+        planner_type, reasoning_effort, strategy
     )
 
     if planner_type == "api":

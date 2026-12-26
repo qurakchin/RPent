@@ -75,18 +75,61 @@ Planner
 规划器上下文
 ------------
 
-Pydantic AI、OpenAI Chat Completions 与 Codex 各自接收不同的输入格式。为了避免同一套历史构造或压缩策略按后端重复实现，``rpent/planner/context/`` 定义了与后端无关的 ``Request`` 中间格式，并通过适配器统一转换。使用默认的 ``--context-strategy default`` 时，``load_strategy`` 返回 ``None``，对话历史仍由各规划器 SDK 自行管理。
+Pydantic AI、OpenAI Chat Completions 与 Codex 各自接收不同的输入格式。为了避免同一套历史构造或前缀压缩逻辑按后端重复实现，``rpent/planner/context/`` 定义了与后端无关的 ``Request`` 中间格式（由各后端适配器转换），并提供统一的历史模型与单一策略接口：
 
-按历史管理方式选择对应基类：
+- **统一历史模型**\ （``ConversationHistory``）：``rpent.planner.context.history.ConversationHistory`` 以 ``list[Item]`` 保存对话记录，每条 ``Item`` 包含角色（``"user"``、``"assistant"`` 或 ``"tool"``）、类型化 ``Part`` 元组，以及可选的 ``turn: int | None = None``。Python 代码单元执行与工具调用均以配对的 ``assistant`` / ``tool`` ``Item`` 存储；``cell_summary_messages()`` 返回不受前缀压缩影响的只增只读摘要投影，汇总已执行单元与助手备注。
+- **执行引擎**\ （``ContextPlanner``）：``rpent/planner/engine.py`` 中的引擎类运行共享回合循环并驱动 ``TurnProtocol``\ ——其中 ``ToolkitTurnProtocol`` 服务于 ``RolloutPlanner`` / ``ChatToolBackend``，``CodePolicyTurnProtocol`` 服务于 ``StatelessPlanner`` / ``Backend``。上述两个规划器（分别接入 ``OpenAIChatBackend`` 与 ``ApiBackend`` / ``CodexTextBackend``）均为其预设子类。
+- **策略接口**\ （``BaseContextStrategy``）：上下文策略继承 ``BaseContextStrategy(ABC)``，并接收 ``TurnContext``\ （``turn`` 从 1 开始计数）：
 
-- ``BaseContextStrategy``：每轮通过 ``build_request`` 从结构化执行历史重新拼出完整 ``Request``，适合无状态长任务（例如支撑 :ref:`code-as-policy-stateless` 的 ``ReconstructedHistoryStrategy``）。
-- ``BaseCompactionStrategy``：保留已有多轮对话，在接近 ``TokenBudget`` 上限时通过 ``compact_request`` 裁剪 ``Request``，适合带工具调用和推理过程的多轮循环（例如 ``rpent/planner/context/prefix_compaction.py`` 中供 :ref:`rollout-planner` 使用的 ``PrefixCompactionStrategy``）。调用 ``compact_request`` 时可传入服务端实测的 ``current_tokens``；请求因超出上下文窗口被服务端拒绝、需要重试时，可传入 ``force=True`` 跳过常规阈值判断并强制执行一次压缩。``compact_request`` 触发裁剪时返回新的 ``Request``，无需裁剪时返回 ``None``。
+  - ``build_request(self, ctx: TurnContext) -> Request``\ （抽象方法）：根据 ``ctx`` 构造本轮的 ``Request``。
+  - ``adapt_system_prompt(self, system_prompt: str) -> str``\ ：按需调整系统提示词（默认原样返回）。
+  - ``persist_history: ClassVar[bool] = False``\ ：默认 ``False``，用于每轮重建视图的策略（如 ``ReconstructedHistoryStrategy``）；原地维护并复用 KV cache 的策略（如 ``PrefixCompactionStrategy``）设为 ``True``。
+  - ``token_counters(self) -> tuple[Callable[[str], int] | None, Callable[[bytes], int] | None]``\ ：返回可选的 ``(count_text, count_image_tokens)`` 计数回调。
+  - ``estimate_tokens(self, request: Request, *, tools: Sequence[Mapping[str, Any]] | None = None, count_text: Callable[[str], int] | None = None, count_image_tokens: Callable[[bytes], int] | None = None) -> int | None``\ ：返回可选的 ``request`` 输入 token 估算值（默认返回 ``None``，交由已配置的计数器或 ``estimate_request_tokens`` 处理）。
+  - ``default_tools(self) -> tuple[Mapping[str, Any], ...] | None``\ ：返回策略自有的可选默认工具 schema（默认为 ``None``\ ）。
 
-发送前先用 ``validate_request`` 校验工具调用配对和 ``max_input_tokens``，再通过 ``request_to_pydantic_ai``、``request_to_openai_messages``\ （供 :ref:`rollout-planner` 使用）或 ``CodexTextBackend`` 转换为目标后端输入。
+.. dropdown:: 引擎取消与清理行为
+
+   发生取消（含预取消）或 ``discard_scene=True`` 故障时，``ContextPlanner`` 会调用 ``scene_cache.discard()``，并统一经 ``on_cleanup()`` 与 ``finalize_result()`` 收口。若取消来自外部或 ``on_cleanup()`` 返回 ``True``，清理完成后会继续向上抛出 ``asyncio.CancelledError``，不返回 ``PlannerResult``\ 。
+
+.. dropdown:: ``TurnContext`` 字段
+
+   .. list-table:: 按用途分组的 ``TurnContext`` 字段
+      :header-rows: 1
+      :widths: 22 78
+
+      * - 分组
+        - 字段与含义
+      * - 轮次与提示词
+        - ``turn``\ （从 1 开始）、``system_prompt``\ （渲染后的系统提示词）、``items``\ （有序 ``tuple[Item, ...]`` 历史快照）、``task_prompt``\ （初始任务指令）。
+      * - 工具与运行状态
+        - ``tools``\ （``tuple[Mapping[str, Any], ...] | None = None``；``None`` 回退到 ``strategy.default_tools()``，``()`` 显式传入空工具 schema 元组）、``observation``\ （最新 ``ObservationSnapshot | None``）、``memo``\ （当前 JSON ``memo`` 的不可变副本）、``limits``\ （``ExecutionLimits | None``）。
+      * - 预算与压缩控制
+        - ``budget``\ （``TokenBudget | None``）、``current_tokens``\ （可选的服务端实测 token 数）、``force_compact``\ （为 ``True`` 时触发紧急压缩）。
+      * - 指令、输出与计数
+        - ``extra_instruction``\ （可选的本轮附加指令）、``output_dir``\ （可选的产物目录 ``Path``）、``count_text``\ （可选的文本 token 计数器）、``count_image_tokens``\ （可选的图像 token 计数器）。
+
+``BUILTIN_CONTEXT_STRATEGIES`` 定义为 ``("default", "reconstructed_history", "prefix_compaction")``\ ：
+
+- ``default``\ ：``load_strategy`` 返回 ``None``，对话历史仍由各规划器 SDK 自行管理。
+- ``reconstructed_history``\ （``ReconstructedHistoryStrategy``，``persist_history = False``）：每轮从结构化执行历史重新拼出完整 ``Request``\ （见 :ref:`code-as-policy-stateless`）。
+- ``prefix_compaction``\ （``PrefixCompactionStrategy``，``persist_history = True``）：保留多轮 ``Request`` 前缀以复用 KV cache，并在接近 ``TokenBudget`` 时裁剪较早的图像、推理内容和轮次。``ctx.current_tokens`` 可传入服务端实测的 token 数；``ctx.force_compact=True`` 会触发紧急压缩（例如 HTTP 400 上下文溢出重试）。
+
+``ReconstructedHistoryStrategy`` 与 ``PrefixCompactionStrategy`` 均可同时用于 ``StatelessPlanner`` 和 ``RolloutPlanner``。
+
+.. dropdown:: ``DEFAULT_PREFIX_COMPACTION`` 默认值与压缩策略
+
+   ``DEFAULT_PREFIX_COMPACTION`` 设为 ``max_messages=None``、``keep_messages=6``、``keep_recent_images=2``、``keep_recent_thinking=2``、``context_window=64_000``、``max_fraction=0.75`` 和 ``max_tokens=None``。有效 token 上限按 ``0.75 * context_window`` 计算：``RolloutPlanner`` 默认采用 ``48_000``\ （``64_000 * 0.75``），``StatelessPlanner`` 将 ``context_window`` 默认设为 ``300_000``\ （``300_000 * 0.75 = 225_000``）。
+
+   默认文本估算器（``count_text=None``）按约每 token 4 个字符估算（``ceil(chars / 4)``），``request_token_size`` 比较 ``(tokens, total_chars)``。即使缩减幅度落在同一 4 字符分桶内（如移除较短的推理文本），只要总字符数减少仍视为有效压缩；若估算 token 数反而增加，则放弃本次改动。
+
+   启用 ``force_compact=True`` 后，紧急压缩先移除剩余推理文本；若请求仍超过上限或体积尚未缩减，再移除剩余图像。
+
+发送前先用 ``validate_request``\ （支持可选的 ``max_input_tokens`` 与预计算 ``estimated_tokens``）校验工具调用配对和 token 预算，再通过 ``request_to_pydantic_ai``、``request_to_openai_messages``\ （供 :ref:`rollout-planner` 使用）或 ``CodexTextBackend`` 转换为目标后端输入。
 
 .. dropdown:: Request 结构、配对校验与后端转换规则
 
-   ``Request(system, items)`` 按顺序保存多条 ``Item``，每条 ``Item`` 包含一个角色与一组类型化 ``Part``：
+   ``Request(system, items)`` 按顺序保存多条 ``Item``，每条 ``Item`` 包含一个角色、一组类型化 ``Part``，以及可选的 ``turn: int | None = None`` 轮次标记：
 
    .. list-table::
       :header-rows: 1
@@ -105,7 +148,7 @@ Pydantic AI、OpenAI Chat Completions 与 Codex 各自接收不同的输入格�
         - ``ToolResultPart``、``TextPart``、``ImagePart``
         - 至少包含一个 ``ToolResultPart``，且每个 ``ToolResultPart`` 的 ``call_id`` 与 ``name`` 均须匹配前一条 ``assistant`` ``Item`` 中未返回的 ``ToolCallPart``。
 
-   下一条 ``user`` 或 ``assistant`` ``Item`` 出现前，所有未返回的 ``ToolCallPart`` 必须配对完毕，且 ``Request.items`` 须以 ``user`` 或 ``tool`` 结尾。``validate_request`` 遇到结构或配对错误时抛出 ``InvalidRequestError``，在 ``estimate_request_tokens`` 超过 ``max_input_tokens`` 时抛出 ``InputTokenBudgetExceeded``。
+   下一条 ``user`` 或 ``assistant`` ``Item`` 出现前，所有未返回的 ``ToolCallPart`` 必须配对完毕，且 ``Request.items`` 须以 ``user`` 或 ``tool`` 结尾。``validate_request`` 遇到结构或配对错误时抛出 ``InvalidRequestError``，在估算 token 数（若传入 ``estimated_tokens`` 则使用该值，否则使用 ``estimate_request_tokens``）超过 ``max_input_tokens`` 时抛出 ``InputTokenBudgetExceeded``。
 
    连续的 ``tool`` ``Item`` 在 ``request_to_pydantic_ai`` 中会合并为单个 ``ModelRequest``；在 ``request_to_openai_messages`` 中则会先输出全部 ``role="tool"`` 消息，再追加附带图像或文本的 ``role="user"`` 消息，并将 ``ThinkingPart`` 序列化为面向 DeepSeek / vLLM 风格接口的 ``reasoning_content`` 字段。``CodexTextBackend`` 则将文本、推理、工具调用、工具结果与图像展平为单轮输入。
 
