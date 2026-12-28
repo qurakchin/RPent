@@ -120,7 +120,20 @@ Pick the base class that matches how your planner manages history:
 Before sending a request, call ``validate_request`` to verify tool pairing and
 ``max_input_tokens``, then translate it with ``request_to_pydantic_ai``,
 ``request_to_openai_messages`` (used by :ref:`rollout-planner`), or
-``CodexTextBackend``.
+``CodexBackend``.
+
+For context-managed single-loop runs, ``ContextPlanner``
+(``rpent/planner/context_planner.py``) pairs a ``_ModeDriver``
+(``_RolloutDriver`` in ``rpent/planner/rollout/driver.py`` or
+``_CodeCellDriver`` in ``rpent/planner/code_cell_driver.py``) with a backend in
+``rpent/planner/backends/`` (``base.py``, ``openai.py``, ``pydantic_ai.py``,
+``codex.py``). Session recording is injected through ``CaptureHook``
+(``rpent/session/capture_hooks.py``) so ``backends/`` stays free of
+``rpent.session`` and ``rpent.prompt`` imports, while shared loop helpers live
+at ``rpent/planner/{gate,retry,observation,policy_tools,_watchers,cancel,events}.py``.
+Interactive and external-loop planners (``api_loop.py``, ``codex.py``,
+``claude_code.py``, ``gemini_cli.py``, ``opencode.py``, ``flash.py``) remain
+separate.
 
 .. dropdown:: Request structure, pairing rules, and adapter details
 
@@ -155,7 +168,7 @@ Before sending a request, call ``validate_request`` to verify tool pairing and
    messages for consecutive ``tool`` items before any trailing ``role="user"``
    image or text message, and serializes ``ThinkingPart`` into
    ``reasoning_content`` for DeepSeek- and vLLM-style endpoints.
-   ``CodexTextBackend`` flattens text, thinking, tool calls, tool results, and
+   ``CodexBackend`` flattens text, thinking, tool calls, tool results, and
    images into its turn input.
 
 Toolkit

@@ -31,16 +31,17 @@ from rpent.cli.policy import (
     resolve_policy_options,
 )
 from rpent.code_policy.toolkit import CodePolicyTools
+from rpent.planner.backends.codex import CodexBackend
+from rpent.planner.backends.pydantic_ai import PydanticAIBackend
 from rpent.planner.base import build_context_planner
+from rpent.planner.code_cell_driver import _CodeCellDriver
 from rpent.planner.context.types import (
     DEFAULT_MAX_CELLS,
     DEFAULT_STATELESS_CODE_MAX_CALLS,
     DEFAULT_STATELESS_CODE_TIMEOUT_S,
 )
-from rpent.planner.stateless.model_backends.api import ApiBackend
-from rpent.planner.stateless.model_backends.codex import CodexTextBackend
-from rpent.planner.stateless.planner import StatelessPlanner
-from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.context_planner import ContextPlanner
+from rpent.planner.policy_tools import StatelessCodePolicyTools
 from rpent.robots.robot_spec import RunConfig
 
 from .conftest import DummyRobotToolkit
@@ -314,21 +315,23 @@ def test_build_context_planner_assembles_api_and_codex_drivers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    api_driver = build_context_planner(
+    api_planner = build_context_planner(
         "api",
         context_strategy="reconstructed_history",
         model="openai:gpt-4o-mini",
         context_window=64_000,
     )
-    assert isinstance(api_driver, StatelessPlanner)
-    assert isinstance(api_driver.backend, ApiBackend)
-    assert api_driver.context_window == 64_000
+    assert isinstance(api_planner, ContextPlanner)
+    assert isinstance(api_planner.backend, PydanticAIBackend)
+    assert isinstance(api_planner.driver, _CodeCellDriver)
+    assert api_planner.driver.context_window == 64_000
 
-    codex_driver = build_context_planner(
+    codex_planner = build_context_planner(
         "codex",
         context_strategy="reconstructed_history",
         model="gpt-5.3-codex",
     )
-    assert isinstance(codex_driver, StatelessPlanner)
-    assert isinstance(codex_driver.backend, CodexTextBackend)
-    assert codex_driver.backend.sandbox == "read-only"
+    assert isinstance(codex_planner, ContextPlanner)
+    assert isinstance(codex_planner.backend, CodexBackend)
+    assert isinstance(codex_planner.driver, _CodeCellDriver)
+    assert codex_planner.backend.sandbox == "read-only"

@@ -1,0 +1,900 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Rollout history, XML formatting helpers, and ``_RolloutDriver``."""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import numbers
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from jsonschema import Draft202012Validator
+
+from rpent.planner.backends.base import BackendResult, PlannerBackend
+from rpent.planner.backends.openai import (
+    _NORMAL_FINISH_REASONS,
+    RolloutModelError,
+    _json_object,
+    _normalize_tool_calls,
+    _parse_tool_arguments,
+    _rejected_response,
+    _require_positive_int,
+)
+from rpent.planner.base import (
+    PlannerResult,
+    execute_tool,
+    run_blocking_with_cancel,
+)
+from rpent.planner.context.adapters import request_to_openai_messages
+from rpent.planner.context.prefix_compaction import (
+    DEFAULT_PREFIX_COMPACTION,
+    RETRY_FEEDBACK_PREFIX,
+    PrefixCompactionConfig,
+    PrefixCompactionStrategy,
+    file_id_for,
+    next_prompt_tokens,
+    placeholder_image_url,
+)
+from rpent.planner.context.strategy import BaseCompactionStrategy, Request, TokenBudget
+from rpent.planner.context.types import (
+    ImagePart,
+    Item,
+    Part,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolResultPart,
+    infer_image_media_type,
+)
+from rpent.planner.context_planner import StepContext, StepOutcome
+from rpent.planner.rollout.validation import (
+    DEFAULT_MAX_PARALLEL_READ_CALLS,
+    ToolGuard,
+    validate_tool_calls_batch,
+)
+from rpent.planner.stop import build_stop_info
+from rpent.utils.templates import substitute
+
+if TYPE_CHECKING:
+    from rpent.components.env.scene import SceneCache
+    from rpent.tools.base import Tool, ToolResult
+    from rpent.tools.observation import CameraMetadata
+    from rpent.tools.toolkit import Toolkit
+
+# Optional framing envelope for image-bearing tool results (empty by default;
+# pass ``TAGGED_TOOL_IMAGE_ENVELOPE`` when matching checkpoints trained with
+# ``<tool_response>`` tags around multimodal replies).
+DEFAULT_TOOL_IMAGE_ENVELOPE: tuple[str, str] = ("", "")
+TAGGED_TOOL_IMAGE_ENVELOPE: tuple[str, str] = (
+    "<tool_response>\n",
+    "\n</tool_response>",
+)
+
+
+def _frame_parts(
+    tag: str, attributes: str, image: bytes, *, media_type: str | None = None
+) -> list[Part]:
+    fid = file_id_for(image)
+    return [
+        TextPart(f'<{tag} {attributes} file_id="{fid}">'),
+        ImagePart(data=image, media_type=media_type or infer_image_media_type(image)),
+        TextPart(f"</{tag}>"),
+    ]
+
+
+def _opening_item(
+    user_message: str,
+    initial_observation_text: str,
+    initial_images: Sequence[bytes],
+    initial_image_cameras: Sequence[str],
+) -> Item:
+    text = (
+        f"{user_message}\n\n{initial_observation_text}"
+        if initial_observation_text
+        else user_message
+    )
+    images = tuple(map(bytes, initial_images))
+    if not images:
+        return Item(role="user", parts=(TextPart(text),))
+    if len(initial_image_cameras) == len(images):
+        cameras = [str(c) for c in initial_image_cameras]
+    else:
+        obs_images = (_json_object(initial_observation_text) or {}).get("images")
+        if (
+            isinstance(obs_images, list)
+            and len(obs_images) == len(images)
+            and all(isinstance(i, dict) for i in obs_images)
+        ):
+            cameras = [
+                str(entry.get("camera", f"cam_{i}"))
+                for i, entry in enumerate(obs_images)
+            ]
+        else:
+            cameras = [f"cam_{i}" for i in range(len(images))]
+    parts: list[Part] = [TextPart(text + "\n")]
+    for image, camera in zip(images, cameras, strict=True):
+        parts.extend(_frame_parts("observation", f'step="0" camera="{camera}"', image))
+    return Item(role="user", parts=tuple(parts))
+
+
+def _assistant_item(
+    *,
+    content: str | None,
+    reasoning_content: str | None,
+    tool_calls: Sequence[dict[str, Any]] | None,
+) -> Item:
+    parts: list[Part] = []
+    if isinstance(reasoning_content, str) and reasoning_content.strip():
+        parts.append(ThinkingPart(reasoning_content.strip()))
+    if isinstance(content, str) and content.strip():
+        parts.append(TextPart(content.strip()))
+    for call in tool_calls or ():
+        fn = call.get("function") or {}
+        raw_args = fn.get("arguments")
+        parts.append(
+            ToolCallPart(
+                call_id=str(call.get("id") or ""),
+                name=str(fn.get("name") or ""),
+                arguments=_parse_tool_arguments(raw_args),
+                raw_arguments=raw_args if isinstance(raw_args, str) else None,
+            )
+        )
+    return Item(role="assistant", parts=tuple(parts))
+
+
+def _tool_return_item(
+    *,
+    tool_name: str,
+    tool_call_id: str,
+    text: str,
+    images: Sequence[bytes],
+    image_envelope: tuple[str, str],
+    image_metadata: Sequence[CameraMetadata] = (),
+) -> Item:
+    frames = tuple(map(bytes, images))
+    ids = [file_id_for(image) for image in frames]
+    payload = json.dumps(
+        [text, *(f"See file {fid}." for fid in ids)],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    parts: list[Part] = [
+        ToolResultPart(
+            call_id=tool_call_id, name=tool_name, content=payload, is_error=False
+        )
+    ]
+    if frames:
+        open_tag, close_tag = image_envelope
+        if open_tag:
+            parts.append(TextPart(open_tag))
+        attrs = f'tool_name="{tool_name}" tool_call_id="{tool_call_id}"'
+        for index, image in enumerate(frames):
+            media_type = (
+                image_metadata[index].media_type
+                if index < len(image_metadata)
+                else None
+            )
+            parts.extend(
+                _frame_parts("tool_result", attrs, image, media_type=media_type)
+            )
+        if close_tag:
+            parts.append(TextPart(close_tag))
+    return Item(role="tool", parts=tuple(parts))
+
+
+def _retry_item(feedback: str, pending_calls: Sequence[tuple[str, str]]) -> Item:
+    text = f"{RETRY_FEEDBACK_PREFIX}{feedback}\n\nFix the errors and try again."
+    if pending_calls:
+        return Item(
+            role="tool",
+            parts=tuple(
+                ToolResultPart(call_id=cid, name=name, content=text, is_error=True)
+                for cid, name in pending_calls
+            ),
+        )
+    return Item(role="user", parts=(TextPart(text),))
+
+
+@dataclass
+class _RolloutHistory:
+    """Internal multi-turn Chat Completions history with wire image caching."""
+
+    system_prompt: str
+    user_message: str
+    tools: list[dict[str, Any]]
+    initial_observation_text: str = ""
+    initial_images: Sequence[bytes] = ()
+    initial_image_cameras: Sequence[str] = ()
+    compaction: BaseCompactionStrategy | PrefixCompactionConfig | None = (
+        DEFAULT_PREFIX_COMPACTION
+    )
+    tool_image_envelope: tuple[str, str] = DEFAULT_TOOL_IMAGE_ENVELOPE
+    count_text: Callable[[str], int] | None = None
+    count_image_tokens: Callable[[bytes], int] | None = None
+    items: list[Item] = field(default_factory=list)
+    compaction_count: int = 0
+
+    def __post_init__(self) -> None:
+        effective_count_text = self.count_text
+        effective_count_image_tokens = self.count_image_tokens
+        if isinstance(self.compaction, PrefixCompactionStrategy):
+            if self.compaction.count_text is not None:
+                effective_count_text = self.compaction.count_text
+            if self.compaction.count_image_tokens is not None:
+                effective_count_image_tokens = self.compaction.count_image_tokens
+        self._count_text = effective_count_text
+        self._count_image_tokens = effective_count_image_tokens
+
+        if self.compaction is None:
+            self._strategy: BaseCompactionStrategy | None = None
+        elif isinstance(self.compaction, PrefixCompactionConfig):
+            self._strategy = PrefixCompactionStrategy(
+                self.compaction,
+                tools=self.tools,
+                count_text=self._count_text,
+                count_image_tokens_fn=self._count_image_tokens,
+            )
+        elif type(self.compaction) is PrefixCompactionStrategy:
+            self._strategy = PrefixCompactionStrategy(
+                self.compaction.config,
+                tools=self.compaction.tools or self.tools,
+                count_text=self._count_text,
+                count_image_tokens_fn=self._count_image_tokens,
+            )
+        elif isinstance(self.compaction, BaseCompactionStrategy):
+            self._strategy = self.compaction
+        else:
+            raise TypeError(
+                "compaction must be a BaseCompactionStrategy, PrefixCompactionConfig, or None; "
+                f"got {type(self.compaction).__name__}"
+            )
+        self._image_data_urls: dict[tuple[bytes, str | None], str] = {}
+        if not self.items:
+            self.items = [
+                _opening_item(
+                    self.user_message,
+                    self.initial_observation_text,
+                    self.initial_images,
+                    self.initial_image_cameras,
+                )
+            ]
+
+    def to_request(self) -> Request:
+        return Request(system=self.system_prompt, items=tuple(self.items))
+
+    def _encode_image_url(self, part: ImagePart) -> str:
+        key = (part.data, part.media_type)
+        url = self._image_data_urls.get(key)
+        if url is None:
+            media_type = part.media_type or "image/png"
+            b64 = base64.b64encode(part.data).decode("ascii")
+            url = f"data:{media_type};base64,{b64}"
+            self._image_data_urls[key] = url
+        return url
+
+    def wire_messages(self, *, inline_base64: bool = False) -> list[dict[str, Any]]:
+        req = self.to_request()
+        messages = request_to_openai_messages(
+            req,
+            include_tool_name=False,
+            prefix_tool_error=False,
+            image_url_fn=self._encode_image_url
+            if inline_base64
+            else placeholder_image_url,
+        )
+        if not req.system:
+            messages.insert(0, {"role": "system", "content": ""})
+        return messages
+
+    def chat_payload(self, *, current_tokens: int | None = None) -> dict[str, Any]:
+        if len(self.items) > 1:
+            self.maybe_compact(current_tokens)
+        return {"messages": self.wire_messages(inline_base64=True), "tools": self.tools}
+
+    def maybe_compact(
+        self,
+        current_tokens: int | None = None,
+        *,
+        budget: TokenBudget | None = None,
+        force: bool = False,
+    ) -> bool:
+        if self._strategy is None:
+            return False
+        compacted = self._strategy.compact_request(
+            self.to_request(),
+            budget=budget,
+            current_tokens=current_tokens,
+            force=force,
+        )
+        if compacted is None:
+            return False
+        self.items = list(compacted.items)
+        self.compaction_count += 1
+        active_images = {
+            (p.data, p.media_type)
+            for item in self.items
+            for p in item.parts
+            if isinstance(p, ImagePart)
+        }
+        self._image_data_urls = {
+            k: v for k, v in self._image_data_urls.items() if k in active_images
+        }
+        return True
+
+    def next_prompt_tokens(self, last_usage: int = 0) -> int:
+        return next_prompt_tokens(
+            self.to_request(),
+            self.tools,
+            last_usage,
+            count_text=self._count_text,
+            count_image_tokens_fn=self._count_image_tokens,
+        )
+
+    def pending_tool_calls(self) -> list[tuple[str, str]]:
+        answered: set[str] = set()
+        for item in reversed(self.items):
+            if item.role == "tool":
+                for part in item.parts:
+                    if isinstance(part, ToolResultPart):
+                        answered.add(part.call_id)
+            elif item.role == "assistant":
+                return [
+                    (part.call_id, part.name)
+                    for part in item.parts
+                    if isinstance(part, ToolCallPart) and part.call_id not in answered
+                ]
+            else:
+                break
+        return []
+
+    def append_assistant(
+        self,
+        *,
+        content: str | None = None,
+        reasoning_content: str | None = None,
+        tool_calls: Sequence[dict[str, Any]] | None = None,
+    ) -> None:
+        item = _assistant_item(
+            content=content,
+            reasoning_content=reasoning_content,
+            tool_calls=tool_calls,
+        )
+        if item.parts:
+            self.items.append(item)
+
+    def append_tool_result(
+        self,
+        *,
+        tool_name: str,
+        tool_call_id: str,
+        text: str,
+        images: Sequence[bytes] = (),
+        image_metadata: Sequence[CameraMetadata] = (),
+    ) -> None:
+        self.items.append(
+            _tool_return_item(
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                text=text,
+                images=images,
+                image_envelope=self.tool_image_envelope,
+                image_metadata=image_metadata,
+            )
+        )
+
+    def append_retry(self, feedback: str) -> None:
+        self.items.append(_retry_item(feedback, self.pending_tool_calls()))
+
+
+def _tool_schemas(declarations: Sequence[Tool]) -> list[dict[str, Any]]:
+    """Serialize RPent tool declarations as OpenAI function-calling schemas."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": declaration.name,
+                "description": declaration.description,
+                "parameters": substitute(declaration.input_schema),
+            },
+        }
+        for declaration in declarations
+    ]
+
+
+async def _run_blocking(toolkit: Toolkit, fn: Callable[[], Any]) -> Any:
+    """Run a blocking toolkit call off the event loop and drain on cancellation."""
+    return await run_blocking_with_cancel(fn, cancel=toolkit.cancel_active_and_wait)
+
+
+async def _run_toolkit_calls(
+    toolkit: Toolkit, calls: Sequence[tuple[str, dict[str, Any]]]
+) -> list[ToolResult]:
+    if len(calls) == 1:
+        name, arguments = calls[0]
+        return [await execute_tool(toolkit, name, arguments)]
+    return await _run_blocking(
+        toolkit, lambda: toolkit.execute_readonly_batch(list(calls))
+    )
+
+
+def _inspect_status(
+    status: Mapping[str, Any] | None,
+    results: Sequence[ToolResult],
+    *,
+    init: bool,
+) -> tuple[str | None, dict[str, Any] | None, tuple[str, str, bool] | None]:
+    """Inspect toolkit status & results for faults or native completion."""
+    infra = status.get("infrastructure_error") if status else None
+    if infra or any(r.execution_uncertain for r in results):
+        uncertain = any(r.execution_uncertain for r in results) or bool(
+            (infra or {}).get("execution_uncertain", True)
+        )
+        reason = "execution_state_unknown" if uncertain else "tool_infrastructure"
+        if init:
+            detail = "Simulator initialization failed."
+        elif uncertain:
+            detail = "Native action outcome unknown. Discard this episode."
+        else:
+            detail = "Simulator or perception failed. Discard this episode."
+        return None, None, (reason, detail, True)
+
+    if status and status.get("service_errors"):
+        return None, None, ("service_error", "External service failed.", False)
+
+    if not status or not status.get("done"):
+        return None, None, None
+
+    completion = status.get("completion") or {}
+    if completion.get("status") == "error":
+        return (
+            None,
+            None,
+            (
+                "tool_infrastructure",
+                str(completion.get("error") or "Simulator returned error status."),
+                True,
+            ),
+        )
+    if "reward" in completion:
+        value = completion["reward"]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not math.isfinite(float(value))
+        ):
+            return (
+                None,
+                None,
+                ("tool_infrastructure", "Non-finite terminal reward.", True),
+            )
+
+    solved = bool(status.get("success", False))
+    truncated = bool(status.get("truncated", False))
+    reason = (
+        "success"
+        if solved
+        else ("environment_step_limit" if truncated else "terminated")
+    )
+    verdict = {
+        **completion,
+        "success": solved,
+        "truncated": truncated,
+        "progress_score": status.get("progress"),
+    }
+    return reason, verdict, None
+
+
+class _RolloutDriver:
+    """``_ModeDriver`` implementing RPent's XML-framed batch-validated rollout loop."""
+
+    def __init__(
+        self,
+        *,
+        max_turns: int,
+        compaction: BaseCompactionStrategy | PrefixCompactionConfig | None,
+        max_output_retries: int,
+        max_parallel_read_calls: int = DEFAULT_MAX_PARALLEL_READ_CALLS,
+        tool_guard_factory: Callable[[], ToolGuard] | None = None,
+        tool_guard: ToolGuard | None = None,
+        tool_image_envelope: tuple[str, str] = DEFAULT_TOOL_IMAGE_ENVELOPE,
+        count_text: Callable[[str], int] | None = None,
+        count_image_tokens: Callable[[bytes], int] | None = None,
+        budget_exhausted: Callable[[], bool] | None = None,
+        scene_cache: SceneCache | None = None,
+    ) -> None:
+        self._max_turns = _require_positive_int("max_turns", max_turns)
+        self._compaction = compaction
+        self._max_output_retries = max_output_retries
+        self._max_parallel_read_calls = max_parallel_read_calls
+        self._tool_guard_factory = tool_guard_factory
+        self._tool_guard = tool_guard
+        self._tool_image_envelope = tool_image_envelope
+        self._count_text = count_text
+        self._count_image_tokens = count_image_tokens
+        self._budget_exhausted = budget_exhausted
+        self._scene_cache = scene_cache
+
+        self._history: _RolloutHistory | None = None
+        self._validators: dict[str, Draft202012Validator] = {}
+        self._strict_validators: dict[str, Callable[[dict[str, Any]], Any]] = {}
+        self._readonly_tools: tuple[str, ...] = ()
+        self._argument_hints: Mapping[str, str] = {}
+        self._active_guard: ToolGuard | None = None
+        self._parallel_tool_calls = False
+        self._next_tokens: int | None = None
+        self._output_retries = 0
+        self._overflow_retried = False
+        self._pending_payload: dict[str, Any] = {"messages": [], "tools": []}
+        self._stats: dict[str, Any] = {
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "total_cached_input_tokens": 0,
+            "turns_used": 0,
+            "tool_calls": 0,
+            "compactions": 0,
+            "response_lengths": [],
+            "invalid_turn_indices": [],
+            "protocol_error_kinds": [],
+            "protocol_error_tools": [],
+            "parallel_read_turns": 0,
+            "parallel_read_calls_total": 0,
+        }
+
+    def prepare_system_prompt(self, raw: str, backend: PlannerBackend) -> str:
+        del backend
+        return raw
+
+    def _fault_outcome(
+        self, fault: tuple[str, str, bool], *, retryable: bool
+    ) -> StepOutcome:
+        reason, detail, discard = fault
+        if discard and self._scene_cache is not None:
+            self._scene_cache.discard()
+        return StepOutcome(
+            stop_reason=reason,
+            stop_info=build_stop_info(
+                reason=reason,
+                detail=detail,
+                execution_certain=reason != "execution_state_unknown",
+                discard_scene=discard,
+                retryable=retryable,
+            ),
+            error=detail,
+        )
+
+    async def on_start(
+        self, ctx: StepContext, backend: PlannerBackend
+    ) -> StepOutcome | None:
+        del backend
+        toolkit: Toolkit = ctx.toolkit
+        initial = await _run_blocking(toolkit, toolkit.initial_observation)
+        init_reason, init_verdict, init_fault = _inspect_status(
+            toolkit.episode_status(),
+            () if initial is None else (initial,),
+            init=True,
+        )
+        if init_fault is not None:
+            return self._fault_outcome(init_fault, retryable=True)
+
+        initial_text = ""
+        initial_images: list[bytes] = []
+        initial_cameras: list[str] = []
+        if initial is not None:
+            initial.data.pop("traceback", None)
+            initial_text = initial.to_text()
+            initial_pairs = list(initial.iter_images())
+            initial_images = [raw for raw, _ in initial_pairs]
+            if initial_pairs and any(meta.camera for _, meta in initial_pairs):
+                initial_cameras = [
+                    meta.camera or f"cam_{index}"
+                    for index, (_, meta) in enumerate(initial_pairs)
+                ]
+
+        declarations = toolkit.list_tools()
+        tools = _tool_schemas(declarations)
+        self._readonly_tools = tuple(toolkit.parallel_readonly_tools)
+        self._argument_hints = toolkit.argument_hints
+        self._validators = {
+            t["function"]["name"]: Draft202012Validator(t["function"]["parameters"])
+            for t in tools
+            if t.get("type") == "function"
+        }
+        self._strict_validators = {
+            declaration.name: declaration.validated_kwargs
+            for declaration in declarations
+        }
+        self._active_guard = (
+            self._tool_guard
+            if self._tool_guard is not None
+            else (
+                self._tool_guard_factory()
+                if self._tool_guard_factory is not None
+                else None
+            )
+        )
+        if self._active_guard is not None:
+            self._active_guard.on_opening(
+                initial_text,
+                initial_cameras,
+                self._validators,
+                self._readonly_tools,
+                max_parallel_read_calls=self._max_parallel_read_calls,
+            )
+
+        self._history = _RolloutHistory(
+            system_prompt=ctx.system_prompt,
+            user_message=ctx.user_message,
+            tools=tools,
+            initial_observation_text=initial_text,
+            initial_images=initial_images,
+            initial_image_cameras=initial_cameras,
+            compaction=self._compaction,
+            tool_image_envelope=self._tool_image_envelope,
+            count_text=self._count_text,
+            count_image_tokens=self._count_image_tokens,
+        )
+        self._parallel_tool_calls = self._max_parallel_read_calls > 1 and bool(
+            self._readonly_tools
+        )
+        if init_reason is not None:
+            return StepOutcome(stop_reason=init_reason, finish_result=init_verdict)
+        return None
+
+    def should_stop(self, ctx: StepContext) -> StepOutcome | None:
+        if ctx.toolkit.tool_limit_reached:
+            return StepOutcome(stop_reason="tool_limit")
+        if self._budget_exhausted is not None and self._budget_exhausted():
+            return StepOutcome(stop_reason="episode_timeout")
+        return None
+
+    async def before_step(self, ctx: StepContext, backend: PlannerBackend) -> Request:
+        del ctx, backend
+        assert self._history is not None
+        self._pending_payload = (
+            {
+                "messages": self._history.wire_messages(inline_base64=True),
+                "tools": self._history.tools,
+            }
+            if self._overflow_retried
+            else self._history.chat_payload(current_tokens=self._next_tokens)
+        )
+        return self._history.to_request()
+
+    def submit_options(
+        self, ctx: StepContext, backend: PlannerBackend
+    ) -> Mapping[str, Any]:
+        del ctx, backend
+        return {
+            "tools": self._pending_payload["tools"],
+            "kwargs": {
+                "messages": self._pending_payload["messages"],
+                "parallel_tool_calls": self._parallel_tool_calls,
+            },
+        }
+
+    async def execute_step(self, result: BackendResult, toolkit: Any) -> StepOutcome:
+        from rpent.tools.base import finish_payload
+
+        assert self._history is not None
+        history = self._history
+        if result.is_context_overflow:
+            if self._overflow_retried or not history.maybe_compact(force=True):
+                return StepOutcome(stop_reason="context_length_exceeded")
+            self._overflow_retried = True
+            self._next_tokens = None
+            return StepOutcome(retry_step=True)
+        self._overflow_retried = False
+
+        stats = self._stats
+        stats["turns_used"] += 1
+        turns = stats["turns_used"]
+        input_tokens = int(result.usage.get("input_tokens", 0))
+        output_tokens = int(result.usage.get("output_tokens", 0))
+        total_tokens = int(result.usage.get("total_tokens", 0))
+        cached_tokens = int(result.usage.get("cached_input_tokens", 0))
+        stats["total_input_tokens"] += input_tokens
+        stats["total_output_tokens"] += output_tokens
+        stats["total_cached_input_tokens"] += cached_tokens
+        stats["response_lengths"].append(output_tokens)
+
+        rejected = _rejected_response(result.finish_reason)
+        if rejected in ("content_filter", "error"):
+            return StepOutcome(stop_reason=rejected)
+        if rejected is None and result.finish_reason not in _NORMAL_FINISH_REASONS:
+            raise RolloutModelError(
+                "Model stream ended without a valid finish_reason: "
+                f"{result.finish_reason!r}"
+            )
+
+        content = result.text or None
+        reasoning = result.reasoning_text or None
+        normalized_calls = _normalize_tool_calls(result.tool_calls, turns)
+        duplicate_ids = len({c["id"] for c in normalized_calls}) != len(
+            normalized_calls
+        )
+        empty_names = any(not c["function"]["name"] for c in normalized_calls)
+        malformed = duplicate_ids or empty_names
+        if rejected is not None:
+            history.append_assistant(
+                content=content, reasoning_content=reasoning, tool_calls=None
+            )
+            return StepOutcome(stop_reason=rejected)
+        if not normalized_calls:
+            history.append_assistant(
+                content=content, reasoning_content=reasoning, tool_calls=None
+            )
+            return StepOutcome(stop_reason="planner_completed")
+        if self._budget_exhausted is not None and self._budget_exhausted():
+            return StepOutcome(stop_reason="episode_timeout")
+        history.append_assistant(
+            content=content,
+            reasoning_content=reasoning,
+            tool_calls=None if malformed else normalized_calls,
+        )
+
+        if malformed:
+            err_kind: str | None = (
+                "tool_parallel_violation" if duplicate_ids else "tool_name"
+            )
+            err_msg: str | None = (
+                "Use a distinct ID for each tool call."
+                if duplicate_ids
+                else "Tool name must be non-empty. No tool executed."
+            )
+            args_list: list[dict[str, Any]] | None = None
+        else:
+            err_kind, err_msg, args_list = validate_tool_calls_batch(
+                [c["function"] for c in normalized_calls],
+                self._validators,
+                readonly_tools=self._readonly_tools,
+                argument_hints=self._argument_hints,
+                max_parallel_read_calls=self._max_parallel_read_calls,
+                tool_guard=self._active_guard,
+                strict_validators=self._strict_validators,
+            )
+
+        tool_results: tuple[Any, ...] = ()
+        if err_kind is not None:
+            stats["protocol_error_kinds"].append(err_kind)
+            stats["invalid_turn_indices"].append(turns - 1)
+            stats["protocol_error_tools"].extend(
+                c["function"]["name"] or "__empty__" for c in normalized_calls
+            )
+            self._output_retries += 1
+            if self._output_retries > self._max_output_retries:
+                return StepOutcome(stop_reason=err_kind)
+            history.append_retry(err_msg or "")
+        else:
+            assert args_list is not None
+            self._output_retries = 0
+            batch = [
+                (c["id"], c["function"]["name"], args)
+                for c, args in zip(normalized_calls, args_list, strict=True)
+            ]
+            if len(batch) > 1:
+                stats["parallel_read_turns"] += 1
+                stats["parallel_read_calls_total"] += len(batch)
+            results = await _run_toolkit_calls(
+                toolkit, [(name, args) for _, name, args in batch]
+            )
+            tool_results = tuple(results)
+            stats["tool_calls"] += sum(
+                1
+                for res in results
+                if res.data.get("code") not in ("tool_limit", "tool_cancelled")
+            )
+
+            native_reason, native_verdict, fault = _inspect_status(
+                toolkit.episode_status(), results, init=False
+            )
+            if fault is not None:
+                return self._fault_outcome(fault, retryable=False)
+
+            finish_verdict: dict[str, Any] | None = None
+            hit_tool_limit = False
+            hit_tool_cancelled = False
+            for (cid, name, _), res in zip(batch, results, strict=True):
+                res.data.pop("traceback", None)
+                text = res.to_text()
+                if self._active_guard is not None:
+                    self._active_guard.on_tool_result(
+                        name, text, is_readonly=name in self._readonly_tools
+                    )
+                result_pairs = list(res.iter_images())
+                history.append_tool_result(
+                    tool_name=name,
+                    tool_call_id=cid,
+                    text=text,
+                    images=[raw for raw, _ in result_pairs],
+                    image_metadata=[meta for _, meta in result_pairs],
+                )
+                code = res.data.get("code")
+                if code == "tool_limit":
+                    hit_tool_limit = True
+                elif code == "tool_cancelled":
+                    hit_tool_cancelled = True
+                verdict = finish_payload(name, res.data, is_error=res.is_error)
+                if verdict is not None:
+                    finish_verdict = verdict
+
+            if native_reason is not None:
+                return StepOutcome(
+                    stop_reason=native_reason,
+                    finish_result=native_verdict,
+                    tool_results=tool_results,
+                )
+            if finish_verdict is not None:
+                return StepOutcome(
+                    stop_reason="finish",
+                    finish_result=finish_verdict,
+                    tool_results=tool_results,
+                )
+            if hit_tool_cancelled:
+                if self._scene_cache is not None:
+                    self._scene_cache.discard()
+                return StepOutcome(
+                    stop_reason="cancelled",
+                    stop_info=build_stop_info(
+                        reason="cancelled",
+                        process_interrupted=True,
+                        discard_scene=True,
+                    ),
+                    tool_results=tool_results,
+                )
+            if hit_tool_limit or toolkit.tool_limit_reached:
+                return StepOutcome(stop_reason="tool_limit", tool_results=tool_results)
+
+        # RolloutPlanner counts model responses so parallel read-only calls
+        # in one response consume a single turn.
+        if turns >= self._max_turns:
+            return StepOutcome(stop_reason="request_limit", tool_results=tool_results)
+        self._next_tokens = history.next_prompt_tokens(
+            total_tokens if input_tokens else 0
+        )
+        return StepOutcome(tool_results=tool_results)
+
+    def finalize_result(
+        self,
+        *,
+        outcome: StepOutcome | None,
+        stop_reason: str,
+        error: str | None,
+    ) -> PlannerResult:
+        self._stats["compactions"] = (
+            0 if self._history is None else self._history.compaction_count
+        )
+        stop_info = (
+            outcome.stop_info
+            if outcome is not None and outcome.stop_info is not None
+            else build_stop_info(reason=stop_reason, detail=error)
+        )
+        return PlannerResult(
+            finish_result=None if outcome is None else outcome.finish_result,
+            messages=self._history.wire_messages(inline_base64=False)
+            if self._history is not None
+            else [],
+            stop_reason=stop_reason,
+            stop_info=stop_info,
+            error=error,
+            stats=self._stats,
+        )
+
+    def on_abort(self) -> None:
+        if self._scene_cache is not None:
+            self._scene_cache.discard()

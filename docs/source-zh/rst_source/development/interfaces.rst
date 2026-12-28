@@ -82,7 +82,9 @@ Pydantic AI、OpenAI Chat Completions 与 Codex 各自接收不同的输入格�
 - ``BaseContextStrategy``：每轮通过 ``build_request`` 从结构化执行历史重新拼出完整 ``Request``，适合无状态长任务（例如支撑 :ref:`code-as-policy-stateless` 的 ``ReconstructedHistoryStrategy``）。
 - ``BaseCompactionStrategy``：保留已有多轮对话，在接近 ``TokenBudget`` 上限时通过 ``compact_request`` 裁剪 ``Request``，适合带工具调用和推理过程的多轮循环（例如 ``rpent/planner/context/prefix_compaction.py`` 中供 :ref:`rollout-planner` 使用的 ``PrefixCompactionStrategy``）。调用 ``compact_request`` 时可传入服务端实测的 ``current_tokens``；请求因超出上下文窗口被服务端拒绝、需要重试时，可传入 ``force=True`` 跳过常规阈值判断并强制执行一次压缩。``compact_request`` 触发裁剪时返回新的 ``Request``，无需裁剪时返回 ``None``。
 
-发送前先用 ``validate_request`` 校验工具调用配对和 ``max_input_tokens``，再通过 ``request_to_pydantic_ai``、``request_to_openai_messages``\ （供 :ref:`rollout-planner` 使用）或 ``CodexTextBackend`` 转换为目标后端输入。
+发送前先用 ``validate_request`` 校验工具调用配对和 ``max_input_tokens``，再通过 ``request_to_pydantic_ai``、``request_to_openai_messages``\ （供 :ref:`rollout-planner` 使用）或 ``CodexBackend`` 转换为目标后端输入。
+
+在受控上下文的单循环运行中，``ContextPlanner``\ （``rpent/planner/context_planner.py``）将 ``_ModeDriver``\ （``rpent/planner/rollout/driver.py`` 中的 ``_RolloutDriver`` 或 ``rpent/planner/code_cell_driver.py`` 中的 ``_CodeCellDriver``）与 ``rpent/planner/backends/``\ （``base.py``、``openai.py``、``pydantic_ai.py``、``codex.py``）中的可插拔后端组合使用。会话采集通过 ``CaptureHook``\ （``rpent/session/capture_hooks.py``）注入，使 ``backends/`` 无需导入 ``rpent.session`` 或 ``rpent.prompt``；共享单循环辅助模块位于 ``rpent/planner/{gate,retry,observation,policy_tools,_watchers,cancel,events}.py``。交互式与外部循环规划器（``api_loop.py``、``codex.py``、``claude_code.py``、``gemini_cli.py``、``opencode.py``、``flash.py``）保持独立。
 
 .. dropdown:: Request 结构、配对校验与后端转换规则
 
@@ -107,7 +109,7 @@ Pydantic AI、OpenAI Chat Completions 与 Codex 各自接收不同的输入格�
 
    下一条 ``user`` 或 ``assistant`` ``Item`` 出现前，所有未返回的 ``ToolCallPart`` 必须配对完毕，且 ``Request.items`` 须以 ``user`` 或 ``tool`` 结尾。``validate_request`` 遇到结构或配对错误时抛出 ``InvalidRequestError``，在 ``estimate_request_tokens`` 超过 ``max_input_tokens`` 时抛出 ``InputTokenBudgetExceeded``。
 
-   连续的 ``tool`` ``Item`` 在 ``request_to_pydantic_ai`` 中会合并为单个 ``ModelRequest``；在 ``request_to_openai_messages`` 中则会先输出全部 ``role="tool"`` 消息，再追加附带图像或文本的 ``role="user"`` 消息，并将 ``ThinkingPart`` 序列化为面向 DeepSeek / vLLM 风格接口的 ``reasoning_content`` 字段。``CodexTextBackend`` 则将文本、推理、工具调用、工具结果与图像展平为单轮输入。
+   连续的 ``tool`` ``Item`` 在 ``request_to_pydantic_ai`` 中会合并为单个 ``ModelRequest``；在 ``request_to_openai_messages`` 中则会先输出全部 ``role="tool"`` 消息，再追加附带图像或文本的 ``role="user"`` 消息，并将 ``ThinkingPart`` 序列化为面向 DeepSeek / vLLM 风格接口的 ``reasoning_content`` 字段。``CodexBackend`` 则将文本、推理、工具调用、工具结果与图像展平为单轮输入。
 
 工具集
 ------

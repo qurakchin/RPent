@@ -41,7 +41,7 @@ different robots.
    * - Component
      - Responsibility
    * - Planner
-     - Select tools, manage model interaction, and return ``PlannerResult``. The ``api`` backend uses the native Pydantic AI loop and Harness tiered context compaction; ``claude_code`` and ``codex`` use their respective SDKs, and ``gemini_cli`` and ``opencode`` share the ACP driver in ``rpent/planner/utils/acp.py``. LIBERO Flash executes stored plans.
+     - Select tools, manage model interaction, and return ``PlannerResult``. ``ContextPlanner`` (``rpent/planner/context_planner.py``) unifies context-managed single-loop runs (``_RolloutDriver`` and ``_CodeCellDriver``) over pluggable ``rpent/planner/backends/``. Interactive and external-loop planners keep their own loops: ``api`` (``api_loop.py``) uses the native Pydantic AI loop and Harness tiered context compaction; ``claude_code`` and ``codex`` use their respective SDKs; ``gemini_cli`` and ``opencode`` share the ACP driver in ``rpent/planner/utils/acp.py``; LIBERO Flash (``flash.py``) executes stored plans.
    * - Toolkit
      - Expose stateless ``ToolSpec`` contracts, validate arguments, schedule calls, capture state, and return ``ToolResult`` payloads for the planner.
    * - Environment service
@@ -103,7 +103,7 @@ a source checkout builds isolated environments for ``robots/`` and
        models/       # Model contracts, client, facade, backends, platforms
      cli/            # CLI, Dashboard launcher, memory and install commands
      code_policy/    # One-shot sandboxed Python execution for code policies
-     planner/        # Model backends and Planner base class
+     planner/        # Planner base class, ContextPlanner, mode drivers, and backends
      prompt/         # Shared prompt construction
      session/        # Session and task lifecycle
      spatial/        # Pure geometry, orientation, and projection math (stdlib + NumPy only)

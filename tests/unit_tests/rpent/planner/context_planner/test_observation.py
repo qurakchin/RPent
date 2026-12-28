@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from rpent.planner.stateless.observation import collect_observation, extract_observation
+from rpent.planner.observation import collect_observation, extract_observation
 from rpent.session import EnvState
 from rpent.tools.base import ToolResult, tool
 

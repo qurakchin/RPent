@@ -203,7 +203,7 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
     from rpent.dashboard.events import NullDashboardEventSink
     from rpent.planner.base import build_planner
     from rpent.planner.codex import CodexPlanner
-    from rpent.planner.stateless.retry import DEFAULT_TURN_TIMEOUT_S
+    from rpent.planner.retry import DEFAULT_TURN_TIMEOUT_S
 
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
     monkeypatch.delenv("CELL_TIMEOUT_S", raising=False)
@@ -219,9 +219,9 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
         dashboard_events=NullDashboardEventSink(),
         context_strategy="reconstructed_history",
     )
-    assert api_default.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S
-    assert api_default.planner_timeout_s == 1200.0
-    assert api_default.turn_timeout_s < api_default.planner_timeout_s
+    assert api_default.driver.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S
+    assert api_default.driver.planner_timeout_s == 1200.0
+    assert api_default.driver.turn_timeout_s < api_default.driver.planner_timeout_s
 
     monkeypatch.setenv("RPENT_TURN_TIMEOUT_S", "420")
     monkeypatch.setenv("CELL_TIMEOUT_S", "900")
@@ -234,8 +234,8 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
         dashboard_events=NullDashboardEventSink(),
         context_strategy="reconstructed_history",
     )
-    assert api_env.turn_timeout_s == 420.0
-    assert api_env.planner_timeout_s == 900.0
+    assert api_env.driver.turn_timeout_s == 420.0
+    assert api_env.driver.planner_timeout_s == 900.0
     monkeypatch.delenv("RPENT_TURN_TIMEOUT_S", raising=False)
     monkeypatch.delenv("CELL_TIMEOUT_S", raising=False)
 
@@ -256,7 +256,7 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
         reasoning_effort=None,
     )
     assert built_codex.backend.reasoning_effort == "high"
-    assert built_codex.turn_timeout_s < built_codex.planner_timeout_s
+    assert built_codex.driver.turn_timeout_s < built_codex.driver.planner_timeout_s
 
 
 def test_build_planner_stateless_api_reasoning_effort_and_invalid_cell_timeout(
@@ -264,7 +264,7 @@ def test_build_planner_stateless_api_reasoning_effort_and_invalid_cell_timeout(
 ) -> None:
     from rpent.dashboard.events import NullDashboardEventSink
     from rpent.planner.base import build_planner
-    from rpent.planner.stateless.retry import DEFAULT_TURN_TIMEOUT_S
+    from rpent.planner.retry import DEFAULT_TURN_TIMEOUT_S
 
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
     monkeypatch.delenv("CELL_TIMEOUT_S", raising=False)
@@ -306,7 +306,7 @@ def test_build_planner_stateless_api_reasoning_effort_and_invalid_cell_timeout(
         dashboard_events=NullDashboardEventSink(),
         context_strategy="reconstructed_history",
     )
-    assert api_empty.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S
+    assert api_empty.driver.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S
 
     # Invalid RPENT_TURN_TIMEOUT_S values fail fast with ValueError.
     for bad_env in ("not-a-number", "0", "-10", "nan", "inf", "-inf"):

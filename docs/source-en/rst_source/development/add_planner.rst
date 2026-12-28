@@ -176,7 +176,10 @@ Rollout Planner
 ``RolloutPlanner`` (``rpent/planner/rollout/``) runs a streaming multi-turn
 rollout loop directly against any OpenAI-compatible ``AsyncOpenAI`` client
 (such as vLLM, SGLang, OpenAI, or an RL trainer's ``SessionServer``) without
-depending on ``pydantic-ai``. It exists for
+depending on ``pydantic-ai``. Internally it runs through ``ContextPlanner``
+(``rpent/planner/context_planner.py``) with ``_RolloutDriver``
+(``rpent/planner/rollout/driver.py``) and ``OpenAIBackend``
+(``rpent/planner/backends/openai.py``). It exists for
 programmatic rollouts and online RL evaluation where keeping prompt prefixes
 KV-cache friendly, validating a complete batch of tool calls before mutating
 the simulator, and separating scene-corrupting infrastructure failures from

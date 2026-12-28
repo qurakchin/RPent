@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stateless text-flattening submission backend over ephemeral Codex SDK threads."""
+"""Text-flattening submission backend over ephemeral public Codex SDK threads."""
 
 from __future__ import annotations
 
@@ -24,10 +24,20 @@ import os
 import tempfile
 import threading
 import time
-import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rpent.planner.backends._codex_runtime import (
+    _CodexTurnState,
+    _McpBridge,
+    _reject_host_mcp_servers,
+    build_exception_result,
+    build_stateless_codex_config,
+    dispatch_stream_event,
+    resolve_turn_result,
+)
+from rpent.planner.backends.base import BackendResult, CaptureHook
 from rpent.planner.base import (
     CODEX_SANDBOX_CHOICES,
     REASONING_EFFORTS,
@@ -35,7 +45,6 @@ from rpent.planner.base import (
 )
 from rpent.planner.context.strategy import Request
 from rpent.planner.context.types import (
-    PYTHON_TOOL_NAME,
     ImagePart,
     TextPart,
     ThinkingPart,
@@ -45,33 +54,29 @@ from rpent.planner.context.types import (
     format_tool_result_content,
     infer_image_media_type,
 )
-from rpent.planner.stateless._types import (
-    BackendTurnResult,
-    external_cancel_requested,
-    uncancel_current_task,
-)
-from rpent.planner.stateless.model_backends._codex_runtime import (
-    _CodexTurnState,
-    _McpBridge,
-    _reject_host_mcp_servers,
-    build_exception_result,
-    build_stateless_codex_config,
-    dispatch_stream_event,
-    resolve_turn_result,
-)
 from rpent.planner.utils.sdk import get_field
-from rpent.prompt.stateless_code import adapt_stateless_system_prompt
 from rpent.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from rpent.planner.stateless.gate import _ToolGate
+    from rpent.planner.gate import _ToolGate
 
-logger = get_logger("stateless.codex")
+logger = get_logger("planner.backends.codex")
 
 DEFAULT_CODEX_STATELESS_EFFORT = "high"
 DEFAULT_CODEX_TURN_TIMEOUT_S = 300.0
 _POST_INTERRUPT_TIMEOUT_S = 15.0
 _CLEANUP_TIMEOUT_S = 5.0
+
+
+def _is_cancel_requested(cancel_requested: Any) -> bool:
+    if cancel_requested is None:
+        return False
+    if callable(cancel_requested):
+        return bool(cancel_requested())
+    is_set = getattr(cancel_requested, "is_set", None)
+    if callable(is_set):
+        return bool(is_set())
+    return bool(cancel_requested)
 
 
 def _flatten_request_to_turn_input(
@@ -158,11 +163,11 @@ def _to_codex_sdk_input(entries: list[dict[str, Any]], openai_codex: Any) -> lis
     return sdk_items
 
 
-class CodexTextBackend:
-    """Stateless text-flattening submission backend over ephemeral Codex SDK threads."""
+class CodexBackend:
+    """``PlannerBackend`` over ephemeral public ``openai-codex`` SDK threads."""
 
     transport_name = "codex"
-    submission_tool_name = f"tools.mcp__rpent__{PYTHON_TOOL_NAME}"
+    requires_auto_tool_choice = False
 
     def __init__(
         self,
@@ -207,8 +212,7 @@ class CodexTextBackend:
         self._closed = False
         self._active_loop: asyncio.AbstractEventLoop | None = None
         self._active_task: asyncio.Task[Any] | None = None
-        self._capture_state: Any = None
-        self._trace_root: Path | None = None
+        self._last_capture: CaptureHook | None = None
         self._trace_stats: dict[str, Any] | None = None
 
     def extra_stats(self) -> dict[str, Any]:
@@ -217,24 +221,11 @@ class CodexTextBackend:
             {"codex_trace": self._trace_stats} if self._trace_stats is not None else {}
         )
 
-    def attach_capture(self, state: Any | None, conversation_id: str = "") -> None:
-        del conversation_id
-        self._trace_stats = None
-        self._mcp.bind_state(state)
-        if state is None or state.get_task() is None:
-            self._capture_state = None
-            self._trace_root = None
-            return
-        self._capture_state = state
-        self._trace_root = state.trajectory_dir / "codex" / uuid.uuid4().hex
-
     def resolve_cwd(self) -> str:
         if self._explicit_cwd is not None:
             return self._explicit_cwd
         if self._temp_dir is None:
-            self._temp_dir = tempfile.TemporaryDirectory(
-                prefix="rpent_stateless_codex_"
-            )
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="rpent_codex_")
         return self._temp_dir.name
 
     def cancel(self) -> None:
@@ -250,13 +241,6 @@ class CodexTextBackend:
         ):
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(task.cancel)
-
-    def adapt_system_prompt(self, raw_system_prompt: str) -> str:
-        if not raw_system_prompt:
-            return ""
-        return adapt_stateless_system_prompt(
-            raw_system_prompt, transport="codex", python_tool_format=False
-        )
 
     @staticmethod
     async def _safe_interrupt(turn: Any) -> bool:
@@ -291,7 +275,7 @@ class CodexTextBackend:
         if raise_errors and first_error is not None:
             raise first_error
 
-    async def _ensure_runtime(self) -> Any:
+    async def _ensure_runtime(self, capture: CaptureHook | None) -> Any:
         import openai_codex
 
         if self._needs_reset:
@@ -313,6 +297,7 @@ class CodexTextBackend:
             mcp_url = self._mcp.url
             if mcp_url is None:
                 raise RuntimeError("Codex MCP server did not expose a URL")
+            trace_root = capture.trace_dir() if capture is not None else None
             try:
                 cfg = build_stateless_codex_config(
                     mcp_url=mcp_url,
@@ -320,7 +305,7 @@ class CodexTextBackend:
                     api_key=self.api_key,
                     cwd=cwd,
                     sandbox=self.sandbox,
-                    trace_root=self._trace_root,
+                    trace_root=trace_root,
                     validate_host_mcp=False,
                 )
                 self._codex = openai_codex.AsyncCodex(cfg)
@@ -353,29 +338,29 @@ class CodexTextBackend:
         except Exception as exc:
             first_error = exc
         finally:
-            capture_state, self._capture_state = self._capture_state, None
-            trace_root, self._trace_root = self._trace_root, None
+            capture, self._last_capture = self._last_capture, None
             codex_started, self._codex_started = self._codex_started, False
-            if codex_started and capture_state is not None and trace_root is not None:
+            if codex_started and capture is not None:
                 try:
                     import openai_codex
-
-                    from rpent.session.codex_capture import finalize_codex_capture
 
                     skip_reason = (
                         f"codex close failed: {type(first_error).__name__}: {first_error}"
                         if first_error is not None
                         else None
                     )
-                    capture_stats = finalize_codex_capture(
-                        capture_state, trace_root, skip_reason=skip_reason
-                    )
-                    self._trace_stats = {
-                        "sdk_version": getattr(openai_codex, "__version__", "unknown"),
-                        **capture_stats,
-                    }
+                    capture_stats = capture.finalize(skip_reason=skip_reason)
+                    if capture_stats:
+                        self._trace_stats = {
+                            "sdk_version": getattr(
+                                openai_codex, "__version__", "unknown"
+                            ),
+                            **dict(capture_stats),
+                        }
                 except Exception as exc:
                     logger.warning("Codex trace capture finalization failed: %s", exc)
+            self._mcp.bind_state(None)
+            self._mcp.bind_tool_call_getter(None)
             temp_dir, self._temp_dir = self._temp_dir, None
             if temp_dir is not None:
                 with contextlib.suppress(Exception):
@@ -384,7 +369,7 @@ class CodexTextBackend:
             raise first_error
 
     async def _stream_turn(
-        self, active_turn: Any, state: _CodexTurnState, tools: _ToolGate
+        self, active_turn: Any, state: _CodexTurnState, tools: _ToolGate | None
     ) -> None:
         stream_iter = aiter(active_turn.stream())
         post_interrupt_deadline: float | None = None
@@ -437,7 +422,8 @@ class CodexTextBackend:
         *,
         base_instructions: str | None,
         turn_input: list[dict[str, Any]],
-        tools: _ToolGate,
+        tools: _ToolGate | None,
+        capture: CaptureHook | None,
         state: _CodexTurnState,
     ) -> Exception | None:
         import openai_codex
@@ -446,8 +432,14 @@ class CodexTextBackend:
         from rpent.planner._codex_shared import _resolve_sandbox
 
         try:
+            if capture is not None:
+                self._mcp.bind_state(getattr(capture, "env_state", None))
+                self._mcp.bind_tool_call_getter(capture.get_current_tool_call)
+            else:
+                self._mcp.bind_state(None)
+                self._mcp.bind_tool_call_getter(None)
             try:
-                codex = await self._ensure_runtime()
+                codex = await self._ensure_runtime(capture)
             except Exception as exc:
                 if self._needs_reset:
                     state.cleanup_incomplete = True
@@ -476,19 +468,54 @@ class CodexTextBackend:
             return exc
         return None
 
-    async def submit_turn(
-        self,
-        *,
-        request: Request,
-        tools: _ToolGate,
-        timeout_s: float | None = None,
-    ) -> BackendTurnResult:
-        """Flatten ``request`` into a text/image turn and run over Codex transport."""
+    def _resolve_effective_timeout(
+        self, timeout_s: float | None, deadline: float | None
+    ) -> tuple[float | None, bool]:
         if isinstance(timeout_s, bool):
             raise ValueError("timeout_s must be finite and positive")
-        eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
-        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+        eff = self.timeout_s if timeout_s is None else float(timeout_s)
+        if not math.isfinite(eff) or eff <= 0:
             raise ValueError("timeout_s must be finite and positive")
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, True
+            eff = min(eff, remaining)
+        return eff, False
+
+    async def submit(
+        self,
+        request: Request,
+        *,
+        tools: Sequence[Any] = (),
+        tool_choice: str | None = None,
+        tool_gate: Any | None = None,
+        capture: CaptureHook | None = None,
+        **kwargs: Any,
+    ) -> BackendResult:
+        """Flatten ``request`` into a text/image turn and run over Codex SDK."""
+        del tools, tool_choice
+        gate: _ToolGate | None = (
+            tool_gate if tool_gate is not None else kwargs.get("gate")
+        )
+        timeout_s: float | None = kwargs.get("timeout_s")
+        deadline: float | None = kwargs.get("deadline")
+        cancel_requested = kwargs.get("cancel_requested")
+
+        eff_timeout, deadline_expired = self._resolve_effective_timeout(
+            timeout_s, deadline
+        )
+        if deadline_expired:
+            return BackendResult(
+                error="TimeoutError: Codex turn deadline already expired",
+                is_timeout=True,
+                is_transient=True,
+                extra_metadata={"status": "error", "elapsed_s": 0.0},
+            )
+        assert eff_timeout is not None
+
+        if capture is not None:
+            self._last_capture = capture
 
         turn_input = _flatten_request_to_turn_input(request, no_images=self.no_images)
         loop = asyncio.get_running_loop()
@@ -496,39 +523,38 @@ class CodexTextBackend:
         state = _CodexTurnState()
 
         with self._turn_lock:
-            if self._closed or self._cancelled:
-                return BackendTurnResult(
-                    code=None, status="cancelled", error="cancelled", elapsed_s=0.0
+            if (
+                self._closed
+                or self._cancelled
+                or _is_cancel_requested(cancel_requested)
+            ):
+                return BackendResult(
+                    error="cancelled",
+                    is_cancelled=True,
+                    extra_metadata={"status": "cancelled", "elapsed_s": 0.0},
                 )
             inner_task = asyncio.create_task(
                 self._run_turn_inner(
                     base_instructions=request.system or None,
                     turn_input=turn_input,
-                    tools=tools,
+                    tools=gate,
+                    capture=capture,
                     state=state,
                 )
             )
             self._active_loop, self._active_task = loop, inner_task
 
-        result: BackendTurnResult | None = None
+        result: BackendResult | None = None
         needs_reset = False
         try:
             inner_exc = await asyncio.wait_for(inner_task, timeout=eff_timeout)
-        except asyncio.CancelledError as exc:
+        except asyncio.CancelledError:
             if not inner_task.done():
                 inner_task.cancel()
                 with contextlib.suppress(BaseException):
                     await _wait_for_cleanup(inner_task)
-            if external_cancel_requested(cancel_requested=self._cancelled):
-                needs_reset = True
-                raise
-            uncancel_current_task()
-            result, needs_reset = build_exception_result(
-                state,
-                exc,
-                elapsed_s=round(time.monotonic() - started, 4),
-                timeout_s=eff_timeout,
-            )
+            needs_reset = True
+            raise
         except (asyncio.TimeoutError, TimeoutError) as exc:
             result, needs_reset = build_exception_result(
                 state,
@@ -555,19 +581,21 @@ class CodexTextBackend:
             else:
                 result, needs_reset = resolve_turn_result(
                     state,
-                    tools,
+                    gate,
                     elapsed_s=round(time.monotonic() - started, 4),
                     timeout_s=eff_timeout,
                     cancelled=self._cancelled,
                 )
         finally:
-            if (
-                result is None
-                or result.status != "completed"
-                or tools.accepted_code is None
-            ):
-                tools.abort_accepted_capture()
-            tools.close()
+            if gate is not None:
+                if (
+                    result is None
+                    or result.error is not None
+                    or result.is_cancelled
+                    or gate.accepted_code is None
+                ):
+                    gate.abort_accepted_capture()
+                gate.close()
             self._mcp.bind_gate(None)
             with self._turn_lock:
                 self._active_loop = self._active_task = None
@@ -577,7 +605,7 @@ class CodexTextBackend:
 
 
 __all__ = [
-    "CodexTextBackend",
+    "CodexBackend",
     "DEFAULT_CODEX_STATELESS_EFFORT",
     "DEFAULT_CODEX_TURN_TIMEOUT_S",
 ]

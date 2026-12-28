@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for ``ApiBackend`` over Pydantic AI ``FunctionModel``."""
+"""Unit tests for ``PydanticAIBackend`` over Pydantic AI ``FunctionModel``."""
 
 from __future__ import annotations
 
@@ -28,12 +28,12 @@ from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
+from rpent.planner.backends.pydantic_ai import PydanticAIBackend
 from rpent.planner.context.strategy import Request
 from rpent.planner.context.types import Item
 from rpent.planner.context.types import TextPart as CtxTextPart
-from rpent.planner.stateless.gate import _ToolGate
-from rpent.planner.stateless.model_backends.api import ApiBackend
-from rpent.prompt.stateless_code import PYTHON_TOOL_FORMAT_GUIDANCE
+from rpent.planner.gate import _ToolGate
+from rpent.session.capture_hooks import PydanticAICaptureHook
 
 from .conftest import make_policy_tools
 
@@ -45,7 +45,7 @@ def _simple_request() -> Request:
     )
 
 
-def test_api_backend_accepts_python_and_retries_invalid_syntax(
+def test_pydantic_ai_backend_accepts_python_and_retries_invalid_syntax(
     unsandboxed_worker: Path,
 ) -> None:
     calls = 0
@@ -68,19 +68,23 @@ def test_api_backend_accepts_python_and_retries_invalid_syntax(
     try:
         gate = _ToolGate(tools)
         gate.begin_turn(turn=1, next_cell_index=1)
-        backend = ApiBackend(model=FunctionModel(_model_fn), reasoning_effort="none")
-        res = asyncio.run(backend.submit_turn(request=_simple_request(), tools=gate))
+        backend = PydanticAIBackend(
+            model=FunctionModel(_model_fn), reasoning_effort="none"
+        )
+        res = asyncio.run(backend.submit(_simple_request(), tool_gate=gate))
     finally:
         tools.close()
 
-    assert res.status == "completed"
-    assert res.code == "robo.move(dx=0.1)"
-    assert res.requests == 2
-    assert res.input_tokens == 100 and res.output_tokens == 20
+    assert res.error is None
+    assert res.extra_metadata["status"] == "completed"
+    assert res.accepted_code == "robo.move(dx=0.1)"
+    assert res.usage["requests"] == 2
+    assert res.usage["input_tokens"] == 100 and res.usage["output_tokens"] == 20
+    assert gate.rejected_submissions == 1
     assert calls == 2
 
 
-def test_api_backend_handles_no_code_truncation_overflow_and_errors(
+def test_pydantic_ai_backend_handles_no_code_truncation_overflow_and_errors(
     unsandboxed_worker: Path,
 ) -> None:
     tools = make_policy_tools(unsandboxed_worker / "api_err")
@@ -89,28 +93,31 @@ def test_api_backend_handles_no_code_truncation_overflow_and_errors(
         gate1 = _ToolGate(tools)
         gate1.begin_turn(turn=1, next_cell_index=1)
         res1 = asyncio.run(
-            ApiBackend(
+            PydanticAIBackend(
                 model=FunctionModel(
                     lambda m, i: ModelResponse(parts=[TextPart("no code here")])
                 )
-            ).submit_turn(request=_simple_request(), tools=gate1)
+            ).submit(_simple_request(), tool_gate=gate1)
         )
-        assert res1.status == "no_code" and res1.assistant_text == "no code here"
+        assert res1.extra_metadata["status"] == "no_code"
+        assert res1.accepted_code is None
+        assert res1.text == "no code here"
 
-        # 2. Truncation via finish_reason='length' -> no_code with response_truncated.
+        # 2. Truncation via finish_reason='length' -> no_code_reason='response_truncated'.
         gate2 = _ToolGate(tools)
         gate2.begin_turn(turn=1, next_cell_index=1)
         res2 = asyncio.run(
-            ApiBackend(
+            PydanticAIBackend(
                 model=FunctionModel(
                     lambda m, i: ModelResponse(
                         parts=[TextPart("cut")], finish_reason="length"
                     )
                 )
-            ).submit_turn(request=_simple_request(), tools=gate2)
+            ).submit(_simple_request(), tool_gate=gate2)
         )
-        assert res2.status == "no_code"
-        assert res2.metadata["no_code_reason"] == "response_truncated"
+        assert res2.extra_metadata["status"] == "no_code"
+        assert res2.no_code_reason == "response_truncated"
+        assert res2.extra_metadata["no_code_reason"] == "response_truncated"
 
         # 3. UnexpectedModelBehavior token limit truncation.
         def _trunc_fn(m: Any, i: Any) -> ModelResponse:
@@ -121,43 +128,45 @@ def test_api_backend_handles_no_code_truncation_overflow_and_errors(
         gate3 = _ToolGate(tools)
         gate3.begin_turn(turn=1, next_cell_index=1)
         res3 = asyncio.run(
-            ApiBackend(model=FunctionModel(_trunc_fn)).submit_turn(
-                request=_simple_request(), tools=gate3
+            PydanticAIBackend(model=FunctionModel(_trunc_fn)).submit(
+                _simple_request(), tool_gate=gate3
             )
         )
-        assert res3.status == "no_code"
-        assert res3.metadata["no_code_reason"] == "response_truncated"
+        assert res3.extra_metadata["status"] == "no_code"
+        assert res3.no_code_reason == "response_truncated"
+        assert res3.extra_metadata["no_code_reason"] == "response_truncated"
 
-        # 4. Provider context window error -> token_window_exceeded.
+        # 4. Provider context window error -> is_context_overflow=True.
         def _overflow_fn(m: Any, i: Any) -> ModelResponse:
             raise RuntimeError("maximum context length exceeded")
 
         gate4 = _ToolGate(tools)
         gate4.begin_turn(turn=1, next_cell_index=1)
         res4 = asyncio.run(
-            ApiBackend(model=FunctionModel(_overflow_fn)).submit_turn(
-                request=_simple_request(), tools=gate4
+            PydanticAIBackend(model=FunctionModel(_overflow_fn)).submit(
+                _simple_request(), tool_gate=gate4
             )
         )
-        assert res4.status == "token_window_exceeded"
+        assert res4.is_context_overflow is True
+        assert res4.extra_metadata["status"] == "token_window_exceeded"
 
-        # 5. Transient 503 error -> retryable=True.
+        # 5. Transient 503 error -> is_transient=True.
         def _transient_fn(m: Any, i: Any) -> ModelResponse:
             raise RuntimeError("HTTP 503 Service Unavailable")
 
         gate5 = _ToolGate(tools)
         gate5.begin_turn(turn=1, next_cell_index=1)
         res5 = asyncio.run(
-            ApiBackend(model=FunctionModel(_transient_fn)).submit_turn(
-                request=_simple_request(), tools=gate5
+            PydanticAIBackend(model=FunctionModel(_transient_fn)).submit(
+                _simple_request(), tool_gate=gate5
             )
         )
-        assert res5.status == "error" and res5.retryable is True
+        assert res5.extra_metadata["status"] == "error" and res5.is_transient is True
     finally:
         tools.close()
 
 
-def test_api_backend_timeout_cancel_and_anthropic_thinking_tool_choice(
+def test_pydantic_ai_backend_timeout_cancel_and_anthropic_thinking_tool_choice(
     unsandboxed_worker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
@@ -171,39 +180,34 @@ def test_api_backend_timeout_cancel_and_anthropic_thinking_tool_choice(
         gate = _ToolGate(tools)
         gate.begin_turn(turn=1, next_cell_index=1)
         res = asyncio.run(
-            ApiBackend(model=FunctionModel(_slow_fn)).submit_turn(
-                request=_simple_request(), tools=gate, timeout_s=0.05
+            PydanticAIBackend(model=FunctionModel(_slow_fn)).submit(
+                _simple_request(), tool_gate=gate, timeout_s=0.05
             )
         )
-        assert res.status == "error" and res.retryable is True
+        assert res.is_timeout is True and res.is_transient is True
         assert "timed out" in (res.error or "")
 
-        # Cancelled backend returns cancelled immediately.
-        backend_c = ApiBackend(model=FunctionModel(_slow_fn))
+        # Cancelled backend returns is_cancelled=True immediately.
+        backend_c = PydanticAIBackend(model=FunctionModel(_slow_fn))
         backend_c.cancel()
         gate_c = _ToolGate(tools)
         gate_c.begin_turn(turn=1, next_cell_index=1)
-        res_c = asyncio.run(
-            backend_c.submit_turn(request=_simple_request(), tools=gate_c)
-        )
-        assert res_c.status == "cancelled"
+        res_c = asyncio.run(backend_c.submit(_simple_request(), tool_gate=gate_c))
+        assert res_c.is_cancelled is True
+        assert res_c.extra_metadata["status"] == "cancelled"
     finally:
         tools.close()
 
-    # Anthropic with thinking enabled downgrades tool_choice to 'auto' and appends guidance.
+    # Anthropic with thinking enabled downgrades tool_choice to 'auto'.
     anth_model = AnthropicModel("claude-sonnet-4-5")
-    anth_high = ApiBackend(model=anth_model, reasoning_effort="high")
-    assert anth_high._tool_choice == "auto"
-    assert PYTHON_TOOL_FORMAT_GUIDANCE in anth_high.adapt_system_prompt("Base rules.")
+    anth_high = PydanticAIBackend(model=anth_model, reasoning_effort="high")
+    assert anth_high.requires_auto_tool_choice is True
 
-    anth_none = ApiBackend(model=anth_model, reasoning_effort="none")
-    assert anth_none._tool_choice == "python"
-    assert PYTHON_TOOL_FORMAT_GUIDANCE not in anth_none.adapt_system_prompt(
-        "Base rules."
-    )
+    anth_none = PydanticAIBackend(model=anth_model, reasoning_effort="none")
+    assert anth_none.requires_auto_tool_choice is False
 
 
-def test_api_backend_validation_capture_and_finish_reason_errors(
+def test_pydantic_ai_backend_validation_capture_hook_and_finish_reason_errors(
     unsandboxed_worker: Path,
 ) -> None:
     from rpent.session import EnvState
@@ -213,19 +217,19 @@ def test_api_backend_validation_capture_and_finish_reason_errors(
         lambda m, i: ModelResponse(parts=[TextPart(content="ok")])
     )
     with pytest.raises(ValueError, match="unsupported reasoning effort"):
-        ApiBackend(model=dummy_model, reasoning_effort="invalid")
+        PydanticAIBackend(model=dummy_model, reasoning_effort="invalid")
     with pytest.raises(ValueError, match="max_tokens must be positive"):
-        ApiBackend(model=dummy_model, max_tokens=0)
+        PydanticAIBackend(model=dummy_model, max_tokens=0)
     with pytest.raises(ValueError, match="timeout_s must be finite and positive"):
-        ApiBackend(model=dummy_model, timeout_s=0.0)
+        PydanticAIBackend(model=dummy_model, timeout_s=0.0)
 
-    # finish_reason="error" -> retryable error; "content_filter" -> non-retryable error.
+    # finish_reason="error" -> transient error; "content_filter" -> non-transient error.
     tools = make_policy_tools(unsandboxed_worker / "api_err_reasons")
     try:
-        for reason, expected_retryable in (("error", True), ("content_filter", False)):
+        for reason, expected_transient in (("error", True), ("content_filter", False)):
             gate = _ToolGate(tools)
             gate.begin_turn(turn=1, next_cell_index=1)
-            backend = ApiBackend(
+            backend = PydanticAIBackend(
                 model=FunctionModel(
                     lambda m, i, r=reason: ModelResponse(
                         parts=[TextPart(content="blocked")], finish_reason=r
@@ -233,12 +237,14 @@ def test_api_backend_validation_capture_and_finish_reason_errors(
                 ),
                 reasoning_effort="none",
             )
-            res = asyncio.run(
-                backend.submit_turn(request=_simple_request(), tools=gate)
+            res = asyncio.run(backend.submit(_simple_request(), tool_gate=gate))
+            assert (
+                res.extra_metadata["status"] == "error"
+                and res.is_transient is expected_transient
             )
-            assert res.status == "error" and res.retryable is expected_retryable
 
-        # attach_capture records planner + deferred tool capture via AbstractCapability.
+        # PydanticAICaptureHook wraps model with CapturingModel and records full
+        # pydantic_ai.model_request / model_response payloads compatible with vlm_api.py.
         env_state = EnvState(unsandboxed_worker / "capture_env")
         start_planner_task(
             env_state,
@@ -247,7 +253,8 @@ def test_api_backend_validation_capture_and_finish_reason_errors(
             config={},
             tools=(),
         )
-        cap_backend = ApiBackend(
+        cap_hook = PydanticAICaptureHook(env_state, "conv-1")
+        cap_backend = PydanticAIBackend(
             model=FunctionModel(
                 lambda m, i: ModelResponse(
                     parts=[
@@ -261,35 +268,38 @@ def test_api_backend_validation_capture_and_finish_reason_errors(
             ),
             reasoning_effort="none",
         )
-        cap_backend.attach_capture(env_state, "conv-1")
         cap_gate = _ToolGate(tools)
         cap_gate.begin_turn(turn=1, next_cell_index=1)
         cap_res = asyncio.run(
-            cap_backend.submit_turn(request=_simple_request(), tools=cap_gate)
+            cap_backend.submit(_simple_request(), tool_gate=cap_gate, capture=cap_hook)
         )
         assert (
-            cap_res.status == "completed" and cap_gate.accepted_tool_capture is not None
+            cap_res.extra_metadata["status"] == "completed"
+            and cap_gate.accepted_tool_capture is not None
         )
         with cap_gate.accepted_tool_capture.bind():
             tools.execute_tool("python", {"code": "x = 1"})
             if not cap_gate.accepted_tool_capture.finished:
                 cap_gate.accepted_tool_capture.finish("completed")
         records = env_state.planner_records()
-        assert len(records) == 1 and len(records[0].tool_calls) == 1
-        assert records[0].tool_calls[0].status == "completed"
+        assert len(records) == 1
+        rec = records[0]
+        assert rec.request.format == "pydantic_ai.model_request"
+        assert rec.request.data is not None
+        assert rec.request.completeness == "complete"
+        assert rec.response is not None
+        assert rec.response.format == "pydantic_ai.model_response"
+        assert rec.response.data is not None
+        assert rec.response.completeness == "complete"
+        assert len(rec.tool_calls) == 1
+        assert rec.tool_calls[0].status == "completed"
     finally:
         tools.close()
 
 
-def test_external_cancel_propagates_on_python_310(
-    unsandboxed_worker: Path, monkeypatch: pytest.MonkeyPatch
+def test_pydantic_ai_backend_cancel_propagation_and_repair_exhaustion(
+    unsandboxed_worker: Path,
 ) -> None:
-    from rpent.planner.stateless._types import external_cancel_requested
-
-    monkeypatch.setattr("rpent.planner.stateless._types.sys.version_info", (3, 10, 12))
-    assert external_cancel_requested(cancel_requested=False) is True
-    assert external_cancel_requested(cancel_requested=True) is False
-
     entered = asyncio.Event()
 
     async def _slow_model(messages: Any, info: Any) -> ModelResponse:
@@ -297,15 +307,17 @@ def test_external_cancel_propagates_on_python_310(
         await asyncio.sleep(10.0)
         return ModelResponse(parts=[TextPart(content="late")])
 
-    tools = make_policy_tools(unsandboxed_worker / "api_cancel_310")
+    tools = make_policy_tools(unsandboxed_worker / "api_cancel")
     try:
-        backend = ApiBackend(model=FunctionModel(_slow_model), reasoning_effort="none")
+        backend = PydanticAIBackend(
+            model=FunctionModel(_slow_model), reasoning_effort="none"
+        )
         gate = _ToolGate(tools)
         gate.begin_turn(turn=1, next_cell_index=1)
 
         async def _run() -> None:
             task = asyncio.create_task(
-                backend.submit_turn(request=_simple_request(), tools=gate)
+                backend.submit(_simple_request(), tool_gate=gate)
             )
             await entered.wait()
             task.cancel()
@@ -315,7 +327,7 @@ def test_external_cancel_propagates_on_python_310(
         asyncio.run(_run())
 
         # Exhausting _MAX_REPAIR_ATTEMPTS returns status='invalid_submission'.
-        always_bad = ApiBackend(
+        always_bad = PydanticAIBackend(
             model=FunctionModel(
                 lambda m, i: ModelResponse(
                     parts=[
@@ -331,14 +343,12 @@ def test_external_cancel_propagates_on_python_310(
         )
         bad_gate = _ToolGate(tools)
         bad_gate.begin_turn(turn=2, next_cell_index=1)
-        bad_res = asyncio.run(
-            always_bad.submit_turn(request=_simple_request(), tools=bad_gate)
-        )
-        assert bad_res.status == "invalid_submission"
+        bad_res = asyncio.run(always_bad.submit(_simple_request(), tool_gate=bad_gate))
+        assert bad_res.extra_metadata["status"] == "invalid_submission"
 
         # Repeated non-dict tool args failing before call_tool -> invalid_submission;
         # repeated empty responses -> no_code.
-        bad_args_backend = ApiBackend(
+        bad_args_backend = PydanticAIBackend(
             model=FunctionModel(
                 lambda m, i: ModelResponse(
                     parts=[
@@ -355,26 +365,25 @@ def test_external_cancel_propagates_on_python_310(
         bad_args_gate = _ToolGate(tools)
         bad_args_gate.begin_turn(turn=3, next_cell_index=1)
         bad_args_res = asyncio.run(
-            bad_args_backend.submit_turn(request=_simple_request(), tools=bad_args_gate)
+            bad_args_backend.submit(_simple_request(), tool_gate=bad_args_gate)
         )
-        assert bad_args_res.status == "invalid_submission"
+        assert bad_args_res.extra_metadata["status"] == "invalid_submission"
 
-        empty_backend = ApiBackend(
+        empty_backend = PydanticAIBackend(
             model=FunctionModel(lambda m, i: ModelResponse(parts=[])),
             reasoning_effort="none",
         )
         empty_gate = _ToolGate(tools)
         empty_gate.begin_turn(turn=4, next_cell_index=1)
         empty_res = asyncio.run(
-            empty_backend.submit_turn(request=_simple_request(), tools=empty_gate)
+            empty_backend.submit(_simple_request(), tool_gate=empty_gate)
         )
-        assert empty_res.status == "no_code"
+        assert empty_res.extra_metadata["status"] == "no_code"
 
         # Extended thinking lifts max_tokens above Anthropic's thinking budget.
-        from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
-        anthropic_backend = ApiBackend(
+        anthropic_backend = PydanticAIBackend(
             model=AnthropicModel(
                 "claude-sonnet-4-5",
                 provider=AnthropicProvider(api_key="test-key"),

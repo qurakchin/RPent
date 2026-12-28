@@ -131,7 +131,7 @@ ACP CLI 适配器
 Rollout 规划器
 --------------
 
-``RolloutPlanner``\ （``rpent/planner/rollout/``）直接基于任意兼容 OpenAI 接口的 ``AsyncOpenAI`` 客户端（如 vLLM、SGLang、OpenAI 或 RL 训练框架的 ``SessionServer``）运行多轮流式 rollout 循环，无需依赖 ``pydantic-ai``。它面向程序化 rollout 与在线 RL 评测，用来保持上下文前缀对 KV-cache 友好、在改动仿真状态前整批预检工具调用，并将破坏仿真场景的基础设施错误与可恢复的外部服务异常分开处理。
+``RolloutPlanner``\ （``rpent/planner/rollout/``）直接基于任意兼容 OpenAI 接口的 ``AsyncOpenAI`` 客户端（如 vLLM、SGLang、OpenAI 或 RL 训练框架的 ``SessionServer``）运行多轮流式 rollout 循环，无需依赖 ``pydantic-ai``。其内部通过 ``ContextPlanner``\ （``rpent/planner/context_planner.py``）组合 ``_RolloutDriver``\ （``rpent/planner/rollout/driver.py``）与 ``OpenAIBackend``\ （``rpent/planner/backends/openai.py``）执行。它面向程序化 rollout 与在线 RL 评测，用来保持上下文前缀对 KV-cache 友好、在改动仿真状态前整批预检工具调用，并将破坏仿真场景的基础设施错误与可恢复的外部服务异常分开处理。
 
 以下示意代码将 ``asolve`` 封装在协程中（同步调用请使用 ``solve``）；外层框架负责打开每回合的 :class:`~rpent.tools.toolkit.Toolkit`，并在多回合结束时关闭共享的 ``SceneCache``\ （例如通过 ``try/finally: cache.close()``）：
 

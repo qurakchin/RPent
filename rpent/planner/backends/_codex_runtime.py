@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Codex stateless config isolation, MCP bridge, and stream event runtime."""
+"""Codex config isolation, MCP bridge, and stream event runtime."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import json
 import os
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,17 +31,16 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]
 
-from rpent.dashboard.events import NullDashboardEventSink
 from rpent.planner._codex_shared import (
     PROVIDER_ID,
     _extract_usage_tuple,
     build_codex_config,
 )
+from rpent.planner.backends.base import BackendResult
 from rpent.planner.base import strip_mcp_prefix
 from rpent.planner.context.types import PYTHON_TOOL_NAME, ToolCallPart
-from rpent.planner.stateless._types import BackendTurnResult
-from rpent.planner.stateless.gate import PYTHON_TOOL_DESCRIPTION, PYTHON_TOOL_SCHEMA
-from rpent.planner.stateless.retry import (
+from rpent.planner.gate import PYTHON_TOOL_DESCRIPTION, PYTHON_TOOL_SCHEMA
+from rpent.planner.retry import (
     classify_error,
     is_context_window_error,
     is_non_retryable_error,
@@ -52,17 +52,26 @@ from rpent.planner.utils.sdk import (
     status_field,
     unwrap,
 )
-from rpent.session.env_capture import current_tool_call
 from rpent.tools.base import ToolResult, tool
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from rpent.planner.stateless.gate import _ToolGate
+    from rpent.planner.gate import _ToolGate
 
-logger = get_logger("stateless.codex_runtime")
+logger = get_logger("planner.backends.codex_runtime")
 
 _MAX_CODEX_SUBMISSION_RETRIES = 3
+
+
+class _NullEventSink:
+    """Minimal no-op event sink avoiding any ``rpent.dashboard`` dependency."""
+
+    enabled: bool = False
+
+    def emit(self, event: Any) -> None:
+        del event
+
 
 # Client-side Codex capabilities disabled in stateless mode so only the
 # single-cell MCP submission tool is available to the model.
@@ -220,8 +229,9 @@ class _BridgeToolkit(Toolkit):
     def __init__(self) -> None:
         self._gate_lock = threading.Lock()
         self._gate: _ToolGate | None = None
+        self._get_current_tool_call: Callable[[], Any] | None = None
         super().__init__(
-            dashboard_events=NullDashboardEventSink(),
+            dashboard_events=_NullEventSink(),  # type: ignore[arg-type]
             state=None,
             memory=None,
             include_common_tools=False,
@@ -240,6 +250,10 @@ class _BridgeToolkit(Toolkit):
         with self._gate_lock:
             self._state = state
 
+    def bind_tool_call_getter(self, getter: Callable[[], Any] | None) -> None:
+        with self._gate_lock:
+            self._get_current_tool_call = getter
+
     def list_tools(self) -> tuple[Any, ...]:
         return (self._tools[PYTHON_TOOL_NAME],)
 
@@ -251,6 +265,7 @@ class _BridgeToolkit(Toolkit):
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
         with self._gate_lock:
             gate = self._gate
+            getter = self._get_current_tool_call
         if gate is None:
             return ToolResult(
                 data={
@@ -264,7 +279,7 @@ class _BridgeToolkit(Toolkit):
             name=name,
             arguments=dict(input_dict or {}),
         )
-        cap_handle = current_tool_call.get()
+        cap_handle = getter() if getter is not None else None
         result_part, _ = gate.handle(call)
         content = result_part.content
         accepted = (
@@ -320,6 +335,9 @@ class _McpBridge:
 
     def bind_state(self, state: Any | None) -> None:
         self._toolkit.bind_state(state)
+
+    def bind_tool_call_getter(self, getter: Callable[[], Any] | None) -> None:
+        self._toolkit.bind_tool_call_getter(getter)
 
     def start(self) -> None:
         from rpent.planner.utils.http_mcp_server import HttpMcpServer
@@ -416,11 +434,18 @@ class _CodexTurnState:
         self,
         elapsed_s: float,
         *,
-        code: str | None = None,
+        status: str,
+        accepted_code: str | None = None,
         include_assistant_text: bool = False,
-        **kwargs: Any,
-    ) -> BackendTurnResult:
+        error: str | None = None,
+        is_timeout: bool = False,
+        is_cancelled: bool = False,
+        is_transient: bool = False,
+        is_context_overflow: bool = False,
+    ) -> BackendResult:
         metadata: dict[str, Any] = {
+            "status": status,
+            "elapsed_s": elapsed_s,
             "thread_id": self.thread_id,
             "terminal_status": self.terminal_status,
             "retries": self.retry_count,
@@ -431,24 +456,30 @@ class _CodexTurnState:
         text = (
             "\n".join(self.agent_texts)
             if include_assistant_text and self.agent_texts
-            else None
+            else ""
         )
-        return BackendTurnResult(
-            code=code,
-            input_tokens=inp,
-            cached_input_tokens=cached,
-            output_tokens=out,
-            reasoning_output_tokens=reasoning,
-            requests=len(self.seen_usage),
-            assistant_text=text,
-            elapsed_s=elapsed_s,
-            metadata=metadata,
-            **kwargs,
+        return BackendResult(
+            text=text,
+            finish_reason=self.terminal_status,
+            usage={
+                "input_tokens": inp,
+                "cached_input_tokens": cached,
+                "output_tokens": out,
+                "reasoning_output_tokens": reasoning,
+                "requests": len(self.seen_usage),
+            },
+            accepted_code=accepted_code,
+            error=error,
+            is_timeout=is_timeout,
+            is_cancelled=is_cancelled,
+            is_transient=is_transient,
+            is_context_overflow=is_context_overflow,
+            extra_metadata=metadata,
         )
 
 
 def dispatch_stream_event(
-    event: Any, state: _CodexTurnState, tools: _ToolGate
+    event: Any, state: _CodexTurnState, tools: _ToolGate | None
 ) -> str | None:
     """Process one Codex stream event; return ``'break'`` or ``'interrupt'``."""
     method = str(get_field(event, "method", ""))
@@ -464,7 +495,8 @@ def dispatch_stream_event(
             if text := str(get_field(item, "text", "")).strip():
                 state.agent_texts.append(text)
         elif (
-            item_type == "mcpToolCall"
+            tools is not None
+            and item_type == "mcpToolCall"
             and not state.accepted_confirmed
             and str(get_field(item, "server", "")) == "rpent"
             and strip_mcp_prefix(str(get_field(item, "tool", ""))) == PYTHON_TOOL_NAME
@@ -505,11 +537,13 @@ def build_exception_result(
     elapsed_s: float,
     timeout_s: float,
     is_turn_timeout: bool = False,
-) -> tuple[BackendTurnResult, bool]:
-    """Build a classified error/cancelled ``BackendTurnResult`` and ``needs_reset``."""
+) -> tuple[BackendResult, bool]:
+    """Build a classified error/cancelled ``BackendResult`` and ``needs_reset``."""
     if isinstance(exc, asyncio.CancelledError):
         return (
-            state.build_result(elapsed_s, status="cancelled", error="cancelled"),
+            state.build_result(
+                elapsed_s, status="cancelled", error="cancelled", is_cancelled=True
+            ),
             True,
         )
     if is_turn_timeout and isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
@@ -518,7 +552,8 @@ def build_exception_result(
                 elapsed_s,
                 status="error",
                 error=f"TimeoutError: Codex turn timed out after {timeout_s:g}s",
-                retryable=True,
+                is_timeout=True,
+                is_transient=True,
             ),
             True,
         )
@@ -528,6 +563,7 @@ def build_exception_result(
                 elapsed_s,
                 status="token_window_exceeded",
                 error=f"{type(exc).__name__}: {exc}",
+                is_context_overflow=True,
             ),
             True,
         )
@@ -537,7 +573,7 @@ def build_exception_result(
             elapsed_s,
             status="error",
             error=f"{type(exc).__name__}: {exc}",
-            retryable=retryable,
+            is_transient=retryable,
         ),
         True,
     )
@@ -545,48 +581,52 @@ def build_exception_result(
 
 def resolve_turn_result(
     state: _CodexTurnState,
-    tools: _ToolGate,
+    tools: _ToolGate | None,
     *,
     elapsed_s: float,
     timeout_s: float,
     cancelled: bool,
-) -> tuple[BackendTurnResult, bool]:
-    """Resolve the terminal ``BackendTurnResult`` and ``needs_reset`` flag."""
+) -> tuple[BackendResult, bool]:
+    """Resolve the terminal ``BackendResult`` and ``needs_reset`` flag."""
+    del timeout_s
     if cancelled:
         return (
-            state.build_result(elapsed_s, status="cancelled", error="cancelled"),
+            state.build_result(
+                elapsed_s, status="cancelled", error="cancelled", is_cancelled=True
+            ),
             False,
         )
-    if tools.accepted_cell is not None and tools.accepted_code is not None:
-        return (
-            state.build_result(
-                elapsed_s,
-                code=tools.accepted_code,
-                status="completed",
-                include_assistant_text=True,
-            ),
-            not state.turn_finished or state.cleanup_incomplete,
-        )
-    if tools.finish_result is not None:
-        return (
-            state.build_result(
-                elapsed_s, status="completed", include_assistant_text=True
-            ),
-            not state.turn_finished or state.cleanup_incomplete,
-        )
-    if tools.rejected_submissions >= _MAX_CODEX_SUBMISSION_RETRIES:
-        return (
-            state.build_result(
-                elapsed_s,
-                status="invalid_submission",
-                error=(
-                    f"python submission failed validation after "
-                    f"{tools.rejected_submissions} attempts"
+    if tools is not None:
+        if tools.accepted_cell is not None and tools.accepted_code is not None:
+            return (
+                state.build_result(
+                    elapsed_s,
+                    accepted_code=tools.accepted_code,
+                    status="completed",
+                    include_assistant_text=True,
                 ),
-                include_assistant_text=True,
-            ),
-            not state.turn_finished or state.cleanup_incomplete,
-        )
+                not state.turn_finished or state.cleanup_incomplete,
+            )
+        if tools.finish_result is not None:
+            return (
+                state.build_result(
+                    elapsed_s, status="completed", include_assistant_text=True
+                ),
+                not state.turn_finished or state.cleanup_incomplete,
+            )
+        if tools.rejected_submissions >= _MAX_CODEX_SUBMISSION_RETRIES:
+            return (
+                state.build_result(
+                    elapsed_s,
+                    status="invalid_submission",
+                    error=(
+                        f"python submission failed validation after "
+                        f"{tools.rejected_submissions} attempts"
+                    ),
+                    include_assistant_text=True,
+                ),
+                not state.turn_finished or state.cleanup_incomplete,
+            )
 
     turn_error = state.turn_failed_msg or state.stream_error
     if turn_error is None and state.terminal_status == "failed":
@@ -601,7 +641,10 @@ def resolve_turn_result(
         if is_context_window_error(err_source):
             return (
                 state.build_result(
-                    elapsed_s, status="token_window_exceeded", error=turn_error
+                    elapsed_s,
+                    status="token_window_exceeded",
+                    error=turn_error,
+                    is_context_overflow=True,
                 ),
                 not state.turn_finished,
             )
@@ -610,7 +653,7 @@ def resolve_turn_result(
         )
         return (
             state.build_result(
-                elapsed_s, status="error", error=turn_error, retryable=retryable
+                elapsed_s, status="error", error=turn_error, is_transient=retryable
             ),
             not state.turn_finished,
         )
@@ -621,7 +664,7 @@ def resolve_turn_result(
                 elapsed_s,
                 status="error",
                 error="Codex turn stream ended before turn/completed",
-                retryable=True,
+                is_transient=True,
             ),
             True,
         )
@@ -631,11 +674,15 @@ def resolve_turn_result(
                 elapsed_s,
                 status="error",
                 error=f"Codex turn ended with unexpected status: {state.terminal_status}",
-                retryable=False,
+                is_transient=False,
             ),
             False,
         )
     return (
-        state.build_result(elapsed_s, status="no_code", include_assistant_text=True),
+        state.build_result(
+            elapsed_s,
+            status="completed" if tools is None else "no_code",
+            include_assistant_text=True,
+        ),
         False,
     )

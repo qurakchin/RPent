@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared fixtures and fakes for stateless planner driver unit tests."""
+"""Shared fixtures and fakes for ``ContextPlanner`` / ``_CodeCellDriver`` unit tests."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import asyncio
 import json
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,10 +28,10 @@ from typing import Any
 import pytest
 
 from rpent.dashboard.events import NullDashboardEventSink
+from rpent.planner.backends.base import BackendResult, CaptureHook
 from rpent.planner.context.strategy import Request
-from rpent.planner.stateless._types import BackendTurnResult
-from rpent.planner.stateless.gate import _ToolGate
-from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.gate import _ToolGate
+from rpent.planner.policy_tools import StatelessCodePolicyTools
 from rpent.tools.base import ToolResult, tool
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import init_output_dir
@@ -47,7 +47,7 @@ TINY_PNG = (
 def _isolate_system_codex_configs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ignore host ``/etc/codex/*.toml`` files during offline unit tests."""
     monkeypatch.setattr(
-        "rpent.planner.stateless.model_backends._codex_runtime._SYSTEM_CODEX_CONFIG_PATHS",
+        "rpent.planner.backends._codex_runtime._SYSTEM_CODEX_CONFIG_PATHS",
         (),
     )
 
@@ -63,7 +63,7 @@ def unsandboxed_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 
 class DummyRobotToolkit(Toolkit):
-    """Minimal deterministic robot toolkit for stateless driver tests."""
+    """Minimal deterministic robot toolkit for context-planner driver tests."""
 
     _capture_observations = False
 
@@ -146,15 +146,15 @@ def make_policy_tools(
 
 
 class ScriptedBackend:
-    """Configurable async ``Backend`` stub for ``StatelessPlanner`` unit tests."""
+    """Configurable async ``PlannerBackend`` stub for ``ContextPlanner`` tests."""
 
     transport_name = "api"
-    submission_tool_name = "python"
+    requires_auto_tool_choice = False
     model_name = "scripted-model"
 
     def __init__(
         self,
-        turns: list[BackendTurnResult | Callable[..., Any]],
+        turns: list[BackendResult | Callable[..., Any]],
         *,
         aclose_error: Exception | None = None,
     ) -> None:
@@ -164,36 +164,35 @@ class ScriptedBackend:
         self.timeouts_seen: list[float | None] = []
         self.cancelled = False
         self.closed = False
-        self.trace_stats: dict[str, Any] | None = None
 
-    def extra_stats(self) -> dict[str, Any]:
-        return {"codex_trace": self.trace_stats} if self.trace_stats is not None else {}
-
-    def adapt_system_prompt(self, system_prompt: str) -> str:
-        return system_prompt
-
-    def attach_capture(self, env_state: Any, conversation_id: str) -> None:
-        return None
-
-    async def submit_turn(
+    async def submit(
         self,
-        *,
         request: Request,
-        tools: _ToolGate,
-        timeout_s: float | None = None,
-    ) -> BackendTurnResult:
+        *,
+        tools: Sequence[Any] = (),
+        tool_choice: str | None = None,
+        tool_gate: _ToolGate | None = None,
+        capture: CaptureHook | None = None,
+        **kwargs: Any,
+    ) -> BackendResult:
+        del tools, tool_choice, capture
+        timeout_s: float | None = kwargs.get("timeout_s")
         self.requests_seen.append(request)
         self.timeouts_seen.append(timeout_s)
         if not self._turns:
-            return BackendTurnResult(status="no_code")
+            return BackendResult(extra_metadata={"status": "no_code"})
         item = self._turns.pop(0)
         if callable(item):
-            res = item(request=request, tools=tools, timeout_s=timeout_s)
+            res = item(request=request, tool_gate=tool_gate, timeout_s=timeout_s)
             if asyncio.iscoroutine(res):
                 res = await res
             return res
-        if item.code is not None and item.status == "completed":
-            tools._submit_python({"code": item.code})
+        if (
+            item.accepted_code is not None
+            and item.error is None
+            and tool_gate is not None
+        ):
+            tool_gate._submit_python({"code": item.accepted_code})
         return item
 
     def cancel(self) -> None:

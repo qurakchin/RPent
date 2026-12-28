@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Transient-error classification and bounded turn retries for stateless planners."""
+"""Transient-error classification and bounded turn retries for planners."""
 
 from __future__ import annotations
 
@@ -25,10 +25,10 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from rpent.planner.stateless._types import BackendTurnResult
+from rpent.planner.backends.base import BackendResult
 from rpent.utils.logging import get_logger
 
-logger = get_logger("stateless.retry")
+logger = get_logger("planner.retry")
 
 DEFAULT_TURN_RETRIES = 3
 DEFAULT_RETRY_BACKOFFS_S: tuple[float, ...] = (2.0, 5.0, 10.0)
@@ -330,12 +330,12 @@ async def wait_with_stop(
 
 
 async def run_turn_with_retries(
-    submit_attempt: Callable[[float | None], Awaitable[BackendTurnResult]],
+    submit_attempt: Callable[[float | None], Awaitable[BackendResult]],
     *,
     budget: _RetryBudget,
     turn: int,
     has_executed_cells: bool = False,
-) -> tuple[BackendTurnResult | None, str | None, str | None, int]:
+) -> tuple[BackendResult | None, str | None, str | None, int]:
     """Run ``submit_attempt(attempt_timeout_s)`` with bounded transient-error retries."""
     retries_used = 0
     attempt = 0
@@ -347,7 +347,7 @@ async def run_turn_with_retries(
             turn=turn, attempt_index=attempt
         )
         if wall_detail is not None:
-            logger.warning("Stateless turn stopping cleanly: %s", wall_detail)
+            logger.warning("Planner turn stopping cleanly: %s", wall_detail)
             reason = (
                 "retry_wall_budget_exhausted"
                 if attempt > 1
@@ -356,12 +356,20 @@ async def run_turn_with_retries(
             return None, reason, wall_detail, retries_used
 
         res = await submit_attempt(attempt_timeout_s)
-        if res.status != "error" or not res.retryable:
+        is_retryable_error = (
+            res.error is not None
+            and res.is_transient
+            and not res.is_cancelled
+            and not res.is_context_overflow
+        )
+        if not is_retryable_error:
             return res, None, None, retries_used
         if budget.is_stopped():
             return None, "cancelled", "cancelled", retries_used
 
-        is_timeout = _is_timeout_error(res.error, str(res.error or "").lower())
+        is_timeout = res.is_timeout or _is_timeout_error(
+            res.error, str(res.error or "").lower()
+        )
         if (
             clamped_wall
             and is_timeout
@@ -373,7 +381,7 @@ async def run_turn_with_retries(
                 f"episode wall budget {budget.wall_timeout_s:g}s exhausted during "
                 f"turn {turn} attempt {attempt} (remaining={max(0.0, rem_after):.1f}s)"
             )
-            logger.warning("Stateless turn stopping cleanly: %s", detail)
+            logger.warning("Planner turn stopping cleanly: %s", detail)
             reason = (
                 "retry_wall_budget_exhausted"
                 if (attempt > 1 or not has_executed_cells)
@@ -388,12 +396,12 @@ async def run_turn_with_retries(
         if (
             wall_retry_detail := budget.check_retry_wall_budget(backoff_s, turn=turn)
         ) is not None:
-            logger.warning("Stateless turn stopping cleanly: %s", wall_retry_detail)
+            logger.warning("Planner turn stopping cleanly: %s", wall_retry_detail)
             return None, "retry_wall_budget_exhausted", wall_retry_detail, retries_used
 
         retries_used += 1
         logger.warning(
-            "Stateless turn %d transient failure on attempt %d (%s); retrying in %.2fs",
+            "Planner turn %d transient failure on attempt %d (%s); retrying in %.2fs",
             turn,
             attempt,
             res.error or "error",

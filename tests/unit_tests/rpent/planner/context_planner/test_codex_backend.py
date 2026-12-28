@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for ``CodexTextBackend`` and stateless Codex config isolation."""
+"""Unit tests for ``CodexBackend`` and stateless Codex config isolation."""
 
 from __future__ import annotations
 
@@ -23,17 +23,22 @@ from typing import Any
 
 import pytest
 
-from rpent.planner.context.strategy import Request
-from rpent.planner.context.types import ImagePart, Item, TextPart
-from rpent.planner.stateless.gate import _ToolGate
-from rpent.planner.stateless.model_backends._codex_runtime import (
+from rpent.planner.backends._codex_runtime import (
+    _CodexTurnState,
+    _McpBridge,
     _reject_host_mcp_servers,
     build_stateless_codex_config,
+    dispatch_stream_event,
+    resolve_turn_result,
 )
-from rpent.planner.stateless.model_backends.codex import (
-    CodexTextBackend,
+from rpent.planner.backends.codex import (
+    CodexBackend,
     _flatten_request_to_turn_input,
 )
+from rpent.planner.context.strategy import Request
+from rpent.planner.context.types import ImagePart, Item, TextPart
+from rpent.planner.gate import _ToolGate
+from rpent.session.capture_hooks import CodexCaptureHook
 
 from .conftest import (
     TINY_PNG,
@@ -121,12 +126,12 @@ def test_codex_config_isolation_rejects_host_mcp_servers(
         _reject_host_mcp_servers(str(cwd))
 
 
-def test_codex_text_backend_happy_path_interrupts_after_accept(
+def test_codex_backend_happy_path_interrupts_after_accept(
     unsandboxed_worker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CODEX_HOME", str(unsandboxed_worker / "clean_codex_home"))
     tools = make_policy_tools(unsandboxed_worker / "codex_ok")
-    backend = CodexTextBackend(cwd=unsandboxed_worker / "cwd")
+    backend = CodexBackend(cwd=unsandboxed_worker / "cwd")
     interrupted = False
 
     class _Turn:
@@ -151,27 +156,25 @@ def test_codex_text_backend_happy_path_interrupts_after_accept(
         try:
             gate = _ToolGate(tools)
             gate.begin_turn(turn=1, next_cell_index=1)
-            res = asyncio.run(
-                backend.submit_turn(request=_sample_request(), tools=gate)
-            )
+            res = asyncio.run(backend.submit(_sample_request(), tool_gate=gate))
         finally:
             asyncio.run(backend.aclose())
     finally:
         tools.close()
 
-    assert res.status == "completed" and res.code == "x = 42"
-    assert res.input_tokens == 120 and res.output_tokens == 25
+    assert res.extra_metadata["status"] == "completed" and res.accepted_code == "x = 42"
+    assert res.usage["input_tokens"] == 120 and res.usage["output_tokens"] == 25
     assert interrupted is True
     assert len(recorded["closes"]) == 1
 
 
-def test_codex_text_backend_errors_overflow_timeout_and_cancel(
+def test_codex_backend_errors_overflow_timeout_and_cancel(
     unsandboxed_worker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CODEX_HOME", str(unsandboxed_worker / "clean_codex_home"))
     tools = make_policy_tools(unsandboxed_worker / "codex_err")
     try:
-        # 1. Context-window failure from turn/completed -> token_window_exceeded.
+        # 1. Context-window failure from turn/completed -> is_context_overflow=True.
         class _OverflowTurn:
             async def interrupt(self) -> None:
                 return None
@@ -188,16 +191,17 @@ def test_codex_text_backend_errors_overflow_timeout_and_cancel(
                 )
 
         install_fake_codex(monkeypatch, lambda *a: _OverflowTurn())
-        b1 = CodexTextBackend(cwd=unsandboxed_worker / "cwd1")
+        b1 = CodexBackend(cwd=unsandboxed_worker / "cwd1")
         try:
             g1 = _ToolGate(tools)
             g1.begin_turn(turn=1, next_cell_index=1)
-            r1 = asyncio.run(b1.submit_turn(request=_sample_request(), tools=g1))
+            r1 = asyncio.run(b1.submit(_sample_request(), tool_gate=g1))
         finally:
             asyncio.run(b1.aclose())
-        assert r1.status == "token_window_exceeded"
+        assert r1.is_context_overflow is True
+        assert r1.extra_metadata["status"] == "token_window_exceeded"
 
-        # 2. Stream ends without turn/completed -> retryable error.
+        # 2. Stream ends without turn/completed -> transient error.
         class _EofTurn:
             async def interrupt(self) -> None:
                 return None
@@ -207,16 +211,16 @@ def test_codex_text_backend_errors_overflow_timeout_and_cancel(
                     yield None
 
         install_fake_codex(monkeypatch, lambda *a: _EofTurn())
-        b2 = CodexTextBackend(cwd=unsandboxed_worker / "cwd2")
+        b2 = CodexBackend(cwd=unsandboxed_worker / "cwd2")
         try:
             g2 = _ToolGate(tools)
             g2.begin_turn(turn=1, next_cell_index=1)
-            r2 = asyncio.run(b2.submit_turn(request=_sample_request(), tools=g2))
+            r2 = asyncio.run(b2.submit(_sample_request(), tool_gate=g2))
         finally:
             asyncio.run(b2.aclose())
-        assert r2.status == "error" and r2.retryable is True
+        assert r2.extra_metadata["status"] == "error" and r2.is_transient is True
 
-        # 3. Timeout triggers retryable timeout error; pre-cancelled returns cancelled.
+        # 3. Timeout triggers transient timeout error; pre-cancelled returns cancelled.
         class _HangTurn:
             async def interrupt(self) -> None:
                 return None
@@ -226,17 +230,15 @@ def test_codex_text_backend_errors_overflow_timeout_and_cancel(
                 yield None
 
         install_fake_codex(monkeypatch, lambda *a: _HangTurn())
-        b3 = CodexTextBackend(cwd=unsandboxed_worker / "cwd3")
+        b3 = CodexBackend(cwd=unsandboxed_worker / "cwd3")
         try:
             g3 = _ToolGate(tools)
             g3.begin_turn(turn=1, next_cell_index=1)
-            r3 = asyncio.run(
-                b3.submit_turn(request=_sample_request(), tools=g3, timeout_s=0.05)
-            )
-            assert r3.status == "error" and r3.retryable is True
+            r3 = asyncio.run(b3.submit(_sample_request(), tool_gate=g3, timeout_s=0.05))
+            assert r3.is_timeout is True and r3.is_transient is True
             b3.cancel()
-            r3_c = asyncio.run(b3.submit_turn(request=_sample_request(), tools=g3))
-            assert r3_c.status == "cancelled"
+            r3_c = asyncio.run(b3.submit(_sample_request(), tool_gate=g3))
+            assert r3_c.is_cancelled is True
         finally:
             asyncio.run(b3.aclose())
     finally:
@@ -248,14 +250,6 @@ def test_codex_isolation_profiles_non_utf8_prefix_eof_and_real_mcp_loopback(
 ) -> None:
     import json
     import urllib.request
-
-    from rpent.planner.stateless.model_backends._codex_runtime import (
-        _CodexTurnState,
-        _McpBridge,
-        _reject_host_mcp_servers,
-        dispatch_stream_event,
-        resolve_turn_result,
-    )
 
     # 1. [profiles.<name>.mcp_servers] and non-UTF-8 config files are rejected.
     codex_home = unsandboxed_worker / "prof_codex_home"
@@ -303,7 +297,9 @@ def test_codex_isolation_profiles_non_utf8_prefix_eof_and_real_mcp_loopback(
         res, needs_reset = resolve_turn_result(
             state, gate, elapsed_s=0.1, timeout_s=10.0, cancelled=False
         )
-        assert res.status == "completed" and res.code == "x = 1"
+        assert (
+            res.extra_metadata["status"] == "completed" and res.accepted_code == "x = 1"
+        )
         assert needs_reset is True
 
         # 3. Real loopback HttpMcpServer accepts tools/call over HTTP.
@@ -351,8 +347,6 @@ def test_codex_backend_sdk_input_types_capture_aclose_and_startup_rollback(
     codex_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    # 1. Verified SDK TextInput/ImageInput, capture finalization with sdk_version,
-    #    and skip_reason when close() fails.
     finalize_calls: list[dict[str, Any]] = []
 
     def _fake_finalize(state: Any, trace_root: Path, *, skip_reason: str | None = None):
@@ -386,19 +380,21 @@ def test_codex_backend_sdk_input_types_capture_aclose_and_startup_rollback(
             env_state, instruction="go", system_prompt="sys", config={}, tools=()
         )
         # Never-started backend does not invoke finalize_codex_capture on aclose().
-        unused_backend = CodexTextBackend(cwd=unsandboxed_worker / "unused_cwd")
-        unused_backend.attach_capture(env_state, "c0")
+        unused_backend = CodexBackend(cwd=unsandboxed_worker / "unused_cwd")
+        unused_backend._last_capture = CodexCaptureHook(env_state)
         asyncio.run(unused_backend.aclose())
         assert finalize_calls == []
 
         # Started backend passes TextInput/ImageInput to thread.turn() and forwards
         # skip_reason + sdk_version when close() raises.
-        backend = CodexTextBackend(cwd=unsandboxed_worker / "started_cwd")
-        backend.attach_capture(env_state, "c1")
+        backend = CodexBackend(cwd=unsandboxed_worker / "started_cwd")
+        cap_hook = CodexCaptureHook(env_state)
         try:
             gate = _ToolGate(tools)
             gate.begin_turn(turn=1, next_cell_index=1)
-            asyncio.run(backend.submit_turn(request=_sample_request(), tools=gate))
+            asyncio.run(
+                backend.submit(_sample_request(), tool_gate=gate, capture=cap_hook)
+            )
             turn_input, _ = recorded["turns"][0]
             assert isinstance(turn_input[0], fake_sdk.TextInput)
             assert isinstance(turn_input[1], fake_sdk.ImageInput)
@@ -409,14 +405,14 @@ def test_codex_backend_sdk_input_types_capture_aclose_and_startup_rollback(
         assert "close boom" in (finalize_calls[0]["skip_reason"] or "")
         assert backend.extra_stats()["codex_trace"]["sdk_version"] == "0.0.0-test"
 
-        # 2. If AsyncCodex(cfg) fails during _ensure_runtime, _mcp is rolled back.
+        # If AsyncCodex(cfg) fails during _ensure_runtime, _mcp is rolled back.
         def _boom_codex(cfg: Any) -> Any:
             raise RuntimeError("spawn failed")
 
         monkeypatch.setattr(fake_sdk, "AsyncCodex", _boom_codex)
-        rollback_backend = CodexTextBackend(cwd=unsandboxed_worker / "rollback_cwd")
+        rollback_backend = CodexBackend(cwd=unsandboxed_worker / "rollback_cwd")
         with pytest.raises(RuntimeError, match="spawn failed"):
-            asyncio.run(rollback_backend._ensure_runtime())
+            asyncio.run(rollback_backend._ensure_runtime(None))
         assert rollback_backend._mcp.is_running is False
     finally:
         tools.close()
@@ -425,15 +421,10 @@ def test_codex_backend_sdk_input_types_capture_aclose_and_startup_rollback(
 def test_codex_teardown_timeout_non_retryable_override_and_inflight_cancel(
     unsandboxed_worker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rpent.planner.stateless.model_backends._codex_runtime import (
-        _CodexTurnState,
-        resolve_turn_result,
-    )
-
     monkeypatch.setenv("CODEX_HOME", str(unsandboxed_worker / "clean_codex_home_2"))
     tools = make_policy_tools(unsandboxed_worker / "codex_edge")
     try:
-        # 1. Explicit non-retryable terminal error stays retryable=False even with retry_count > 0.
+        # 1. Explicit non-retryable terminal error stays is_transient=False even with retry_count > 0.
         state = _CodexTurnState(
             retry_count=2,
             turn_finished=True,
@@ -445,14 +436,10 @@ def test_codex_teardown_timeout_non_retryable_override_and_inflight_cancel(
         res0, _ = resolve_turn_result(
             state, gate0, elapsed_s=0.1, timeout_s=10.0, cancelled=False
         )
-        assert res0.status == "error" and res0.retryable is False
+        assert res0.extra_metadata["status"] == "error" and res0.is_transient is False
 
         # Nested SDK error payload preserves retryable HTTP 503 status, and
         # turn/completed with error=None does not mask stream_error.
-        from rpent.planner.stateless.model_backends._codex_runtime import (
-            dispatch_stream_event,
-        )
-
         nested_state = _CodexTurnState(
             stream_error="upstream failed",
             stream_error_payload={
@@ -466,8 +453,8 @@ def test_codex_teardown_timeout_non_retryable_override_and_inflight_cancel(
             nested_state, gate0, elapsed_s=0.1, timeout_s=10.0, cancelled=False
         )
         assert (
-            nested_res.status == "error"
-            and nested_res.retryable is True
+            nested_res.extra_metadata["status"] == "error"
+            and nested_res.is_transient is True
             and nested_res.error == "upstream failed"
         )
 
@@ -497,9 +484,9 @@ def test_codex_teardown_timeout_non_retryable_override_and_inflight_cancel(
         reject_res, _ = resolve_turn_result(
             reject_state, reject_gate, elapsed_s=0.1, timeout_s=10.0, cancelled=False
         )
-        assert reject_res.status == "invalid_submission"
+        assert reject_res.extra_metadata["status"] == "invalid_submission"
 
-        # 2. Teardown TimeoutError during _needs_reset preserves real error and retryable=False.
+        # 2. Teardown TimeoutError during _needs_reset preserves real error and is_transient=False.
         class _OkTurn:
             async def interrupt(self) -> None:
                 return None
@@ -518,18 +505,21 @@ def test_codex_teardown_timeout_non_retryable_override_and_inflight_cancel(
                 raise TimeoutError("codex close hung")
 
         install_fake_codex(monkeypatch, lambda *a: _OkTurn(), close_hook=_timeout_close)
-        b_reset = CodexTextBackend(cwd=unsandboxed_worker / "reset_cwd")
+        b_reset = CodexBackend(cwd=unsandboxed_worker / "reset_cwd")
         try:
             g_reset = _ToolGate(tools)
             g_reset.begin_turn(turn=1, next_cell_index=1)
-            asyncio.run(b_reset.submit_turn(request=_sample_request(), tools=g_reset))
+            asyncio.run(b_reset.submit(_sample_request(), tool_gate=g_reset))
             b_reset._needs_reset = True
             g_reset2 = _ToolGate(tools)
             g_reset2.begin_turn(turn=2, next_cell_index=1)
             r_teardown = asyncio.run(
-                b_reset.submit_turn(request=_sample_request(), tools=g_reset2)
+                b_reset.submit(_sample_request(), tool_gate=g_reset2)
             )
-            assert r_teardown.status == "error" and r_teardown.retryable is False
+            assert (
+                r_teardown.extra_metadata["status"] == "error"
+                and r_teardown.is_transient is False
+            )
             assert "codex close hung" in (r_teardown.error or "")
         finally:
             asyncio.run(b_reset.aclose())
@@ -547,14 +537,14 @@ def test_codex_teardown_timeout_non_retryable_override_and_inflight_cancel(
                 yield None
 
         install_fake_codex(monkeypatch, lambda *a: _WaitTurn())
-        b_cancel = CodexTextBackend(cwd=unsandboxed_worker / "cancel_cwd")
+        b_cancel = CodexBackend(cwd=unsandboxed_worker / "cancel_cwd")
         try:
             g_cancel = _ToolGate(tools)
             g_cancel.begin_turn(turn=1, next_cell_index=1)
 
             async def _run_cancel() -> None:
                 task = asyncio.create_task(
-                    b_cancel.submit_turn(request=_sample_request(), tools=g_cancel)
+                    b_cancel.submit(_sample_request(), tool_gate=g_cancel)
                 )
                 await entered.wait()
                 task.cancel()

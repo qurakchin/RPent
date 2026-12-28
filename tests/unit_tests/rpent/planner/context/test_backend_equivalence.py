@@ -31,11 +31,12 @@ from pydantic_ai.messages import ToolCallPart as PydanticToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from rpent.dashboard.events import NullDashboardEventSink
+from rpent.planner.backends.codex import CodexBackend
+from rpent.planner.backends.pydantic_ai import PydanticAIBackend
+from rpent.planner.code_cell_driver import _CodeCellDriver
 from rpent.planner.context.reconstructed_history import ReconstructedHistoryStrategy
-from rpent.planner.stateless.model_backends.api import ApiBackend
-from rpent.planner.stateless.model_backends.codex import CodexTextBackend
-from rpent.planner.stateless.planner import StatelessPlanner
-from rpent.planner.stateless.policy_tools import StatelessCodePolicyTools
+from rpent.planner.context_planner import ContextPlanner
+from rpent.planner.policy_tools import StatelessCodePolicyTools
 from rpent.tools.base import ToolResult, tool
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import init_output_dir
@@ -124,7 +125,7 @@ def _post_mcp_python(url: str, code: str) -> None:
 def _install_scripted_codex(
     monkeypatch: pytest.MonkeyPatch,
     cells: list[str],
-    backend: CodexTextBackend,
+    backend: CodexBackend,
     seen_prompts: list[tuple[str, str]],
 ) -> None:
     turn_idx = 0
@@ -228,7 +229,7 @@ def test_reconstructed_history_equivalence_across_api_and_codex(
     init_output_dir(tmp_path)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty_codex_home"))
     monkeypatch.setattr(
-        "rpent.planner.stateless.model_backends._codex_runtime._SYSTEM_CODEX_CONFIG_PATHS",
+        "rpent.planner.backends._codex_runtime._SYSTEM_CODEX_CONFIG_PATHS",
         (),
     )
     cells = [
@@ -240,12 +241,12 @@ def test_reconstructed_history_equivalence_across_api_and_codex(
     api_robot = _EquivRobotToolkit()
     api_tools = StatelessCodePolicyTools(api_robot, output_dir=tmp_path / "api")
     try:
-        api_driver = StatelessPlanner(
-            ApiBackend(
+        api_driver = ContextPlanner(
+            PydanticAIBackend(
                 model=_make_scripted_api_model(cells, api_prompts),
                 reasoning_effort="none",
             ),
-            strategy=ReconstructedHistoryStrategy(),
+            _CodeCellDriver(strategy=ReconstructedHistoryStrategy()),
         )
         api_res = api_driver.solve(
             system_prompt="System.",
@@ -259,11 +260,12 @@ def test_reconstructed_history_equivalence_across_api_and_codex(
     codex_prompts: list[tuple[str, str]] = []
     codex_robot = _EquivRobotToolkit()
     codex_tools = StatelessCodePolicyTools(codex_robot, output_dir=tmp_path / "codex")
-    codex_backend = CodexTextBackend(cwd=tmp_path / "codex_cwd")
+    codex_backend = CodexBackend(cwd=tmp_path / "codex_cwd")
     _install_scripted_codex(monkeypatch, cells, codex_backend, codex_prompts)
     try:
-        codex_driver = StatelessPlanner(
-            codex_backend, strategy=ReconstructedHistoryStrategy()
+        codex_driver = ContextPlanner(
+            codex_backend,
+            _CodeCellDriver(strategy=ReconstructedHistoryStrategy()),
         )
         codex_res = codex_driver.solve(
             system_prompt="System.",

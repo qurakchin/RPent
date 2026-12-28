@@ -36,7 +36,7 @@ RPent 将任务规划、工具执行和环境运行分开：规划器选择工�
    * - 组件
      - 职责
    * - Planner
-     - 选择工具、维护模型交互并返回 ``PlannerResult``。``api`` 使用 Pydantic AI 原生循环，并通过 Harness 的分级上下文压缩管理历史；``claude_code`` 和 ``codex`` 使用各自的 SDK，``gemini_cli`` 和 ``opencode`` 复用 ``rpent/planner/utils/acp.py`` 中的 ACP 驱动。LIBERO Flash 执行保存的计划。
+     - 选择工具、维护模型交互并返回 ``PlannerResult``。``ContextPlanner``\ （``rpent/planner/context_planner.py``）在可插拔后端 ``rpent/planner/backends/`` 之上统一承载受控上下文的单循环运行（``_RolloutDriver`` 与 ``_CodeCellDriver``）。交互式与外部循环规划器各自保持独立实现：``api``\ （``api_loop.py``）使用 Pydantic AI 原生循环，并通过 Harness 的分级上下文压缩管理历史；``claude_code`` 和 ``codex`` 使用各自的 SDK；``gemini_cli`` 和 ``opencode`` 复用 ``rpent/planner/utils/acp.py`` 中的 ACP 驱动；LIBERO Flash（``flash.py``）执行保存的计划。
    * - Toolkit
      - 提供无状态 ``ToolSpec`` 契约、校验入参、调度工具调用、采集状态，并向规划器返回 ``ToolResult``。
    * - Environment service
@@ -73,7 +73,7 @@ RPent 将任务规划、工具执行和环境运行分开：规划器选择工�
        models/       # 模型契约、client、facade、后端注册、平台助手
      cli/            # CLI、Dashboard 启动器、记忆与安装命令
      code_policy/    # 面向 code policy 的单次沙箱 Python 执行
-     planner/        # 模型后端与 Planner 基类
+     planner/        # Planner 基类、ContextPlanner、模式驱动与模型后端
      prompt/         # 共享提示词拼装
      session/        # Session 与任务生命周期
      spatial/        # 纯几何、姿态与投影数学（仅标准库与 NumPy）

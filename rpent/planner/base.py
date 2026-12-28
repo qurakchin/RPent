@@ -307,11 +307,19 @@ class PlannerCancellation:
                         del self._callbacks[idx]
                         break
 
-    async def _run(self, solve: Coroutine[Any, Any, PlannerResult]) -> PlannerResult:
+    async def _run(
+        self,
+        solve: Coroutine[Any, Any, PlannerResult],
+        *,
+        cancel_controller: Any | None = None,
+    ) -> PlannerResult:
         loop, task = asyncio.get_running_loop(), asyncio.current_task()
         assert task is not None
 
         def _cancel_task() -> None:
+            if cancel_controller is not None:
+                cancel_controller.cancel_internal("cancelled")
+                return
             if not loop.is_closed():
                 try:
                     loop.call_soon_threadsafe(task.cancel)
@@ -320,7 +328,10 @@ class PlannerCancellation:
 
         with self._lock:
             if self._requested:
-                raise asyncio.CancelledError
+                if cancel_controller is not None:
+                    cancel_controller.cancel_internal("cancelled")
+                else:
+                    raise asyncio.CancelledError
             self._task_cancellers.append(_cancel_task)
         try:
             return await solve
@@ -333,13 +344,18 @@ class PlannerCancellation:
 
 
 def run_planner_loop(
-    solve: Coroutine[Any, Any, PlannerResult], cancellation: PlannerCancellation | None
+    solve: Coroutine[Any, Any, PlannerResult],
+    cancellation: PlannerCancellation | None,
+    *,
+    cancel_controller: Any | None = None,
 ) -> PlannerResult:
     """Run a planner loop with optional cancellation from another thread."""
     if cancellation is None:
         return asyncio.run(solve)
     with closing(solve):
-        return asyncio.run(cancellation._run(solve))
+        return asyncio.run(
+            cancellation._run(solve, cancel_controller=cancel_controller)
+        )
 
 
 class Planner(ABC):
@@ -478,10 +494,10 @@ def _validate_planner_timeout(planner_timeout_s: int | float | None) -> float | 
 
 
 def _resolve_context_turn_timeout(planner_type: str) -> float:
-    from rpent.planner.stateless.model_backends.codex import (
+    from rpent.planner.backends.codex import (
         DEFAULT_CODEX_TURN_TIMEOUT_S,
     )
-    from rpent.planner.stateless.retry import DEFAULT_TURN_TIMEOUT_S
+    from rpent.planner.retry import DEFAULT_TURN_TIMEOUT_S
 
     default = (
         DEFAULT_CODEX_TURN_TIMEOUT_S
@@ -530,10 +546,13 @@ def build_context_planner(
     dashboard_events: DashboardEventSink | None = None,
     no_images: bool = False,
 ) -> Planner:
-    """Assemble ``StatelessPlanner`` from a context strategy and backend."""
+    """Assemble ``ContextPlanner`` with ``_CodeCellDriver`` and backend."""
+    from rpent.planner.code_cell_driver import _CodeCellDriver
     from rpent.planner.context.strategy import load_strategy
     from rpent.planner.context.types import DEFAULT_MAX_INPUT_TOKENS
-    from rpent.planner.stateless.planner import StatelessPlanner
+    from rpent.planner.context_planner import ContextPlanner
+    from rpent.planner.events import DashboardPlannerEventSink
+    from rpent.prompt.stateless_code import PROTECTED_SECTION_RE
 
     validated_timeout_s = _validate_planner_timeout(planner_timeout_s)
     validated_max_tokens = _validate_max_tokens(max_tokens)
@@ -549,6 +568,11 @@ def build_context_planner(
                 "build_context_planner requires a stateless context_strategy "
                 "(not 'default')"
             )
+        if (
+            hasattr(strategy, "_protected_section_re")
+            and getattr(strategy, "_protected_section_re", None) is None
+        ):
+            strategy._protected_section_re = PROTECTED_SECTION_RE
     elif context_strategy is not None and context_strategy.strip() == "default":
         raise ValueError(
             "build_context_planner requires a stateless context_strategy "
@@ -568,11 +592,11 @@ def build_context_planner(
     )
 
     if planner_type == "api":
-        from rpent.planner.stateless.model_backends.api import ApiBackend
+        from rpent.planner.backends.pydantic_ai import PydanticAIBackend
 
         resolved_model = build_api_model(model, base_url)
         effective_ctx = _resolve_api_context_window(resolved_model, context_window)
-        backend = ApiBackend(
+        backend: Any = PydanticAIBackend(
             model=resolved_model,
             max_tokens=validated_max_tokens,
             reasoning_effort=effective_reasoning,
@@ -580,14 +604,14 @@ def build_context_planner(
             timeout_s=effective_turn_timeout,
         )
     else:
-        from rpent.planner.stateless.model_backends.codex import CodexTextBackend
+        from rpent.planner.backends.codex import CodexBackend
 
         effective_ctx = (
             DEFAULT_MAX_INPUT_TOKENS if context_window is None else context_window
         )
         effective_sandbox = resolve_codex_sandbox("codex", codex_sandbox, strategy)
         assert effective_sandbox is not None
-        backend = CodexTextBackend(
+        backend = CodexBackend(
             model=model,
             reasoning_effort=effective_reasoning,
             timeout_s=effective_turn_timeout,
@@ -604,16 +628,36 @@ def build_context_planner(
     else:
         effective_planner_timeout_s = validated_timeout_s
 
-    return StatelessPlanner(
-        backend,
+    def _make_api_capture(env_state: Any, conversation_id: str) -> Any:
+        if env_state is None:
+            return None
+        from rpent.session.capture_hooks import PydanticAICaptureHook
+
+        return PydanticAICaptureHook(env_state, conversation_id)
+
+    def _make_codex_capture(env_state: Any, conversation_id: str) -> Any:
+        del conversation_id
+        if env_state is None:
+            return None
+        from rpent.session.capture_hooks import CodexCaptureHook
+
+        return CodexCaptureHook(env_state)
+
+    event_sink = DashboardPlannerEventSink(dashboard_events)
+    capture_factory = (
+        _make_api_capture if planner_type == "api" else _make_codex_capture
+    )
+    driver = _CodeCellDriver(
         strategy=strategy,
         context_window=effective_ctx,
         planner_timeout_s=effective_planner_timeout_s,
         turn_timeout_s=effective_turn_timeout,
         no_images=no_images,
         output_dir=output_dir,
-        dashboard_events=dashboard_events,
+        event_sink=event_sink,
+        capture_factory=capture_factory,
     )
+    return ContextPlanner(backend, driver, event_sink=event_sink)
 
 
 def build_planner(

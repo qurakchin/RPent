@@ -34,7 +34,7 @@ from rpent.planner.context.types import (
     PYTHON_TOOL_NAME,
     CellRecord,
 )
-from rpent.planner.stateless.gate import (
+from rpent.planner.gate import (
     PYTHON_TOOL_DESCRIPTION,
     PYTHON_TOOL_SCHEMA,
 )
@@ -42,7 +42,7 @@ from rpent.tools.base import ToolResult
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger
 
-logger = get_logger("stateless.policy_tools")
+logger = get_logger("planner.policy_tools")
 
 _OUTCOME_TO_STOP_REASON: dict[CellOutcome, str] = {
     CellOutcome.TIMED_OUT: "timed_out",

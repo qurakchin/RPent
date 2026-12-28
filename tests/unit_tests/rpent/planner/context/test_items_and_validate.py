@@ -354,3 +354,19 @@ def test_context_package_import_stays_lightweight() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_context_package_imports_without_pydantic_ai() -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import json, sys; "
+        "import rpent.planner.context; "
+        "loaded = sorted(m for m in sys.modules if m == 'pydantic_ai' or m.startswith('pydantic_ai.')); "
+        "print(json.dumps(loaded))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], check=True, capture_output=True, text=True
+    )
+    assert json.loads(proc.stdout) == []

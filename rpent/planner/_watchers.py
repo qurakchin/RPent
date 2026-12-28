@@ -22,18 +22,17 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from rpent.utils.logging import get_logger
+from rpent.utils.terminal_input import QUIT_TOKENS as tui_quit_tokens
 
 if TYPE_CHECKING:
     from rpent.dashboard.interaction import DashboardInteractionPort
 
-logger = get_logger("stateless.planner")
+logger = get_logger("planner.watchers")
 
 _CANCEL_ONLY_TOKENS = frozenset({"/interrupt", "/stop", "/cancel"})
 
 
 def _cancel_tokens() -> frozenset[str]:
-    from rpent.cli.tui import QUIT_TOKENS as tui_quit_tokens
-
     return _CANCEL_ONLY_TOKENS | tui_quit_tokens
 
 

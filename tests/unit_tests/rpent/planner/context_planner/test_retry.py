@@ -22,8 +22,8 @@ import types
 
 import pytest
 
-from rpent.planner.stateless._types import BackendTurnResult
-from rpent.planner.stateless.retry import (
+from rpent.planner.backends.base import BackendResult
+from rpent.planner.retry import (
     _RetryBudget,
     classify_error,
     is_context_window_error,
@@ -99,12 +99,12 @@ def test_run_turn_with_retries_succeeds_then_exhausts_and_honors_stop() -> None:
         # 1. Transient failures succeed on attempt 3.
         attempts = 0
 
-        async def _flaky(timeout_s: float | None) -> BackendTurnResult:
+        async def _flaky(timeout_s: float | None) -> BackendResult:
             nonlocal attempts
             attempts += 1
             if attempts < 3:
-                return BackendTurnResult(status="error", error="503", retryable=True)
-            return BackendTurnResult(status="completed", code="x = 1")
+                return BackendResult(error="503", is_transient=True)
+            return BackendResult(accepted_code="x = 1")
 
         res, reason, detail, retries = await run_turn_with_retries(
             _flaky,
@@ -112,15 +112,15 @@ def test_run_turn_with_retries_succeeds_then_exhausts_and_honors_stop() -> None:
             turn=1,
         )
         assert reason is None and detail is None
-        assert res is not None and res.code == "x = 1" and retries == 2
+        assert res is not None and res.accepted_code == "x = 1" and retries == 2
 
         # 2. Non-retryable error returns immediately without retrying.
         calls = 0
 
-        async def _fatal(timeout_s: float | None) -> BackendTurnResult:
+        async def _fatal(timeout_s: float | None) -> BackendResult:
             nonlocal calls
             calls += 1
-            return BackendTurnResult(status="error", error="401", retryable=False)
+            return BackendResult(error="401", is_transient=False)
 
         res2, reason2, _, retries2 = await run_turn_with_retries(
             _fatal,
@@ -130,8 +130,8 @@ def test_run_turn_with_retries_succeeds_then_exhausts_and_honors_stop() -> None:
         assert reason2 is None and calls == 1 and retries2 == 0 and res2 is not None
 
         # 3. Max retries exhausted returns last error result.
-        async def _always_transient(timeout_s: float | None) -> BackendTurnResult:
-            return BackendTurnResult(status="error", error="429", retryable=True)
+        async def _always_transient(timeout_s: float | None) -> BackendResult:
+            return BackendResult(error="429", is_transient=True)
 
         res3, reason3, _, retries3 = await run_turn_with_retries(
             _always_transient,
@@ -142,7 +142,7 @@ def test_run_turn_with_retries_succeeds_then_exhausts_and_honors_stop() -> None:
             reason3 is None
             and retries3 == 2
             and res3 is not None
-            and res3.status == "error"
+            and res3.error == "429"
         )
 
         # 4. Stop event cancels cleanly.
@@ -179,7 +179,7 @@ def test_run_turn_with_retries_wall_budget_exhaustion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [100.0]
-    monkeypatch.setattr("rpent.planner.stateless.retry.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("rpent.planner.retry.time.monotonic", lambda: now[0])
 
     async def _run() -> None:
         budget = _RetryBudget(
@@ -192,10 +192,10 @@ def test_run_turn_with_retries_wall_budget_exhaustion(
 
         # Clamped wall timeout expires during attempt 1 -> wall_budget_exhausted
         # when prior cells exist, retry_wall_budget_exhausted when none executed.
-        async def _slow_timeout(timeout_s: float | None) -> BackendTurnResult:
+        async def _slow_timeout(timeout_s: float | None) -> BackendResult:
             now[0] = 148.0  # remaining=2s <= min_attempt_budget_s=5s
-            return BackendTurnResult(
-                status="error", error="TimeoutError: timed out", retryable=True
+            return BackendResult(
+                error="TimeoutError: timed out", is_timeout=True, is_transient=True
             )
 
         res, reason, detail, _ = await run_turn_with_retries(

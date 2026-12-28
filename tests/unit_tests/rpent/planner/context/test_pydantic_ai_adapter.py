@@ -34,6 +34,7 @@ from pydantic_ai.messages import TextPart as PydanticTextPart
 from pydantic_ai.messages import ThinkingPart as PydanticThinkingPart
 from pydantic_ai.messages import ToolCallPart as PydanticToolCallPart
 
+from rpent.planner.backends.codex import _flatten_request_to_turn_input
 from rpent.planner.context.adapters import (
     request_to_openai_messages,
     request_to_pydantic_ai,
@@ -47,7 +48,6 @@ from rpent.planner.context.types import (
     ToolCallPart,
     ToolResultPart,
 )
-from rpent.planner.stateless.model_backends.codex import _flatten_request_to_turn_input
 
 _PNG = b"\x89PNG\r\n\x1a\nimg"
 
