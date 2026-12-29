@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -27,8 +26,6 @@ from rpent.planner.context.types import ThinkingPart
 
 if TYPE_CHECKING:
     from rpent.planner.context.strategy import Request
-
-_NORMAL_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call"})
 
 
 class RolloutModelError(RuntimeError):
@@ -69,65 +66,12 @@ def _context_overflow(body: object) -> bool:
     )
 
 
-def _rejected_response(finish_reason: str | None) -> str | None:
-    """Map a truncated, filtered, or errored OpenAI finish reason to a stop reason."""
-    if finish_reason == "length":
-        return "response_truncated"
-    if finish_reason in ("content_filter", "error"):
-        return finish_reason
-    return None
-
-
-def _json_object(text: str) -> dict[str, Any] | None:
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
 def _function_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
     return {
         "id": call_id,
         "type": "function",
         "function": {"name": name, "arguments": arguments},
     }
-
-
-def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str):
-        if not raw:
-            return {}
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return {"_raw": raw}
-        return parsed if isinstance(parsed, dict) else {"_raw": raw}
-    return {} if raw is None else {"_raw": raw}
-
-
-def _normalize_tool_calls(raw: Sequence[Any], turn: int) -> list[dict[str, Any]]:
-    """Preserve model call IDs and synthesize unique fallback IDs when omitted."""
-    calls: list[dict[str, Any]] = []
-    supplied = {
-        c["id"] for c in raw if isinstance(c, dict) and isinstance(c.get("id"), str)
-    }
-    for index, call in enumerate(raw):
-        fn = call.get("function") if isinstance(call, dict) else None
-        if not isinstance(fn, dict):
-            fn = {}
-        cid = call.get("id") if isinstance(call, dict) else None
-        if not isinstance(cid, str) or not cid:
-            cid = f"call_{turn}_{index}"
-            while cid in supplied:
-                cid += "_"
-        supplied.add(cid)
-        calls.append(
-            _function_call(cid, str(fn.get("name") or ""), fn.get("arguments", ""))
-        )
-    return calls
 
 
 def _transport_error_types() -> tuple[
@@ -303,7 +247,12 @@ class OpenAIBackend:
         capture: CaptureHook | None = None,
         **kwargs: Any,
     ) -> BackendResult:
-        """Stream one Chat Completions turn and normalize into :class:`BackendResult`."""
+        """Stream one Chat Completions turn and normalize into :class:`BackendResult`.
+
+        Callers may pass pre-rendered ``kwargs["messages"]`` (used by ``_RolloutDriver``
+        to preserve ``inline_base64=True`` overflow retries and token-budget pruning
+        without re-adapting ``request`` via ``request_to_openai_messages``).
+        """
         del tool_gate
         messages = kwargs.get("messages")
         if messages is None:
@@ -317,8 +266,7 @@ class OpenAIBackend:
         )
         payload = {"messages": messages, "tools": list(tools)}
         status_err_cls, transport_errors = self._error_types_fn()
-        if capture is not None:
-            capture.before_request(None)
+        del capture
         try:
             reply = await _stream_completion(
                 self._get_client(),

@@ -568,9 +568,13 @@ def build_context_planner(
                 "build_context_planner requires a stateless context_strategy "
                 "(not 'default')"
             )
+        from rpent.planner.context.reconstructed_history import (
+            ReconstructedHistoryStrategy,
+        )
+
         if (
-            hasattr(strategy, "_protected_section_re")
-            and getattr(strategy, "_protected_section_re", None) is None
+            isinstance(strategy, ReconstructedHistoryStrategy)
+            and strategy._protected_section_re is None
         ):
             strategy._protected_section_re = PROTECTED_SECTION_RE
     elif context_strategy is not None and context_strategy.strip() == "default":

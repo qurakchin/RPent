@@ -425,3 +425,163 @@ def test_readonly_interrupted_cell_halts_immediately_without_extra_turn(
         assert tools.finish_result is None
     finally:
         tools.close()
+
+
+def test_driver_handles_observation_native_finish_cancelled_and_error(
+    unsandboxed_worker: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression tests (F2/F6): observation terminal flags halt before backend submit."""
+    from rpent.planner.context.types import ObservationSnapshot
+
+    # 1. native_finish halts immediately with finish_result and zero backend calls.
+    tools_nf = make_policy_tools(unsandboxed_worker / "obs_native_finish")
+    backend_nf = ScriptedBackend([])
+    monkeypatch.setattr(
+        "rpent.planner.code_cell_driver.collect_observation",
+        lambda _tk, *, no_images=False: ObservationSnapshot(
+            state=None,
+            text="",
+            native_finish={"status": "success", "summary": "native done"},
+            native_stop_reason="native_task_success",
+        ),
+    )
+    try:
+        res_nf = _make_planner(backend_nf).solve(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools_nf,
+            max_turns=3,
+        )
+        assert res_nf.stop_reason == "native_task_success"
+        assert res_nf.finish_result == {
+            "status": "success",
+            "summary": "native done",
+        }
+        assert backend_nf.requests_seen == []
+    finally:
+        tools_nf.close()
+
+    # 2. snapshot.cancelled halts with cancelled.
+    tools_c = make_policy_tools(unsandboxed_worker / "obs_cancelled")
+    backend_c = ScriptedBackend([])
+    monkeypatch.setattr(
+        "rpent.planner.code_cell_driver.collect_observation",
+        lambda _tk, *, no_images=False: ObservationSnapshot(
+            state=None,
+            text="",
+            cancelled=True,
+            execution_uncertain=True,
+        ),
+    )
+    try:
+        res_c = _make_planner(backend_c).solve(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools_c,
+            max_turns=3,
+        )
+        assert res_c.stop_reason == "cancelled"
+        assert res_c.stop_info["execution_certain"] is False
+        assert res_c.stop_info["process_interrupted"] is True
+        assert backend_c.requests_seen == []
+    finally:
+        tools_c.close()
+
+    # 3. snapshot.is_error with execution_uncertain halts with execution_state_unknown.
+    tools_err = make_policy_tools(unsandboxed_worker / "obs_err")
+    backend_err = ScriptedBackend([])
+    monkeypatch.setattr(
+        "rpent.planner.code_cell_driver.collect_observation",
+        lambda _tk, *, no_images=False: ObservationSnapshot(
+            state=None,
+            text="",
+            is_error=True,
+            error="camera timeout",
+            execution_uncertain=True,
+        ),
+    )
+    try:
+        res_err = _make_planner(backend_err).solve(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools_err,
+            max_turns=3,
+        )
+        assert res_err.stop_reason == "execution_state_unknown"
+        assert res_err.stop_info["execution_certain"] is False
+        assert res_err.error == "camera timeout"
+        assert backend_err.requests_seen == []
+    finally:
+        tools_err.close()
+
+    # 4. Pre-existing toolkit.execution_uncertain halts before collect_observation/submit.
+    tools_u = make_policy_tools(unsandboxed_worker / "pre_uncertain")
+    backend_u = ScriptedBackend([])
+    try:
+        tools_u._execution_uncertain = True
+        res_u = _make_planner(backend_u).solve(
+            system_prompt="Rules.",
+            user_message="Go.",
+            toolkit=tools_u,
+            max_turns=3,
+        )
+        assert res_u.stop_reason == "execution_state_unknown"
+        assert res_u.stop_info["execution_certain"] is False
+        assert res_u.stop_info["allow_new_session"] is False
+        assert backend_u.requests_seen == []
+    finally:
+        tools_u.close()
+
+
+def test_driver_maps_cancelled_overflow_and_error_without_no_code_retry(
+    unsandboxed_worker: Path,
+) -> None:
+    """Regression test (F3): cancelled/overflow/permanent error must not retry as no_code."""
+    cases = [
+        (BackendResult(error="aborted", is_cancelled=True), "cancelled"),
+        (
+            BackendResult(error="context length exceeded", is_context_overflow=True),
+            "token_window_exceeded",
+        ),
+        (
+            BackendResult(error="401 unauthorized", is_transient=False),
+            "planner_error",
+        ),
+        (
+            BackendResult(error="503 service unavailable", is_transient=True),
+            "planner_error",
+        ),
+    ]
+    for idx, (result, expected_stop) in enumerate(cases):
+        tools = make_policy_tools(unsandboxed_worker / f"f3_case_{idx}")
+        backend = ScriptedBackend([result])
+        try:
+            res = _make_planner(
+                backend, max_turn_retries=0, max_no_code_retries=3
+            ).solve(
+                system_prompt="Rules.",
+                user_message="Go.",
+                toolkit=tools,
+                max_turns=3,
+            )
+            assert res.stop_reason == expected_stop, (result, res)
+            assert len(backend.requests_seen) == 1
+        finally:
+            tools.close()
+
+
+def test_input_queue_watcher_interrupt_prefix_token(
+    unsandboxed_worker: Path,
+) -> None:
+    """Regression test (F6): input queue watcher cancels on '/interrupt <msg>'."""
+    del unsandboxed_worker
+    cancelled = threading.Event()
+    in_q: queue.Queue[str | None] = queue.Queue()
+    in_q.put("/interrupt stop right now")
+    w_stop, w_thread = _start_input_queue_watcher(
+        in_q, stop_event=threading.Event(), on_cancel=cancelled.set
+    )
+    try:
+        assert cancelled.wait(timeout=1.0)
+    finally:
+        _stop_watcher(w_stop, w_thread)

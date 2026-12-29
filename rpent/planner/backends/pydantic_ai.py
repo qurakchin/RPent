@@ -368,12 +368,9 @@ class PydanticAIBackend:
 
         loop = asyncio.get_running_loop()
         usage = _TurnUsage()
+        cancel_now = _is_cancel_requested(cancel_requested)
         with self._active_lock:
-            if (
-                self._cancel_event.is_set()
-                or self._closed
-                or _is_cancel_requested(cancel_requested)
-            ):
+            if self._cancel_event.is_set() or self._closed or cancel_now:
                 return BackendResult(
                     error="cancelled",
                     is_cancelled=True,

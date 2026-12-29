@@ -119,7 +119,7 @@ class ContextPlanner(Planner):
     def __init__(
         self,
         backend: PlannerBackend,
-        driver: Any,
+        driver: _ModeDriver,
         *,
         event_sink: PlannerEventSink | None = None,
         cancel_controller: PlannerCancelController | None = None,
@@ -238,14 +238,6 @@ class ContextPlanner(Planner):
                 else PlannerCancelController()
             )
         )
-        sink = self.event_sink
-        stopped = False
-
-        def _stop_once(reason: str) -> None:
-            nonlocal stopped
-            if not stopped:
-                stopped = True
-                sink.on_stop(reason)
 
         async def _loop() -> PlannerResult:
             effective_prompt = self.driver.prepare_system_prompt(
@@ -262,7 +254,7 @@ class ContextPlanner(Planner):
                     turn=turn,
                     budget_exhausted=budget_exhausted,
                     scene_cache=scene_cache,
-                    event_sink=sink,
+                    event_sink=self.event_sink,
                     cancel_controller=controller,
                     input_queue=input_queue,
                     dashboard_interaction=dashboard_interaction,
@@ -272,7 +264,6 @@ class ContextPlanner(Planner):
             if callable(on_start):
                 start_outcome: StepOutcome | None = await on_start(_ctx(), self.backend)
                 if start_outcome is not None and start_outcome.stop_reason is not None:
-                    _stop_once(start_outcome.stop_reason)
                     return self._finalize(
                         outcome=start_outcome,
                         stop_reason=start_outcome.stop_reason,
@@ -315,9 +306,7 @@ class ContextPlanner(Planner):
                         ),
                         **extra_kwargs,
                     )
-                sink.on_response(turn + 1, result)
                 outcome = await self.driver.execute_step(result, toolkit)
-                sink.on_tool_result(turn + 1, outcome)
                 if outcome.retry_step:
                     continue
                 turn += 1
@@ -329,7 +318,6 @@ class ContextPlanner(Planner):
                 if outcome is not None and outcome.stop_reason is not None
                 else "request_limit"
             )
-            _stop_once(stop_reason)
             return self._finalize(
                 outcome=outcome,
                 stop_reason=stop_reason,
@@ -341,11 +329,9 @@ class ContextPlanner(Planner):
         except InternalCancelError as exc:
             self._notify_abort()
             reason = str(exc) or "cancelled"
-            _stop_once("cancelled")
             return self._cancelled_result(reason)
         except asyncio.CancelledError:
             self._notify_abort()
-            _stop_once("cancelled")
             raise
         finally:
             on_finish = getattr(self.driver, "on_finish", None)

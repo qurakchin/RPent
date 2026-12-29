@@ -108,7 +108,15 @@ class PlannerCancelController:
         try:
             return await asyncio.shield(child)
         except asyncio.CancelledError:
-            if self.is_internally_cancelled:
+            caller = asyncio.current_task()
+            cancelling = getattr(caller, "cancelling", None) if caller else None
+            external_cancel = callable(cancelling) and cancelling() > 0
+            if (
+                self.is_internally_cancelled
+                and child.done()
+                and child.cancelled()
+                and not external_cancel
+            ):
                 # Internal cancellation targeted only the child task.
                 raise InternalCancelError(self._reason or "cancelled") from None
             # External cancellation hit the caller task: stop child and await cleanup.

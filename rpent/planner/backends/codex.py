@@ -522,12 +522,9 @@ class CodexBackend:
         started = time.monotonic()
         state = _CodexTurnState()
 
+        cancel_now = _is_cancel_requested(cancel_requested)
         with self._turn_lock:
-            if (
-                self._closed
-                or self._cancelled
-                or _is_cancel_requested(cancel_requested)
-            ):
+            if self._closed or self._cancelled or cancel_now:
                 return BackendResult(
                     error="cancelled",
                     is_cancelled=True,

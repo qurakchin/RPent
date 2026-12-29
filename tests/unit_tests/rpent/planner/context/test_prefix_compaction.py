@@ -348,3 +348,62 @@ def test_force_compaction_with_underestimated_tokens_slides_when_prune_insuffici
     assert len(compacted.items) < len(req.items)
     assert compacted.items[0].role == "user"
     assert compacted.items[-1].role == "tool"
+
+
+@pytest.mark.parametrize("non_opening_images", [0, 1])
+def test_prefix_compaction_force_without_limit_keeps_messages_when_saved(
+    non_opening_images: int,
+) -> None:
+    """Regression test (R2-2): force=True with limit=None and <=1 non-opening image returns pruned request."""
+    img = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    tool_parts_1 = (
+        (
+            ToolResultPart(call_id="c1", name="ping", content="x" * 200),
+            ImagePart(data=img, media_type="image/png"),
+        )
+        if non_opening_images == 1
+        else (ToolResultPart(call_id="c1", name="ping", content="x" * 200),)
+    )
+    req = Request(
+        system="sys",
+        items=(
+            Item(role="user", parts=(TextPart("task"),)),
+            Item(
+                role="assistant",
+                parts=(
+                    ThinkingPart("t" * 400),
+                    ToolCallPart(call_id="c1", name="ping", arguments={"x": 1}),
+                ),
+            ),
+            Item(role="tool", parts=tool_parts_1),
+            Item(
+                role="assistant",
+                parts=(ToolCallPart(call_id="c2", name="ping", arguments={"x": 2}),),
+            ),
+            Item(
+                role="tool",
+                parts=(ToolResultPart(call_id="c2", name="ping", content="y" * 200),),
+            ),
+        ),
+    )
+    cfg = PrefixCompactionConfig(
+        max_messages=None,
+        keep_messages=2,
+        context_window=None,
+        max_fraction=None,
+        max_tokens=None,
+        keep_recent_images=2,
+        keep_recent_thinking=0,
+        preserve_opening_images=True,
+    )
+    compacted = PrefixCompactionStrategy(cfg, tools=_SIMPLE_TOOLS).compact_request(
+        req, current_tokens=None, force=True
+    )
+    assert compacted is not None
+    # Thinking was pruned with saved > 0, so history messages must NOT be sliced off.
+    assert len(compacted.items) == len(req.items)
+    assert all(
+        not isinstance(part, ThinkingPart)
+        for item in compacted.items
+        for part in item.parts
+    )

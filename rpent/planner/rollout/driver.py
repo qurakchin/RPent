@@ -28,12 +28,7 @@ from jsonschema import Draft202012Validator
 
 from rpent.planner.backends.base import BackendResult, PlannerBackend
 from rpent.planner.backends.openai import (
-    _NORMAL_FINISH_REASONS,
     RolloutModelError,
-    _json_object,
-    _normalize_tool_calls,
-    _parse_tool_arguments,
-    _rejected_response,
     _require_positive_int,
 )
 from rpent.planner.base import (
@@ -85,6 +80,69 @@ TAGGED_TOOL_IMAGE_ENVELOPE: tuple[str, str] = (
     "<tool_response>\n",
     "\n</tool_response>",
 )
+
+_NORMAL_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call"})
+
+
+def _rejected_response(finish_reason: str | None) -> str | None:
+    """Map a truncated, filtered, or errored OpenAI finish reason to a stop reason."""
+    if finish_reason == "length":
+        return "response_truncated"
+    if finish_reason in ("content_filter", "error"):
+        return finish_reason
+    return None
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _function_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"_raw": raw}
+        return parsed if isinstance(parsed, dict) else {"_raw": raw}
+    return {} if raw is None else {"_raw": raw}
+
+
+def _normalize_tool_calls(raw: Sequence[Any], turn: int) -> list[dict[str, Any]]:
+    """Preserve model call IDs and synthesize unique fallback IDs when omitted."""
+    calls: list[dict[str, Any]] = []
+    supplied = {
+        c["id"] for c in raw if isinstance(c, dict) and isinstance(c.get("id"), str)
+    }
+    for index, call in enumerate(raw):
+        fn = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(fn, dict):
+            fn = {}
+        cid = call.get("id") if isinstance(call, dict) else None
+        if not isinstance(cid, str) or not cid:
+            cid = f"call_{turn}_{index}"
+            while cid in supplied:
+                cid += "_"
+        supplied.add(cid)
+        calls.append(
+            _function_call(cid, str(fn.get("name") or ""), fn.get("arguments", ""))
+        )
+    return calls
 
 
 def _frame_parts(

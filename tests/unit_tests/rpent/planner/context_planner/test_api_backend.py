@@ -297,6 +297,74 @@ def test_pydantic_ai_backend_validation_capture_hook_and_finish_reason_errors(
         tools.close()
 
 
+def test_code_cell_driver_multi_turn_with_real_pydantic_ai_capture_hook(
+    unsandboxed_worker: Path,
+) -> None:
+    """Regression test (F1): turn 2+ must not pass ``Request`` into ``CapturingModel.before_request``."""
+    turn_counter = {"n": 0}
+
+    def _model_fn(messages: Any, info: Any) -> ModelResponse:
+        del messages, info
+        turn_counter["n"] += 1
+        if turn_counter["n"] == 1:
+            return ModelResponse(
+                parts=[
+                    PydanticToolCallPart(
+                        tool_name="python",
+                        args={"code": "x = 1"},
+                        tool_call_id="cap_turn_1",
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                PydanticToolCallPart(
+                    tool_name="python",
+                    args={"code": 'robo.finish(status="success", summary="done")'},
+                    tool_call_id="cap_turn_2",
+                )
+            ]
+        )
+
+    from rpent.planner.code_cell_driver import _CodeCellDriver
+    from rpent.planner.context_planner import ContextPlanner
+    from rpent.session import EnvState
+    from rpent.session.planner_capture import start_planner_task
+
+    tools = make_policy_tools(unsandboxed_worker / "f1_multi_turn_capture")
+    try:
+        env_state = EnvState(unsandboxed_worker / "f1_capture_env")
+        start_planner_task(
+            env_state,
+            instruction="two-turn capture test",
+            system_prompt="sys",
+            config={},
+            tools=(),
+        )
+        cap_hook = PydanticAICaptureHook(env_state, "conv-f1")
+        backend = PydanticAIBackend(
+            model=FunctionModel(_model_fn),
+            reasoning_effort="none",
+        )
+        planner = ContextPlanner(backend, _CodeCellDriver(capture=cap_hook))
+        res = planner.solve(
+            system_prompt="Rules.",
+            user_message="Do two turns.",
+            toolkit=tools,
+            max_turns=3,
+        )
+        assert res.stop_reason == "finish", res
+        assert turn_counter["n"] == 2
+        records = env_state.planner_records()
+        assert len(records) == 2
+        for rec in records:
+            assert rec.request.format == "pydantic_ai.model_request"
+            assert rec.response is not None
+            assert rec.response.format == "pydantic_ai.model_response"
+    finally:
+        tools.close()
+
+
 def test_pydantic_ai_backend_cancel_propagation_and_repair_exhaustion(
     unsandboxed_worker: Path,
 ) -> None:

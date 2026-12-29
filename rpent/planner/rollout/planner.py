@@ -40,6 +40,7 @@ from rpent.planner.base import (
     PlannerResult,
     run_planner_loop,
 )
+from rpent.planner.cancel import PlannerCancelController
 from rpent.planner.context.prefix_compaction import (
     DEFAULT_PREFIX_COMPACTION,
     PrefixCompactionConfig,
@@ -134,9 +135,15 @@ class RolloutPlanner(Planner):
         budget_exhausted: Callable[[], bool] | None = None,
         scene_cache: SceneCache | None = None,
         tool_guard: ToolGuard | None = None,
+        cancel_controller: PlannerCancelController | None = None,
     ) -> PlannerResult:
         """Run the streaming rollout loop synchronously with optional cancellation."""
         del input_queue, dashboard_interaction
+        controller = (
+            cancel_controller
+            if cancel_controller is not None
+            else PlannerCancelController()
+        )
         try:
             return run_planner_loop(
                 self.asolve(
@@ -147,8 +154,10 @@ class RolloutPlanner(Planner):
                     budget_exhausted=budget_exhausted,
                     scene_cache=scene_cache,
                     tool_guard=tool_guard,
+                    cancel_controller=controller,
                 ),
                 cancellation,
+                cancel_controller=controller,
             )
         except asyncio.CancelledError:
             if cancellation is not None and cancellation.requested:
@@ -176,6 +185,7 @@ class RolloutPlanner(Planner):
         budget_exhausted: Callable[[], bool] | None = None,
         scene_cache: SceneCache | None = None,
         tool_guard: ToolGuard | None = None,
+        cancel_controller: PlannerCancelController | None = None,
     ) -> PlannerResult:
         """Run the streaming rollout tool-calling loop asynchronously."""
         backend = OpenAIBackend(
@@ -207,4 +217,5 @@ class RolloutPlanner(Planner):
             max_turns=max_turns,
             budget_exhausted=budget_exhausted,
             scene_cache=scene_cache,
+            cancel_controller=cancel_controller,
         )

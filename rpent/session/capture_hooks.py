@@ -80,23 +80,6 @@ class PydanticAICaptureHook:
         if self._capture is not None:
             self._capture.settle(run_id, reason)
 
-    def get_current_tool_call(self) -> Any:
-        """Unused by the Pydantic AI backend."""
-        return None
-
-    def trace_dir(self) -> Path | None:
-        """Unused by the Pydantic AI backend."""
-        return None
-
-    def finalize(self, *, skip_reason: str | None = None) -> Mapping[str, Any]:
-        """Unused by the Pydantic AI backend."""
-        del skip_reason
-        return {}
-
-    def extra_metadata(self) -> Mapping[str, Any]:
-        """Unused by the Pydantic AI backend."""
-        return {}
-
 
 class CodexCaptureHook:
     """``CaptureHook`` coordinating ambient MCP capture and deferred Codex traces."""
@@ -125,31 +108,6 @@ class CodexCaptureHook:
                 self._env_state.trajectory_dir / "codex" / uuid.uuid4().hex
             )
         return self._trace_root
-
-    def wrap_model(self, model: Any) -> Any:
-        """No-op for the Codex backend."""
-        return model
-
-    def before_request(self, ctx: Any) -> None:
-        """No-op for the Codex backend."""
-        del ctx
-
-    def get_tool_call(self, ctx: Any, call_id: str) -> Any:
-        """No-op for the Codex backend."""
-        del ctx, call_id
-        return None
-
-    def feedback(self, ctx: Any, kind: str, payload: Mapping[str, Any]) -> None:
-        """No-op for the Codex backend."""
-        del ctx, kind, payload
-
-    def pop_tool_call(self, ctx: Any, call_id: str) -> None:
-        """No-op for the Codex backend."""
-        del ctx, call_id
-
-    def settle(self, run_id: str, reason: str) -> None:
-        """No-op for the Codex backend."""
-        del run_id, reason
 
     def get_current_tool_call(self) -> Any:
         """Return the ambient ``current_tool_call`` handle for MCP bridge calls."""

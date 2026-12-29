@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import queue
 import threading
 import uuid
@@ -30,7 +29,12 @@ from rpent.planner._watchers import (
     _start_input_queue_watcher,
     _stop_watcher,
 )
-from rpent.planner.backends.base import BackendResult, CaptureHook, PlannerBackend
+from rpent.planner.backends.base import (
+    BackendResult,
+    CaptureHook,
+    DeferredTraceCaptureProtocol,
+    PlannerBackend,
+)
 from rpent.planner.context.reconstructed_history import ReconstructedHistoryStrategy
 from rpent.planner.context.strategy import (
     BaseContextStrategy,
@@ -79,12 +83,8 @@ DEFAULT_MAX_NO_CODE_RETRIES = 3
 
 
 def _build_default_strategy() -> ReconstructedHistoryStrategy:
-    """Instantiate ``ReconstructedHistoryStrategy`` injecting ``PROTECTED_SECTION_RE`` when supported."""
-    params = inspect.signature(ReconstructedHistoryStrategy).parameters
-    for name in ("protected_section_re", "protected_re"):
-        if name in params:
-            return ReconstructedHistoryStrategy(**{name: PROTECTED_SECTION_RE})
-    return ReconstructedHistoryStrategy()
+    """Instantiate ``ReconstructedHistoryStrategy`` with ``PROTECTED_SECTION_RE``."""
+    return ReconstructedHistoryStrategy(protected_section_re=PROTECTED_SECTION_RE)
 
 
 def _no_code_retry_instruction(submission_tool_name: str) -> str:
@@ -154,6 +154,7 @@ class _CodeCellDriver:
         self._d_stop: threading.Event | None = None
         self._d_thread: threading.Thread | None = None
         self._capture_finalized = False
+        self._observation_stop: StepOutcome | None = None
 
     async def on_start(
         self, ctx: StepContext, backend: PlannerBackend
@@ -162,6 +163,7 @@ class _CodeCellDriver:
         del backend
         self._stop_event = threading.Event()
         self._capture_finalized = False
+        self._observation_stop = None
         self.history = HistoryStore()
         self.memo = {}
         self.no_code_retries = 0
@@ -196,6 +198,12 @@ class _CodeCellDriver:
         self, ctx: StepContext, request: Request, backend: PlannerBackend
     ) -> BackendResult:
         """Submit ``request`` through retry budget, returning terminal error result if exhausted."""
+        if self._observation_stop is not None:
+            # Relay terminal observation outcomes across before_step -> submit_step ->
+            # execute_step without altering _ModeDriver.before_step's Request return type.
+            obs_stop = self._observation_stop
+            self._observation_stop = None
+            return BackendResult(extra_metadata={"_observation_stop_outcome": obs_stop})
         result, stop_reason, error, retries = await self.submit_with_retries(
             request,
             backend,
@@ -268,6 +276,7 @@ class _CodeCellDriver:
 
     async def before_step(self, ctx: Any, backend: PlannerBackend) -> Request:
         """Collect observation and construct a validated ``Request`` for one turn."""
+        self._observation_stop = None
         if isinstance(ctx, TurnContext):
             turn_ctx = ctx
         else:
@@ -279,6 +288,10 @@ class _CodeCellDriver:
                 )
             elif snapshot is None:
                 snapshot = ObservationSnapshot(state=None, text="No environment state.")
+            obs_stop = _check_observation_stop(snapshot)
+            if obs_stop is not None:
+                self._observation_stop = obs_stop
+                return Request(system="", items=())
             limits = self._resolve_limits(ctx, toolkit)
             raw_sys = str(getattr(ctx, "system_prompt", "") or "")
             turn = int(getattr(ctx, "turn", self.turn))
@@ -359,8 +372,6 @@ class _CodeCellDriver:
 
         async def _attempt(attempt_timeout_s: float | None) -> BackendResult:
             gate.begin_turn(turn=turn, next_cell_index=eff_cell_index)
-            if eff_capture is not None:
-                eff_capture.before_request(request)
             return await backend.submit(
                 request,
                 tools=tools,
@@ -423,7 +434,18 @@ class _CodeCellDriver:
         }
 
     def should_stop(self, ctx: StepContext) -> StepOutcome | None:
-        """Enforce max cell turns before issuing the next backend call."""
+        """Enforce uncertain execution state and max cell turns before issuing the next call."""
+        if getattr(ctx.toolkit, "execution_uncertain", False):
+            detail = "robot execution state became uncertain"
+            return StepOutcome(
+                stop_reason="execution_state_unknown",
+                stop_info=build_stop_info(
+                    reason="execution_state_unknown",
+                    detail=detail,
+                    execution_certain=False,
+                ),
+                error=detail,
+            )
         if ctx.turn >= ctx.max_turns:
             detail = f"reached max turns ({ctx.max_turns})"
             return StepOutcome(
@@ -459,7 +481,7 @@ class _CodeCellDriver:
             "cells_executed": self.history.cell_count,
             "act_calls": self.history.total_act_calls,
         }
-        if self.capture:
+        if isinstance(self.capture, DeferredTraceCaptureProtocol):
             stats.update(dict(self.capture.extra_metadata()))
         return PlannerResult(
             finish_result=None if outcome is None else outcome.finish_result,
@@ -471,6 +493,10 @@ class _CodeCellDriver:
 
     async def execute_step(self, result: BackendResult, toolkit: Any) -> StepOutcome:
         """Execute accepted Python code on host and return the normalized ``StepOutcome``."""
+        obs_stop = result.extra_metadata.get("_observation_stop_outcome")
+        if isinstance(obs_stop, StepOutcome):
+            self.finalize_capture(skip_reason=obs_stop.stop_reason)
+            return obs_stop
         terminal_stop = result.extra_metadata.get("terminal_stop_reason")
         if terminal_stop is not None:
             reason = str(terminal_stop)
@@ -481,6 +507,29 @@ class _CodeCellDriver:
                 stop_info=build_stop_info(reason=reason, detail=detail),
                 error=detail if reason != "finish" else None,
             )
+        if result.is_cancelled:
+            detail = result.error or "cancelled"
+            self.finalize_capture(skip_reason="cancelled")
+            return StepOutcome(
+                stop_reason="cancelled",
+                stop_info=build_stop_info(
+                    reason="cancelled",
+                    detail=detail,
+                    execution_certain=False,
+                    process_interrupted=True,
+                ),
+                error=detail,
+            )
+        if result.is_context_overflow:
+            detail = result.error or "token_window_exceeded"
+            self.finalize_capture(skip_reason="token_window_exceeded")
+            return StepOutcome(
+                stop_reason="token_window_exceeded",
+                stop_info=build_stop_info(
+                    reason="token_window_exceeded", detail=detail
+                ),
+                error=detail,
+            )
         gate = self.gate
         code = (
             gate.accepted_code
@@ -488,6 +537,14 @@ class _CodeCellDriver:
             else result.accepted_code
         )
         if not code:
+            if result.error is not None and result.no_code_reason is None:
+                detail = result.error
+                self.finalize_capture(skip_reason="planner_error")
+                return StepOutcome(
+                    stop_reason="planner_error",
+                    stop_info=build_stop_info(reason="planner_error", detail=detail),
+                    error=detail,
+                )
             return self.handle_no_code(result, turn=self.turn)
 
         self.no_code_retries = 0
@@ -619,7 +676,10 @@ class _CodeCellDriver:
 
     def finalize_capture(self, *, skip_reason: str | None = None) -> Mapping[str, Any]:
         """Finalize deferred capture at most once."""
-        if self.capture is None or self._capture_finalized:
+        if (
+            not isinstance(self.capture, DeferredTraceCaptureProtocol)
+            or self._capture_finalized
+        ):
             return {}
         self._capture_finalized = True
         try:
@@ -627,6 +687,46 @@ class _CodeCellDriver:
         except Exception as exc:
             logger.warning("CaptureHook.finalize() failed: %s", exc)
             return {}
+
+
+def _check_observation_stop(snapshot: ObservationSnapshot) -> StepOutcome | None:
+    """Map terminal observation flags (cancelled / native_finish / is_error) to ``StepOutcome``."""
+    if snapshot.cancelled:
+        detail = "cancelled during observation"
+        return StepOutcome(
+            stop_reason="cancelled",
+            stop_info=build_stop_info(
+                reason="cancelled",
+                detail=detail,
+                execution_certain=not snapshot.execution_uncertain,
+                process_interrupted=True,
+            ),
+            error=detail,
+        )
+    if snapshot.native_finish is not None:
+        reason = snapshot.native_stop_reason or "finish"
+        finish_result = dict(snapshot.native_finish)
+        detail = str(finish_result.get("summary") or "") or None
+        return StepOutcome(
+            stop_reason=reason,
+            stop_info=build_stop_info(reason=reason, detail=detail),
+            finish_result=finish_result,
+        )
+    if snapshot.is_error:
+        reason = (
+            "execution_state_unknown" if snapshot.execution_uncertain else "host_error"
+        )
+        detail = snapshot.error or "observation failed"
+        return StepOutcome(
+            stop_reason=reason,
+            stop_info=build_stop_info(
+                reason=reason,
+                detail=detail,
+                execution_certain=not snapshot.execution_uncertain,
+            ),
+            error=detail,
+        )
+    return None
 
 
 def _extract_tool_error(tool_result: Any) -> tuple[str | None, str | None]:

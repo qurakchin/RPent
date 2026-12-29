@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from rpent.dashboard.events import DashboardEventSink
-    from rpent.planner.backends.base import BackendResult
 
 
 @runtime_checkable
@@ -31,18 +30,6 @@ class PlannerEventSink(Protocol):
     @property
     def enabled(self) -> bool:
         """Whether event emission is active."""
-        ...
-
-    def on_response(self, turn: int, result: BackendResult) -> None:
-        """Called after each backend ``submit()`` returns."""
-        ...
-
-    def on_tool_result(self, turn: int, outcome: Any) -> None:
-        """Called after each driver ``execute_step()`` finishes."""
-        ...
-
-    def on_stop(self, reason: str) -> None:
-        """Called when the planner loop terminates."""
         ...
 
     def emit_status(
@@ -66,15 +53,6 @@ class NullPlannerEventSink:
     @property
     def enabled(self) -> bool:
         return False
-
-    def on_response(self, turn: int, result: BackendResult) -> None:
-        del turn, result
-
-    def on_tool_result(self, turn: int, outcome: Any) -> None:
-        del turn, outcome
-
-    def on_stop(self, reason: str) -> None:
-        del reason
 
     def emit_status(
         self,
@@ -107,15 +85,6 @@ class DashboardPlannerEventSink:
     @property
     def enabled(self) -> bool:
         return bool(self._sink.enabled)
-
-    def on_response(self, turn: int, result: BackendResult) -> None:
-        del turn, result
-
-    def on_tool_result(self, turn: int, outcome: Any) -> None:
-        del turn, outcome
-
-    def on_stop(self, reason: str) -> None:
-        del reason
 
     def emit_status(
         self,

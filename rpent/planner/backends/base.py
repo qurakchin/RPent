@@ -47,13 +47,8 @@ class BackendResult:
 
 
 @runtime_checkable
-class CaptureHook(Protocol):
-    """Session-capture hook injected into ``PlannerBackend.submit()``.
-
-    Keeps ``rpent/planner/backends/`` free of direct ``rpent.session`` imports
-    while preserving full ``CapturingModel`` payloads (for ``vlm_api.py``) and
-    deferred Codex MCP trace finalization.
-    """
+class PydanticAICaptureProtocol(Protocol):
+    """Capture hook for the Pydantic AI backend (``CapturingModel`` wrapper)."""
 
     def wrap_model(self, model: Any) -> Any:
         """Wrap an underlying model client (e.g. with ``CapturingModel``)."""
@@ -79,6 +74,11 @@ class CaptureHook(Protocol):
         """Finalize capture state for ``run_id`` at turn end."""
         ...
 
+
+@runtime_checkable
+class DeferredTraceCaptureProtocol(Protocol):
+    """Capture hook for deferred CLI/MCP rollout traces (Codex backend)."""
+
     def get_current_tool_call(self) -> Any:
         """Return the ambient contextvar tool-call capture handle (Codex MCP)."""
         ...
@@ -94,6 +94,9 @@ class CaptureHook(Protocol):
     def extra_metadata(self) -> Mapping[str, Any]:
         """Return finalized capture metadata to merge into ``PlannerResult``."""
         ...
+
+
+CaptureHook = PydanticAICaptureProtocol | DeferredTraceCaptureProtocol
 
 
 @runtime_checkable
