@@ -458,7 +458,7 @@ def test_mode_tools_state_and_prompt_gate(monkeypatch, tmp_path, eval_fair, fake
     state = toolkit.execute_tool("view_env_state", {}).data
     assert "terminated" not in state
     assert "object_world_xyz" not in state["state"]["state"]
-    assert not toolkit._state.latest_record().terminated
+    assert not toolkit.state.latest_record().terminated
     for name in ("get_reward_details", "get_safety_status"):
         assert name not in names
         assert "unknown tool" in toolkit.execute_tool(name, {}).data["error"]

@@ -34,7 +34,8 @@ _MAP_ERROR_MESSAGES = {
 
 
 def _tool_error(code: str, message: str, **details: Any) -> ToolResult:
-    message = _MAP_ERROR_MESSAGES.get(code, message)
+    if code in _MAP_ERROR_MESSAGES:
+        message = _MAP_ERROR_MESSAGES[code]
     return ToolResult(
         data={"success": False, "error": {"code": code, "message": message, **details}}
     )

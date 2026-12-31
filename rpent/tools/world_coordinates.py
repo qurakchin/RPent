@@ -211,7 +211,7 @@ def load_world_xyz(
         )
     try:
         record = env_state.get(requested_step)
-    except Exception:
+    except (KeyError, ValueError):
         return (
             None,
             None,
@@ -249,7 +249,7 @@ def load_world_xyz(
         )
     try:
         world = env_state.load(world_name, step=actual_step)
-    except Exception as error:
+    except (OSError, KeyError, ValueError, EOFError) as error:
         return (
             None,
             None,

@@ -223,13 +223,10 @@ class RoboTwinToolkit(Toolkit):
         )
 
     def _capture_full_observation(self) -> dict[str, Any]:
-        """Assemble the full observation (rgb + depth + camera_meta + world_xyz).
+        """Assemble the full observation (rgb + depth + camera_meta).
 
         This is the dump/recording path consumed by ``tools.dump_observation``
-        and the ``sample_world_xyz`` agent tool. It deliberately fetches depth
-        and camera_meta so ``world_xyz`` can be back-projected and saved as an
-        artifact -- distinct from the rgb-only observation built for LingBot
-        inference in ``RoboTwinPrimitives._build_lingbot_observation``.
+        and the ``sample_world_xyz`` agent tool.
         """
         env = self._primitives.env
         views: dict[str, dict[str, Any]] = {}

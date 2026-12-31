@@ -407,11 +407,11 @@ def test_toolkit_registers_policy_and_exports_subtask(connected, tmp_path, monke
             "step_limit": 1000,
             "remaining_steps": 976,
         }
-        record = toolkit._state.latest_record()
+        record = toolkit.state.latest_record()
         assert record.result["executed_actions"] == 24
         assert record.command["instruction"] == "pick the red block"
         assert "history" not in record.result
-        assert toolkit._state.load("cam_head.png").shape == (2, 3, 3)
+        assert toolkit.state.load("cam_head.png").shape == (2, 3, 3)
         rpc.success = True
         manifest = json.loads((tmp_path / "states.json").read_text())
         entry = manifest["steps"][-1]["command"]

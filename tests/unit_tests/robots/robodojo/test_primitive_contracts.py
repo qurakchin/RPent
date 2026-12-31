@@ -586,13 +586,13 @@ def test_queries_and_segmentation_use_requested_saved_frame(toolkit_factory):
     assert mask[tuple(result["point_rc"])]
     np.testing.assert_array_equal(images[0], np.ones((3, 3, 3)))
     assert env.reads == before
-    assert toolkit._state.latest_step == 1
+    assert toolkit.state.latest_step == 1
     assert len(response.images) == 1
-    overlay = toolkit._state.load(result["overlay_artifact"], step=0)
+    overlay = toolkit.state.load(result["overlay_artifact"], step=0)
     np.testing.assert_array_equal(overlay[1, 1], [1, 1, 1])
     assert overlay[0, 0, 0] > overlay[0, 0, 1]
     assert (
-        toolkit._state.load(result["segment_artifact"], step=0)["point_rc"]
+        toolkit.state.load(result["segment_artifact"], step=0)["point_rc"]
         == result["point_rc"]
     )
     again = toolkit.execute_tool("segment", {"text_prompt": "ring", "step": 0}).data
@@ -641,7 +641,7 @@ def test_segmentation_reports_artifact_write_failure(toolkit_factory, monkeypatc
             )
         )
     )
-    monkeypatch.setattr(toolkit._state, "save", lambda *args, **kwargs: None)
+    monkeypatch.setattr(toolkit.state, "save", lambda *args, **kwargs: None)
     response = toolkit.execute_tool("segment", {"text_prompt": "bottle"})
     assert response.is_error
     assert "persist" in response.data["error"]
@@ -651,23 +651,23 @@ def test_segmentation_reports_artifact_write_failure(toolkit_factory, monkeypatc
 
 def test_invalid_depth_and_half_open_regions(toolkit_factory):
     env, toolkit = toolkit_factory()
-    record = toolkit._state.latest_record()
-    world = toolkit._state.load("head_world_xyz.npy", step=0)
+    record = toolkit.state.latest_record()
+    world = toolkit.state.load("head_world_xyz.npy", step=0)
     world[0, 0] = np.inf
     world[0, 1] = np.nan
-    toolkit._state.save("head_world_xyz.npy", world, step=0)
+    toolkit.state.save("head_world_xyz.npy", world, step=0)
     for col in (0, 1):
         assert toolkit.execute_tool("back_project", {"row": 0, "col": col}).is_error
     assert toolkit.execute_tool("back_project", {"row": 3, "col": 0}).is_error
     result = tools.query_world_map(
-        toolkit._state, view="head", bbox=[0, 0, 2, 2], max_points=1
+        toolkit.state, view="head", bbox=[0, 0, 2, 2], max_points=1
     ).data
     assert result["valid_points"] == 2 and result["returned_points"] == 1
     assert all(0 <= coordinate < 2 for coordinate in result["points"][0]["pixel"])
-    result = tools.sample_world_xyz(toolkit._state, view="head", pixels=[[0, 0]]).data
+    result = tools.sample_world_xyz(toolkit.state, view="head", pixels=[[0, 0]]).data
     assert np.isfinite(result["samples"][0]["xyz"]).all()
     assert result["samples"][0]["valid_points"] == 2
-    assert tools.sample_world_xyz(toolkit._state, view="head", pixels=[[3, 0]]).is_error
+    assert tools.sample_world_xyz(toolkit.state, view="head", pixels=[[3, 0]]).is_error
     assert record.step_idx == 0
     depth = np.array([[0, -1], [np.inf, np.nan]])
     assert np.isnan(tools._world_from_depth(depth, np.eye(3), np.eye(4))).all()
@@ -684,7 +684,7 @@ def test_reset_attempt_budget_and_history_are_runtime_enforced(toolkit_factory):
         assert result["log"]["result"]["attempt"] == attempt
     assert env.resets == 5
     assert toolkit.execute_tool("reset", {}).is_error
-    assert env.resets == 5 and toolkit._state.get(0).step_idx == 0
+    assert env.resets == 5 and toolkit.state.get(0).step_idx == 0
     assert toolkit.execute_tool(
         "finish", {"status": "failure", "summary": "done"}
     ).data["_finish"]
@@ -745,7 +745,7 @@ def test_recipe_preserves_sam3_call_order_and_excludes_failed_attempts(
     assert toolkit.write_recipe("unsolved") == ""
     toolkit.execute_tool("segment", {"text_prompt": "before reset"})
     toolkit.execute_tool("reset", {})
-    source_step = toolkit._state.latest_step
+    source_step = toolkit.state.latest_step
     first = {"text_prompt": "object", "step": source_step}
     toolkit.execute_tool("segment", first)
     toolkit.execute_tool("segment", {"text_prompt": "missing"})

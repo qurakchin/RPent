@@ -188,7 +188,12 @@ def test_toolkit_constructs_and_classifies_tools_with_a_fake(
 def test_solved_reads_only_the_final_environment_record() -> None:
     records = [SimpleNamespace(extras={"success": True})]
     robot_toolkit = toolkit.RoboCasaToolkit.__new__(toolkit.RoboCasaToolkit)
-    robot_toolkit._state = SimpleNamespace(latest_record=lambda: records[-1])
+    Toolkit.__init__(
+        robot_toolkit,
+        dashboard_events=NullDashboardEventSink(),
+        memory=None,
+        state=SimpleNamespace(latest_record=lambda: records[-1]),
+    )
 
     assert robot_toolkit.solved() is True
 

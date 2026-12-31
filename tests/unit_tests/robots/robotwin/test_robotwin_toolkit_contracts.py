@@ -143,6 +143,40 @@ for _attribute, _definition in vars(RoboTwinPrimitives).items():
         )
 
 
+class _OfflineRoboTwinEnv:
+    last_reset_info = {"actual_seed": 7}
+    last_info = {"robot_state": {}}
+    server_meta = {"task_name": "offline"}
+
+    @staticmethod
+    def render_camera(camera_name: str, *, depth: bool = False) -> tuple[Any, Any]:
+        del camera_name, depth
+        return (
+            np.zeros((4, 4, 3), dtype=np.uint8),
+            np.ones((4, 4), dtype=np.float32),
+        )
+
+    @staticmethod
+    def get_camera_meta(camera_name: str) -> dict[str, Any]:
+        del camera_name
+        return {
+            "intrinsic_K": np.eye(3),
+            "cam2world_gl": np.eye(4),
+            "height": 4,
+            "width": 4,
+        }
+
+    @staticmethod
+    def get_task_language() -> str:
+        return "offline"
+
+
+class OfflineRoboTwinPrimitives(FakeRoboTwinPrimitives):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.env = _OfflineRoboTwinEnv()
+
+
 def _record(step_idx: int = 0) -> SimpleNamespace:
     return SimpleNamespace(step_idx=step_idx, terminated=False)
 
@@ -186,13 +220,8 @@ def test_toolkit_constructs_and_captures_an_initial_observation(
     monkeypatch.setattr(
         templates, "default_variables", lambda: {"output_dir": "/offline/output"}
     )
-    monkeypatch.setattr(toolkit, "RoboTwinPrimitives", FakeRoboTwinPrimitives)
+    monkeypatch.setattr(toolkit, "RoboTwinPrimitives", OfflineRoboTwinPrimitives)
     monkeypatch.setattr(toolkit, "get_output_dir", lambda: tmp_path)
-    monkeypatch.setattr(
-        toolkit.RoboTwinToolkit,
-        "_capture_full_observation",
-        lambda self: {"views": {}, "robot_state": {}, "task_language": "offline"},
-    )
     monkeypatch.setattr(
         toolkit.tools,
         "dump_observation",
